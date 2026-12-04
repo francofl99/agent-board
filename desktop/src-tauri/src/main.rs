@@ -31,6 +31,7 @@ const NOTCH_SNAP: (f64, f64) = (220.0, 140.0);
 // How long the bar stays see-through after the cursor leaves it, so the menu it uncovered
 // doesn't vanish under the bar the moment you head for one of its dropdowns.
 const MENU_LINGER: Duration = Duration::from_millis(1200);
+const NOTE_KEY_RETRY: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -812,6 +813,31 @@ fn give_focus_back(win: &WebviewWindow) {
     }
 }
 
+// A failed registration used to leave ⌘⇧A dead until the rail was restarted, with the
+// error lost because launchers open the app detached.
+fn register_note_key(app: AppHandle, key: Shortcut) {
+    use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    thread::spawn(move || {
+        let mut failed = false;
+        loop {
+            match app.global_shortcut().register(key) {
+                Ok(()) => {
+                    if failed {
+                        eprintln!("registered ⌘⇧A after retrying, notes can be captured");
+                    }
+                    return;
+                }
+                Err(e) if !failed => {
+                    eprintln!("could not register ⌘⇧A, retrying every {}s: {e}", NOTE_KEY_RETRY.as_secs());
+                    failed = true;
+                }
+                Err(_) => {}
+            }
+            thread::sleep(NOTE_KEY_RETRY);
+        }
+    });
+}
+
 fn main() {
     // A global hotkey wins over app shortcuts: while the rail runs, ⌘⇧A no longer reaches
     // Chromium's tab search, Slack's unreads or Finder's Applications folder.
@@ -863,12 +889,7 @@ fn main() {
             #[cfg(target_os = "macos")]
             make_panel(&app.get_webview_window("rail").expect("rail window"));
 
-            {
-                use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                if let Err(e) = app.global_shortcut().register(note_key) {
-                    eprintln!("could not register ⌘⇧A, notes can't be captured: {e}");
-                }
-            }
+            register_note_key(app.handle().clone(), note_key);
             note_window(app.handle());
 
             let toggle = MenuItem::with_id(app, "toggle", "Mostrar / ocultar riel", true, None::<&str>)?;
