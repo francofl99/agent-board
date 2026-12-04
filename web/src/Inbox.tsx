@@ -127,134 +127,125 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
       </div>
       {open && (
         <div className="ibody">
-          <div className="icol">
-            {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
-              <div>
-                <h4>Tu nota</h4>
-                <p>{item.noteText}</p>
-              </div>
+          <div className="iacts">
+            {sendable && (
+              <button className="primary" disabled={sending === "sending" || text.trim() === ""} onClick={send}>
+                {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
+              </button>
             )}
-            {item.summary !== "" && (
-              <div>
-                <h4>Resumen</h4>
-                <p>{item.summary}</p>
-              </div>
+            {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+              <button
+                className={`primary${item.approved ? " on" : ""}`}
+                onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
+              >
+                {item.approved ? "Aprobada · deshacer" : "Aprobar"} <kbd>a</kbd>
+              </button>
             )}
-            {item.suggestion !== "" && (
-              <div>
-                <h4>Sugerencia</h4>
-                <p>{item.suggestion}</p>
-              </div>
-            )}
-            {item.findings.length > 0 && (
-              <div>
-                <h4>Hallazgos</h4>
-                <ul className="ifind">
-                  {item.findings.map((f, i) => (
-                    <li key={i}>
-                      <span className={`isev ${f.severity.toLowerCase()}`}>{f.severity}</span>
-                      <span>
-                        {f.location !== "" && <code>{f.location}</code>} {f.text}
-                      </span>
-                    </li>
-                  ))}
-                </ul>
-              </div>
-            )}
+            <button onClick={() => onDecide({ status: done ? "pending" : "done" })}>
+              {done ? "Reabrir" : "Tratado"} <kbd>x</kbd>
+            </button>
+            <button onClick={() => onDecide({ status: item.status === "snoozed" ? "pending" : "snoozed" })}>
+              {item.status === "snoozed" ? "Despertar" : "Posponer a mañana"} <kbd>s</kbd>
+            </button>
+            <button
+              className="ghost"
+              onClick={() => onDecide({ status: item.status === "dismissed" ? "pending" : "dismissed" })}
+            >
+              {item.status === "dismissed" ? "Restaurar" : "Descartar"} <kbd>d</kbd>
+            </button>
             {item.url !== "" && (
-              <a href={item.url} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
+              <a className="iopen" href={item.url} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
                 Abrir en {SOURCE_NAME[item.source]} ↗
               </a>
             )}
           </div>
-          <div className="icol">
-            {sendable && (
-              <label className="iprop">
-                <span className="ilabel">
-                  <span>{item.action?.label ?? "Respuesta"}</span>
-                  <span className="dim">Slack · {isDm(item.url) ? "DM" : "hilo"}</span>
-                </span>
-                <textarea
-                  rows={5}
-                  value={text}
-                  placeholder="Escribí la respuesta…"
-                  disabled={sending === "sending"}
-                  onChange={(e) => onDraft(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && e.metaKey) {
-                      e.preventDefault();
-                      send();
-                    }
-                  }}
-                />
-              </label>
-            )}
-            {item.sent !== null && (
-              <div className="isent">
-                <h4>
-                  Enviado {clock(item.sent.at)} ·{" "}
-                  <a href={item.sent.permalink} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
-                    ver en Slack ↗
-                  </a>
-                </h4>
-                <p>{item.sent.text}</p>
-              </div>
-            )}
-            {!sendable && item.sent === null && item.action !== null && item.executed === null && (
-              <label className="iprop">
-                <span className="ilabel">
-                  <span>{item.action.label}</span>
-                  <span className="dim">{item.action.target}</span>
-                </span>
-                <textarea
-                  rows={5}
-                  value={text}
-                  disabled={item.approved}
-                  onChange={(e) => onDraft(e.target.value)}
-                />
-              </label>
-            )}
-            <div className="iacts">
-              {sendable && (
-                <button className="primary" disabled={sending === "sending" || text.trim() === ""} onClick={send}>
-                  {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
-                </button>
-              )}
-              {!sendable && item.sent === null && item.action !== null && item.executed === null && (
-                <button
-                  className={`primary${item.approved ? " on" : ""}`}
-                  onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
-                >
-                  {item.approved ? "Aprobada · deshacer" : "Aprobar"} <kbd>a</kbd>
-                </button>
-              )}
-              <button onClick={() => onDecide({ status: done ? "pending" : "done" })}>
-                {done ? "Reabrir" : "Tratado"} <kbd>x</kbd>
-              </button>
-              <button onClick={() => onDecide({ status: item.status === "snoozed" ? "pending" : "snoozed" })}>
-                {item.status === "snoozed" ? "Despertar" : "Posponer a mañana"} <kbd>s</kbd>
-              </button>
-              <button
-                className="ghost"
-                onClick={() => onDecide({ status: item.status === "dismissed" ? "pending" : "dismissed" })}
-              >
-                {item.status === "dismissed" ? "Restaurar" : "Descartar"} <kbd>d</kbd>
-              </button>
-            </div>
-            {sending === "error" && <p className="ierr">No se envió: {sendError}</p>}
-            {sendable ? (
-              <p className="inote">Se envía como vos, al confirmar, y el item queda como tratado.</p>
-            ) : item.canSend && !slackReady && item.sent === null ? (
-              <p className="inote">Para responder desde acá, configurá el token de Slack (ver README).</p>
-            ) : (
-              item.action !== null && (
-                <p className="inote">
-                  Nada se envía desde acá: Claude ejecuta lo aprobado en la próxima corrida, y solo si la propuesta
-                  sigue siendo la misma.
-                </p>
-              )
-            )}
-          </div>
+          {sending === "error" && <p className="ierr">No se envió: {sendError}</p>}
+          {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
+            <section className="isub">
+              <h4>Tu nota</h4>
+              <p>{item.noteText}</p>
+            </section>
+          )}
+          {item.summary !== "" && (
+            <section className="isub">
+              <h4>Resumen</h4>
+              <p>{item.summary}</p>
+            </section>
+          )}
+          {item.suggestion !== "" && (
+            <section className="isub">
+              <h4>Sugerencia</h4>
+              <p>{item.suggestion}</p>
+            </section>
+          )}
+          {item.findings.length > 0 && (
+            <section className="isub">
+              <h4>Hallazgos</h4>
+              <ul className="ifind">
+                {item.findings.map((f, i) => (
+                  <li key={i}>
+                    <span className={`isev ${f.severity.toLowerCase()}`}>{f.severity}</span>
+                    <span>
+                      {f.location !== "" && <code>{f.location}</code>} {f.text}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          )}
+          {sendable && (
+            <label className="isub iprop">
+              <span className="ilabel">
+                <span>{item.action?.label ?? "Respuesta"}</span>
+                <span className="dim">Slack · {isDm(item.url) ? "DM" : "hilo"}</span>
+              </span>
+              <textarea
+                rows={5}
+                value={text}
+                placeholder="Escribí la respuesta…"
+                disabled={sending === "sending"}
+                onChange={(e) => onDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && e.metaKey) {
+                    e.preventDefault();
+                    send();
+                  }
+                }}
+              />
+            </label>
+          )}
+          {item.sent !== null && (
+            <section className="isub isent">
+              <h4>
+                Enviado {clock(item.sent.at)} ·{" "}
+                <a href={item.sent.permalink} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
+                  ver en Slack ↗
+                </a>
+              </h4>
+              <p>{item.sent.text}</p>
+            </section>
+          )}
+          {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+            <label className="isub iprop">
+              <span className="ilabel">
+                <span>{item.action.label}</span>
+                <span className="dim">{item.action.target}</span>
+              </span>
+              <textarea rows={5} value={text} disabled={item.approved} onChange={(e) => onDraft(e.target.value)} />
+            </label>
+          )}
+          {sendable ? (
+            <p className="inote">Se envía como vos, al confirmar, y el item queda como tratado.</p>
+          ) : item.canSend && !slackReady && item.sent === null ? (
+            <p className="inote">Para responder desde acá, configurá el token de Slack (ver README).</p>
+          ) : (
+            item.action !== null && (
+              <p className="inote">
+                Nada se envía desde acá: Claude ejecuta lo aprobado en la próxima corrida, y solo si la propuesta sigue
+                siendo la misma.
+              </p>
+            )
+          )}
         </div>
       )}
     </article>
