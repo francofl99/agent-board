@@ -512,8 +512,6 @@ html.edge-notch body { overflow: hidden; }
   border: none; background: none; text-align: left;
 }
 .ititle { font-size: 14.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.ihint { font-size: 13px; color: var(--dim2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.irow.hot .ihint { color: var(--wait-ink); }
 .irow.resolved .ititle { text-decoration: line-through; text-decoration-color: var(--dim2); }
 .itag { flex: none; padding: 3px 8px; border-radius: 6px; font-family: var(--mono); font-size: 11px; background: var(--bg3); color: var(--dim); white-space: nowrap; }
 .itag.ok { background: var(--ok-row); color: var(--ok-ink); }
@@ -527,6 +525,12 @@ html.edge-notch body { overflow: hidden; }
 .ibody h4, .ilabel { margin: 0 0 6px; font-family: var(--mono); font-size: 10.5px; font-weight: 500; letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim2); }
 .ibody p { margin: 0; font-size: 13.5px; line-height: 1.55; color: var(--dim); overflow-wrap: anywhere; }
 .ibody a { font-size: 13px; width: fit-content; }
+.rt { display: flex; flex-direction: column; gap: 8px; font-size: 13.5px; line-height: 1.55; color: var(--dim); }
+.rt-list { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
+.rt-list li::marker { color: var(--dim2); }
+.rt strong { font-weight: 600; color: var(--txt); }
+.rt code { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--bg3); color: var(--txt); overflow-wrap: anywhere; }
+.rt a { font-size: inherit; overflow-wrap: anywhere; }
 .ifind { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.5; color: var(--dim); }
 .ifind li { display: flex; gap: 10px; align-items: baseline; }
 .ifind code { font-family: var(--mono); font-size: 12px; color: var(--acc); }
@@ -567,7 +571,6 @@ html.edge-notch body { overflow: hidden; }
 }
 @media (max-width: 600px) {
   .icount, .tabs .n { display: none; }
-  .ihint { display: none; }
 }
 
 /* split view ----------------------------------------------------------- */
