@@ -1,6 +1,7 @@
 import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { getSlack, launchAutopilot, openLink } from "./api";
 import { ago, clock } from "./format";
+import { RichText } from "./RichText";
 import { SOURCE_NAME, SourceIcon } from "./SourceIcon";
 import type { InboxItem, InboxResponse, InboxSource, InboxStatus } from "./types";
 
@@ -110,7 +111,6 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
         </span>
         <button className="imain" aria-expanded={open} onClick={onToggle}>
           <span className="ititle">{item.title}</span>
-          <span className="ihint">{item.hint}</span>
         </button>
         {item.approved && <span className="itag ok">aprobada · próxima corrida</span>}
         {item.sent !== null && <span className="itag ok">enviado {clock(item.sent.at)}</span>}
@@ -163,19 +163,19 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
           {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
             <section className="isub">
               <h4>Tu nota</h4>
-              <p>{item.noteText}</p>
+              <RichText text={item.noteText} onLink={viaBrowserProfile} />
             </section>
           )}
           {item.summary !== "" && (
             <section className="isub">
               <h4>Resumen</h4>
-              <p>{item.summary}</p>
+              <RichText text={item.summary} onLink={viaBrowserProfile} />
             </section>
           )}
           {item.suggestion !== "" && (
             <section className="isub">
               <h4>Sugerencia</h4>
-              <p>{item.suggestion}</p>
+              <RichText text={item.suggestion} onLink={viaBrowserProfile} />
             </section>
           )}
           {item.findings.length > 0 && (
