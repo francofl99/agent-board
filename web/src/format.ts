@@ -65,5 +65,6 @@ export function statusClass(status: string, dismissed = false): string {
 
 export function altTarget(s: { provider: string; client: string }): string {
   if (s.provider === "codex") return s.client === "desktop" ? "codex-cli" : "codex-desktop";
+  if (s.provider === "antigravity") return "antigravity-desktop";
   return s.client === "desktop" ? "claude-cli" : "claude-desktop";
 }

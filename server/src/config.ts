@@ -7,6 +7,7 @@ export interface AppConfig {
   claudeSessionsDir: string; // live process registry
   codexDir: string;
   codexIndexFile: string;
+  antigravityDir: string;
   refreshMs: number;
   fleetWindowHours: number; // how far back a dead session still shows in Fleet
   port: number;
@@ -37,6 +38,7 @@ export function defaultConfig(): AppConfig {
     claudeSessionsDir: path.join(home, ".claude", "sessions"),
     codexDir: path.join(home, ".codex", "sessions"),
     codexIndexFile: path.join(home, ".codex", "session_index.jsonl"),
+    antigravityDir: path.join(home, ".gemini", "antigravity"),
     refreshMs: 5000,
     fleetWindowHours: 24,
     port: 4319,

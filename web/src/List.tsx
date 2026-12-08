@@ -1,7 +1,7 @@
 import { type CSSProperties, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { getDetail } from "./api";
 import { ago, clock, shortModel, usd } from "./format";
-import { ProviderIcon } from "./ProviderIcon";
+import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import {
   firstLine,
   groupByProject,
@@ -119,7 +119,7 @@ function Row({ s, n, selected, open, byProject, onToggle, onDismiss }: RowProps)
           )}
         </span>
         <span className="lname">
-          <span className={`lprov ${s.provider}`}>
+          <span className={`lprov ${s.provider}`} title={PROVIDER_LABEL[s.provider] ?? s.provider}>
             <ProviderIcon provider={s.provider} size={11} />
           </span>
           <span className="nm">{s.name}</span>

@@ -73,6 +73,35 @@ function codexTool(name: string, input: unknown): { name: string; meta: string }
   return { name, meta: clean(text, 120) };
 }
 
+const AGY_REQUEST_RE = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/;
+const AGY_META_BLOCKS_RE = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>/g;
+
+function unquoteArg(val: unknown): string {
+  if (typeof val !== "string") return "";
+  const trimmed = val.trim();
+  if (trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    try {
+      const parsed = JSON.parse(trimmed);
+      if (typeof parsed === "string") return parsed;
+    } catch {
+      /* keep raw */
+    }
+  }
+  return trimmed;
+}
+
+function antigravityToolMeta(args: any, files: string[]): string {
+  if (args === null || typeof args !== "object") return "";
+  const filePath = unquoteArg(args.Path ?? args.path ?? args.file_path);
+  if (filePath !== "" && !files.includes(filePath)) files.unshift(filePath);
+  const summary = unquoteArg(args.toolSummary);
+  const first =
+    filePath ||
+    summary ||
+    unquoteArg(args.CommandLine ?? args.command ?? args.query ?? args.url ?? args.Prompt ?? args.Role);
+  return first !== "" ? clean(first, 120) : "";
+}
+
 export async function readTranscript(filePath: string, provider: Provider): Promise<Transcript> {
   const events: TimelineEvent[] = [];
   const files: string[] = [];
@@ -89,7 +118,7 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
     } catch {
       continue;
     }
-    const at = typeof o.timestamp === "string" ? o.timestamp : "";
+    const at = typeof o.timestamp === "string" ? o.timestamp : typeof o.created_at === "string" ? o.created_at : "";
     const add = (kind: EventKind, text: string, meta: string) => {
       if (text === "" && meta === "") return;
       total++;
@@ -111,6 +140,22 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
             pushFile(files, b.input);
             add("tool", String(b.name ?? "tool"), toolMeta(b.input));
           }
+        }
+      }
+    } else if (provider === "antigravity") {
+      if (o.type === "USER_INPUT" && o.source === "USER_EXPLICIT") {
+        const raw = typeof o.content === "string" ? o.content : "";
+        const m = raw.match(AGY_REQUEST_RE);
+        const t = (m ? m[1] : raw.replace(AGY_META_BLOCKS_RE, " ")).trim();
+        if (t !== "") add("prompt", clean(t, 260), "");
+      } else if (o.type === "PLANNER_RESPONSE") {
+        const calls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
+        for (const tc of calls) {
+          if (!tc || typeof tc !== "object") continue;
+          add("tool", String(tc.name ?? "tool"), antigravityToolMeta(tc.args, files));
+        }
+        if (typeof o.content === "string" && o.content.trim() !== "") {
+          add("assistant", clean(o.content, 220), "");
         }
       }
     } else {

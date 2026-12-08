@@ -121,7 +121,7 @@ function providersFromArgv(): NotionConfig["providers"] | undefined {
   const list = val
     .split(",")
     .map((p) => p.trim().toLowerCase())
-    .filter((p) => p === "claude" || p === "codex" || p === "opencode");
+    .filter((p) => p === "claude" || p === "codex" || p === "antigravity" || p === "opencode");
   return list.length > 0 ? (list as NotionConfig["providers"]) : undefined;
 }
 
