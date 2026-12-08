@@ -23,7 +23,7 @@ export interface NotionConfig {
   summary: SummaryConfig | null; // AI summarizer; null => feature disabled
 }
 
-const ALL_PROVIDERS: Provider[] = ["claude", "codex", "opencode"];
+const ALL_PROVIDERS: Provider[] = ["claude", "codex", "antigravity", "opencode"];
 
 function parseProviders(raw: unknown): Provider[] | null {
   const list = Array.isArray(raw)
@@ -139,12 +139,14 @@ const DERIVED_STATUSES = new Set<string>(Object.values(STATUS_LABEL));
 const PROVIDER_LABEL: Record<Provider, string> = {
   claude: "Claude",
   codex: "Codex",
+  antigravity: "Antigravity",
   opencode: "OpenCode",
 };
 // Page icon (card avatar) per provider.
 export const PAGE_ICON: Record<Provider, string> = {
   claude: "🟠",
   codex: "🟢",
+  antigravity: "🟣",
   opencode: "🟡",
 };
 
@@ -299,6 +301,7 @@ const DB_SCHEMA = {
       options: [
         { name: "Claude", color: "orange" },
         { name: "Codex", color: "green" },
+        { name: "Antigravity", color: "purple" },
         { name: "OpenCode", color: "yellow" },
       ],
     },

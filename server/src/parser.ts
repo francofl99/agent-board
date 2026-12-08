@@ -3,9 +3,11 @@ import path from "node:path";
 import readline from "node:readline";
 import os from "node:os";
 import type { Client, RawSession, SessionStatus } from "./types.js";
+import { deriveAntigravityStatus, primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
 
 export const PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
 export const CODEX_DIR = path.join(os.homedir(), ".codex", "sessions");
+export const ANTIGRAVITY_DIR = path.join(os.homedir(), ".gemini", "antigravity");
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000; // session touched < 10 min ago => "active now"
 const MAX_LEN = 140;
 // GitHub PR URLs anywhere in the transcript (tool output, assistant text). The \d+
@@ -395,9 +397,177 @@ export async function scanCodexSessions(root: string = CODEX_DIR): Promise<RawSe
   return out;
 }
 
+const AGY_REQUEST_RE = /<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/;
+const AGY_MODEL_RE = /`Model Selection` from .*? to ([^.\n]+)/;
+const AGY_META_BLOCKS_RE = /<(ADDITIONAL_METADATA|USER_SETTINGS_CHANGE)>[\s\S]*?<\/\1>/g;
+
+function extractAntigravityUserText(content: string): string {
+  const m = content.match(AGY_REQUEST_RE);
+  if (m) return m[1].trim();
+  return content.replace(AGY_META_BLOCKS_RE, " ").trim();
+}
+
+export async function parseAntigravitySession(filePath: string): Promise<RawSession | null> {
+  const stat = await fs.stat(filePath).catch(() => null);
+  if (stat === null) return null;
+
+  // Layout: <antigravityDir>/brain/<conversation-id>/.system_generated/logs/transcript.jsonl
+  const id = path.basename(path.resolve(filePath, "../../.."));
+  let firstUserText = "";
+  let lastUserText = "";
+  let lastAssistantText = "";
+  let lastMsgText = "";
+  let lastMsgRole = "";
+  let messageCount = 0;
+  let hasUserInput = false;
+  let lastStepKind: "user" | "tool_call" | "ask_user" | "assistant" | "tool_result" | "" = "";
+  let model = "";
+  let tokensOut = 0;
+  let tokensIn = 0;
+  let cacheRead = 0;
+  let startedAt = "";
+  const prs = new Set<string>();
+  const recent: { role: string; text: string }[] = [];
+
+  const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
+  for await (const line of rl) {
+    if (line.trim() === "") continue;
+    for (const m of line.matchAll(PR_RE)) prs.add(m[0]);
+    let o: any;
+    try {
+      o = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (typeof o.created_at === "string" && startedAt === "") startedAt = o.created_at;
+    const type = o.type;
+
+    if (type === "USER_INPUT") {
+      const rawContent = typeof o.content === "string" ? o.content : "";
+      const modelMatch = rawContent.match(AGY_MODEL_RE);
+      if (modelMatch) model = modelMatch[1].trim();
+      if (o.source === "USER_EXPLICIT") hasUserInput = true;
+      const text = extractAntigravityUserText(rawContent);
+      messageCount++;
+      lastStepKind = "user";
+      if (text !== "") {
+        if (firstUserText === "") firstUserText = text;
+        lastUserText = text;
+        lastMsgText = text;
+        lastMsgRole = "user";
+        recent.push({ role: "user", text: truncate(text, 500) });
+        if (recent.length > 8) recent.shift();
+      }
+    } else if (type === "PLANNER_RESPONSE") {
+      tokensIn += Number(o.input_tokens ?? 0) || 0;
+      cacheRead += Number(o.cache_read_tokens ?? 0) || 0;
+      tokensOut += Number(o.output_tokens ?? 0) || 0;
+      const calls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
+      const text = typeof o.content === "string" ? o.content.trim() : "";
+      messageCount++;
+      if (calls.length > 0) {
+        const asksUser = calls.some((c: any) => c?.name === "ask_question");
+        lastStepKind = asksUser ? "ask_user" : "tool_call";
+      } else if (text !== "") {
+        lastStepKind = "assistant";
+      }
+      if (text !== "") {
+        lastAssistantText = text;
+        lastMsgText = text;
+        lastMsgRole = "assistant";
+        recent.push({ role: "assistant", text: truncate(text, 500) });
+        if (recent.length > 8) recent.shift();
+      }
+    } else if (type === "GENERIC") {
+      lastStepKind = "tool_result";
+    }
+  }
+
+  // Subagent conversations only carry SYSTEM_MESSAGE + model steps, never USER_EXPLICIT input.
+  if (!hasUserInput) return null;
+
+  let status: SessionStatus = "idle";
+  if (lastStepKind === "user" || lastStepKind === "tool_call" || lastStepKind === "tool_result") {
+    status = "working";
+  } else if (lastStepKind === "assistant" || lastStepKind === "ask_user") {
+    status = "waiting_user";
+  }
+
+  const scheduledTask = firstUserText.match(/<scheduled-task name="([^"]+)"/)?.[1] ?? "";
+  const title = truncate(firstUserText || id);
+  const preview = truncate(lastAssistantText || lastUserText || firstUserText || "");
+  const lastActivity = stat.mtime.toISOString();
+
+  return {
+    id,
+    provider: "antigravity",
+    client: "desktop",
+    status,
+    projectSlug: "antigravity",
+    projectPath: null,
+    gitBranch: null,
+    title,
+    preview,
+    lastMessage: truncate(lastMsgText),
+    lastMessageRole: lastMsgRole as "user" | "assistant" | "",
+    pullRequests: [...prs],
+    running: [],
+    model,
+    tokensOut,
+    tokensIn,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: 0,
+    startedAt: startedAt || lastActivity,
+    recentMessages: recent,
+    scheduledTask,
+    syncKey: id,
+    messageCount,
+    lastActivity,
+    sizeBytes: stat.size,
+    active: Date.now() - stat.mtimeMs < ACTIVE_WINDOW_MS,
+    filePath,
+  };
+}
+
+export async function scanAntigravitySessions(root: string = ANTIGRAVITY_DIR): Promise<RawSession[]> {
+  const brainDir = path.join(root, "brain");
+  const [entries, state] = await Promise.all([
+    fs.readdir(brainDir, { withFileTypes: true }).catch(() => []),
+    readAntigravityState(root),
+  ]);
+  const out: RawSession[] = [];
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const summary = state.summaries.get(e.name);
+    if (summary && (summary.nestingDepth > 0 || summary.parentId !== "")) continue;
+    const filePath = path.join(brainDir, e.name, ".system_generated", "logs", "transcript.jsonl");
+    const s = await parseAntigravitySession(filePath);
+    if (!s) continue;
+    const annotation = state.annotations.get(s.id);
+    const curatedTitle = summary?.title || annotation?.title || "";
+    const ws = primaryWorkspace(summary);
+    const gitBranch = ws.singleWorkspace ? await readGitBranch(ws.projectPath) : null;
+    out.push({
+      ...s,
+      client: summary && /cli/i.test(summary.source) ? "cli" : "desktop",
+      status: deriveAntigravityStatus(s, summary),
+      title: curatedTitle !== "" ? truncate(curatedTitle) : s.title,
+      projectPath: ws.projectPath,
+      projectSlug: ws.projectSlug,
+      gitBranch,
+      running: state.runningChildren.get(s.id) ?? [],
+    });
+  }
+  return out;
+}
+
 export async function scanAllSessions(): Promise<RawSession[]> {
-  const [claude, codex] = await Promise.all([scanClaudeSessions(), scanCodexSessions()]);
-  const out = [...claude, ...codex];
+  const [claude, codex, antigravity] = await Promise.all([
+    scanClaudeSessions(),
+    scanCodexSessions(),
+    scanAntigravitySessions(),
+  ]);
+  const out = [...claude, ...codex, ...antigravity];
   out.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
   return out;
 }

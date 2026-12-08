@@ -1,8 +1,15 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { parseCodexSession, parseSession, walkJsonl } from "./parser.js";
+import { parseAntigravitySession, parseCodexSession, parseSession, walkJsonl } from "./parser.js";
 import { readCodexIndex, scanLiveClaude, type LiveProcess } from "./live.js";
 import { readCodexState, type CodexState } from "./codex.js";
+import {
+  deriveAntigravityStatus,
+  primaryWorkspace,
+  readAntigravityState,
+  readGitBranch,
+  type AntigravityState,
+} from "./antigravity.js";
 import { costUsd, loadPricing } from "./pricing.js";
 import { loadUserData, userDataFor } from "./store.js";
 import type { AppConfig } from "./config.js";
@@ -20,7 +27,7 @@ const cache = new Map<string, CacheEntry>();
 interface Candidate {
   filePath: string;
   slug: string;
-  provider: "claude" | "codex";
+  provider: "claude" | "codex" | "antigravity";
   mtimeMs: number;
 }
 
@@ -51,13 +58,30 @@ async function codexCandidates(cfg: AppConfig): Promise<Candidate[]> {
   return out;
 }
 
+async function antigravityCandidates(cfg: AppConfig): Promise<Candidate[]> {
+  const brainDir = path.join(cfg.antigravityDir, "brain");
+  const entries = await fs.readdir(brainDir, { withFileTypes: true }).catch(() => []);
+  const out: Candidate[] = [];
+  for (const e of entries) {
+    if (!e.isDirectory()) continue;
+    const filePath = path.join(brainDir, e.name, ".system_generated", "logs", "transcript.jsonl");
+    const st = await fs.stat(filePath).catch(() => null);
+    if (st && st.isFile()) {
+      out.push({ filePath, slug: e.name, provider: "antigravity", mtimeMs: st.mtimeMs });
+    }
+  }
+  return out;
+}
+
 async function parseCached(c: Candidate): Promise<RawSession | null> {
   const hit = cache.get(c.filePath);
   if (hit && hit.mtimeMs === c.mtimeMs) return hit.session;
   const s =
     c.provider === "claude"
       ? await parseSession(c.filePath, c.slug)
-      : await parseCodexSession(c.filePath);
+      : c.provider === "codex"
+        ? await parseCodexSession(c.filePath)
+        : await parseAntigravitySession(c.filePath);
   if (s === null) return null;
   cache.set(c.filePath, { mtimeMs: c.mtimeMs, session: s });
   return s;
@@ -70,44 +94,88 @@ export interface ScanResult {
 }
 
 export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
-  const [claude, codex, live, codexIndex, codexState, pricing, userData] = await Promise.all([
+  const [claude, codex, antigravity, live, codexIndex, codexState, agyState, pricing, userData] = await Promise.all([
     claudeCandidates(cfg),
     codexCandidates(cfg),
+    antigravityCandidates(cfg),
     scanLiveClaude(cfg),
     readCodexIndex(cfg),
     readCodexState(),
+    readAntigravityState(cfg.antigravityDir),
     loadPricing(),
     loadUserData(),
   ]);
 
   const liveByFileId = new Set([...live.values()].map((l) => l.sessionId));
   const cutoff = Date.now() - cfg.fleetWindowHours * 3600_000;
-  const candidates = [...claude, ...codex].filter(
+  const candidates = [...claude, ...codex, ...antigravity].filter(
     (c) => c.mtimeMs >= cutoff || liveByFileId.has(path.basename(c.filePath, ".jsonl"))
   );
 
   const sessions: FleetSession[] = [];
   for (const c of candidates) {
+    if (c.provider === "antigravity") {
+      const summary = agyState.summaries.get(c.slug);
+      if (summary && (summary.nestingDepth > 0 || summary.parentId !== "")) continue;
+    }
     const raw = await parseCached(c);
     if (raw === null || raw.scheduledTask !== "") continue; // routines are automation noise
     const proc = live.get(raw.id) ?? null;
     const idx = codexIndex.get(raw.id);
     const ud = userDataFor(userData, raw.id);
     const dismissed = ud.dismissedAt !== "" && raw.lastActivity <= ud.dismissedAt;
-    const projectPath = raw.projectPath ?? codexState.roots.get(raw.id) ?? null;
-    const alive = raw.provider === "codex" ? codexAlive(raw, projectPath, codexState) : proc !== null;
+
+    let title = raw.title;
+    let status = raw.status;
+    let client = proc?.client ?? raw.client;
+    let projectPath = raw.projectPath ?? codexState.roots.get(raw.id) ?? null;
+    let projectSlug = raw.projectSlug === "codex" && projectPath !== null ? projectPath : raw.projectSlug;
+    let gitBranch = raw.gitBranch;
+    let running = raw.running;
+    let alive: boolean;
+    let curatedName = "";
+
+    if (raw.provider === "antigravity") {
+      const summary = agyState.summaries.get(raw.id);
+      const annotation = agyState.annotations.get(raw.id);
+      curatedName = summary?.title || annotation?.title || "";
+      if (curatedName !== "") title = curatedName;
+      status = deriveAntigravityStatus(raw, summary);
+      client = summary && /cli/i.test(summary.source) ? "cli" : "desktop";
+      const ws = primaryWorkspace(summary);
+      projectPath = ws.projectPath;
+      projectSlug = ws.projectSlug;
+      gitBranch = ws.singleWorkspace ? await readGitBranch(ws.projectPath) : null;
+      alive = antigravityAlive(raw.id, agyState);
+      running = alive ? [...raw.running, ...(agyState.runningChildren.get(raw.id) ?? [])] : [];
+    } else if (raw.provider === "codex") {
+      curatedName = idx?.threadName ?? "";
+      alive = codexAlive(raw, projectPath, codexState);
+      running = alive ? raw.running : [];
+    } else {
+      alive = proc !== null;
+      running = alive ? raw.running : [];
+    }
+
     sessions.push({
       ...raw,
+      title,
+      status,
       projectPath,
-      projectSlug: raw.projectSlug === "codex" && projectPath !== null ? projectPath : raw.projectSlug,
-      client: proc?.client ?? raw.client,
+      projectSlug,
+      gitBranch,
+      client,
       // Nothing can still be running under a session whose process is gone: a
       // transcript abandoned mid-task would otherwise show ghosts forever.
-      running: alive ? raw.running : [],
-      name: sessionName(raw, proc, idx?.threadName ?? ""),
+      running,
+      name: sessionName({ ...raw, title }, proc, curatedName),
       processName: proc?.name ?? "",
       pid: proc?.pid ?? null,
-      liveStatus: deriveLiveStatus(raw, alive, raw.provider === "codex" && codexState.unread.has(raw.id)),
+      liveStatus: deriveLiveStatus(
+        { ...raw, status },
+        alive,
+        raw.provider === "codex" && codexState.unread.has(raw.id)
+      ),
       costUsd: costUsd(raw, pricing),
       group: ud.group,
       notes: ud.notes,
@@ -124,6 +192,7 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       { path: cfg.claudeProjectsDir, found: claude.length },
       { path: cfg.claudeSessionsDir, found: live.size },
       { path: cfg.codexDir, found: codex.length },
+      { path: cfg.antigravityDir, found: antigravity.length },
     ],
   };
 }
@@ -133,8 +202,8 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
 // renamed the session yourself.
 function sessionName(raw: RawSession, proc: LiveProcess | null, threadName: string): string {
   if (proc !== null && proc.nameSource === "user" && proc.name !== "") return proc.name;
-  // Codex curates a thread name; Claude's title is the curated one there.
-  if (raw.provider === "codex" && threadName !== "") return threadName;
+  // Codex and Antigravity curate a thread name; Claude's title is the curated one there.
+  if ((raw.provider === "codex" || raw.provider === "antigravity") && threadName !== "") return threadName;
   return raw.title || threadName || proc?.name || raw.id;
 }
 
@@ -144,6 +213,13 @@ function sessionName(raw: RawSession, proc: LiveProcess | null, threadName: stri
 function codexAlive(raw: RawSession, projectPath: string | null, state: CodexState): boolean {
   if (raw.client === "cli") return projectPath !== null && state.cliCwds.has(projectPath);
   return state.appRunning;
+}
+
+function antigravityAlive(id: string, state: AntigravityState): boolean {
+  if (!state.appRunning) return false;
+  const summary = state.summaries.get(id);
+  if (summary && (summary.killed || summary.archived)) return false;
+  return true;
 }
 
 // A session nobody is running is "ended", whatever its last turn looked like.

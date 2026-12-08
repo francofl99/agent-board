@@ -1,5 +1,5 @@
 export type LiveStatus = "working" | "waiting_input" | "idle" | "ended";
-export type Provider = "claude" | "codex" | "opencode";
+export type Provider = "claude" | "codex" | "antigravity" | "opencode";
 export type Client = "cli" | "desktop" | "";
 
 export interface Session {
@@ -79,6 +79,7 @@ export interface Settings {
   claudeSessionsDir: string;
   codexDir: string;
   codexIndexFile: string;
+  antigravityDir: string;
   refreshMs: number;
   fleetWindowHours: number;
   port: number;

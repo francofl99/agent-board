@@ -49,6 +49,8 @@
   --claude-bg: oklch(0.33 0.055 40);
   --codex: oklch(0.845 0.09 205);
   --codex-bg: oklch(0.32 0.045 205);
+  --antigravity: oklch(0.82 0.125 280);
+  --antigravity-bg: oklch(0.32 0.06 280);
   --sel: oklch(0.295 0.012 260);
   color-scheme: dark;
 }
@@ -344,6 +346,7 @@ html.edge-notch body { overflow: hidden; }
   background: var(--claude-bg); color: var(--claude);
 }
 .lprov.codex { background: var(--codex-bg); color: var(--codex); }
+.lprov.antigravity { background: var(--antigravity-bg); color: var(--antigravity); }
 .lname .nm { font-size: 14.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lhint, .lwhere { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .lhint { font-size: 13.5px; color: var(--dim2); }

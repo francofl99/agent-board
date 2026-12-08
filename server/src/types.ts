@@ -1,4 +1,4 @@
-export type Provider = "claude" | "codex" | "opencode";
+export type Provider = "claude" | "codex" | "antigravity" | "opencode";
 
 // Which app the session was started from. Orthogonal to the provider: a Claude
 // session may live in the terminal or in the desktop app.

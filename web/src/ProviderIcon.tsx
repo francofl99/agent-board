@@ -1,10 +1,20 @@
 import type { Provider } from "./types";
 
-// Drawn rather than imported: two marks that read at 12px and tell the providers
-// apart at a glance — Claude's radial burst, Codex's six-lobed knot.
+// Drawn rather than imported: marks that read at 12px and tell the providers
+// apart at a glance — Claude's radial burst, Codex's six-lobed knot, Antigravity's four-point star.
 const CLAUDE_RAYS = [0, 45, 90, 135, 180, 225, 270, 315];
 
 export function ProviderIcon({ provider, size = 12 }: { provider: Provider; size?: number }) {
+  if (provider === "antigravity") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+        <path
+          d="M12 1.8C12 8.2 15.8 12 22.2 12C15.8 12 12 15.8 12 22.2C12 15.8 8.2 12 1.8 12C8.2 12 12 8.2 12 1.8Z"
+          fill="currentColor"
+        />
+      </svg>
+    );
+  }
   if (provider === "codex") {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -46,5 +56,6 @@ export function ProviderIcon({ provider, size = 12 }: { provider: Provider; size
 export const PROVIDER_LABEL: Record<string, string> = {
   claude: "Claude Code",
   codex: "Codex",
+  antigravity: "Antigravity",
   opencode: "OpenCode",
 };

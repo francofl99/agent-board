@@ -1,11 +1,17 @@
 import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
 import { promisify } from "node:util";
 import type { LinkBrowser } from "./config.js";
 import type { Client, Provider } from "./types.js";
 
 const run = promisify(execFile);
 
-export type OpenTarget = "claude-cli" | "claude-desktop" | "codex-cli" | "codex-desktop";
+export type OpenTarget =
+  | "claude-cli"
+  | "claude-desktop"
+  | "codex-cli"
+  | "codex-desktop"
+  | "antigravity-desktop";
 
 export interface OpenOption {
   target: OpenTarget;
@@ -20,6 +26,9 @@ export function optionsFor(provider: Provider, sessionId: string): OpenOption[] 
       { target: "codex-desktop", label: "Codex Desktop", hint: `codex://threads/${sessionId}` },
     ];
   }
+  if (provider === "antigravity") {
+    return [{ target: "antigravity-desktop", label: "Antigravity", hint: "open -a Gemini" }];
+  }
   return [
     { target: "claude-cli", label: "Claude CLI", hint: `claude --resume ${sessionId}` },
     { target: "claude-desktop", label: "Claude Desktop", hint: "claude://resume" },
@@ -29,6 +38,7 @@ export function optionsFor(provider: Provider, sessionId: string): OpenOption[] 
 export function defaultTarget(provider: Provider, client: Client): OpenTarget {
   const desktop = client === "desktop";
   if (provider === "codex") return desktop ? "codex-desktop" : "codex-cli";
+  if (provider === "antigravity") return "antigravity-desktop";
   return desktop ? "claude-desktop" : "claude-cli";
 }
 
@@ -95,6 +105,12 @@ export async function openSession(
       const url = `codex://threads/${sessionId}`;
       await run("open", [url]);
       return url;
+    }
+    case "antigravity-desktop": {
+      const hasStandalone = await fs.stat("/Applications/Antigravity.app").then(() => true, () => false);
+      const app = hasStandalone ? "Antigravity" : "Gemini";
+      await run("open", ["-a", app]);
+      return `open -a ${app}`;
     }
   }
 }

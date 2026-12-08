@@ -37,6 +37,7 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
         ["Claude live", cfg.claudeSessionsDir],
         ["Codex", cfg.codexDir],
         ["Codex índice", cfg.codexIndexFile],
+        ["Antigravity", cfg.antigravityDir],
       ];
 
   return (
