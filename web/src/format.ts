@@ -68,3 +68,58 @@ export function altTarget(s: { provider: string; client: string }): string {
   if (s.provider === "antigravity") return "antigravity-desktop";
   return s.client === "desktop" ? "claude-cli" : "claude-desktop";
 }
+
+export function formatDurationMs(ms: number): string {
+  if (!isFinite(ms) || ms <= 0) return "0m";
+  const totalMin = Math.round(ms / 60_000);
+  if (totalMin < 1) return "<1m";
+  if (totalMin < 60) return `${totalMin}m`;
+  const h = Math.floor(totalMin / 60);
+  const m = totalMin % 60;
+  return m === 0 ? `${h}h` : `${h}h ${String(m).padStart(2, "0")}m`;
+}
+
+export function formatClockMs(ms: number): string {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export function localYmd(d: Date = new Date()): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
+export function parseLocalYmd(ymd: string): Date {
+  const [y, m, d] = ymd.split("-").map(Number);
+  return new Date(y, (m || 1) - 1, d || 1, 0, 0, 0, 0);
+}
+
+const WEEKDAYS = ["Dom", "Lun", "Mar", "Mié", "Jue", "Vie", "Sáb"];
+const MONTHS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+export function dayHeading(ymd: string): string {
+  const today = localYmd(new Date());
+  const yestDate = new Date();
+  yestDate.setDate(yestDate.getDate() - 1);
+  const yesterday = localYmd(yestDate);
+  const d = parseLocalYmd(ymd);
+  const base = `${WEEKDAYS[d.getDay()]} ${d.getDate()} ${MONTHS[d.getMonth()]}`;
+  if (ymd === today) return `Hoy · ${base}`;
+  if (ymd === yesterday) return `Ayer · ${base}`;
+  return base;
+}
+
+export function shortDay(ymd: string): string {
+  const d = parseLocalYmd(ymd);
+  return `${WEEKDAYS[d.getDay()]} ${d.getDate()}`;
+}
+
+export function compactDay(ymd: string): string {
+  const d = parseLocalYmd(ymd);
+  return `${d.getDate()}/${d.getMonth() + 1}`;
+}
+
+export function combineDateAndTime(ymd: string, hhmm: string): number {
+  const [y, m, day] = ymd.split("-").map(Number);
+  const [h, min] = hhmm.split(":").map(Number);
+  return new Date(y, (m || 1) - 1, day || 1, h || 0, min || 0, 0, 0).getTime();
+}

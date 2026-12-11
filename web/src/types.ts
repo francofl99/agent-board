@@ -82,6 +82,8 @@ export interface Settings {
   antigravityDir: string;
   refreshMs: number;
   fleetWindowHours: number;
+  timeWindowDays: number;
+  timeGapMinutes: number;
   port: number;
 }
 
@@ -142,4 +144,158 @@ export interface InboxResponse {
     notes: Partial<Record<InboxSource | "autopilot", string>>;
   };
   items: InboxItem[];
+}
+
+export type TimeProvider = Provider | "manual";
+
+export interface TimeEntry {
+  id: string;
+  sessionId: string | null;
+  kind: "auto" | "manual";
+  provider: TimeProvider;
+  title: string;
+  originalTitle: string;
+  project: string;
+  originalProject: string;
+  gitBranch: string | null;
+  model: string;
+  tags: string[];
+  notes: string;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  originalStartMs: number;
+  originalEndMs: number;
+  date: string;
+  edited: boolean;
+  hidden: boolean;
+  live: boolean;
+  costUsd: number;
+}
+
+export interface TimeSessionSummary {
+  sessionId: string;
+  provider: Provider;
+  title: string;
+  originalTitle: string;
+  project: string;
+  originalProject: string;
+  gitBranch: string | null;
+  model: string;
+  tags: string[];
+  notes: string;
+  totalMs: number;
+  blockCount: number;
+  firstStartMs: number;
+  lastEndMs: number;
+  costUsd: number;
+  edited: boolean;
+  hidden: boolean;
+  live: boolean;
+  entries: TimeEntry[];
+}
+
+export interface DailyBucket {
+  date: string;
+  totalMs: number;
+  wallClockMs: number;
+  byProject: Record<string, number>;
+}
+
+export interface ProjectBreakdown {
+  project: string;
+  totalMs: number;
+  wallClockMs: number;
+  share: number;
+  sessionCount: number;
+  entryCount: number;
+  costUsd: number;
+}
+
+export interface ProviderBreakdown {
+  provider: TimeProvider;
+  totalMs: number;
+  sessionCount: number;
+  entryCount: number;
+  costUsd: number;
+}
+
+export interface TagBreakdown {
+  tag: string;
+  totalMs: number;
+  entryCount: number;
+}
+
+export interface TimeReport {
+  range: { from: string; to: string; fromMs: number; toMs: number };
+  summary: {
+    totalMs: number;
+    wallClockMs: number;
+    overlapMs: number;
+    parallelism: number;
+    entryCount: number;
+    sessionCount: number;
+    projectCount: number;
+    activeDays: number;
+    totalCostUsd: number;
+    activeNowCount: number;
+    hiddenCount: number;
+  };
+  daily: DailyBucket[];
+  byProject: ProjectBreakdown[];
+  byProvider: ProviderBreakdown[];
+  byTag: TagBreakdown[];
+  entries: TimeEntry[];
+  sessions: TimeSessionSummary[];
+  facets: {
+    projects: string[];
+    tags: string[];
+    providers: TimeProvider[];
+  };
+  meta: {
+    windowDays: number;
+    gapMinutes: number;
+    cachedFiles: number;
+    scannedAt: string;
+  };
+}
+
+export interface TimeQueryParams {
+  from?: string;
+  to?: string;
+  gap?: number;
+  project?: string;
+  provider?: string;
+  tag?: string;
+  q?: string;
+  includeHidden?: boolean;
+}
+
+export interface SessionOverridePatch {
+  title?: string | null;
+  project?: string | null;
+  tags?: string[] | null;
+  notes?: string | null;
+  hidden?: boolean | null;
+  reset?: boolean;
+}
+
+export interface EntryOverridePatch {
+  title?: string | null;
+  project?: string | null;
+  tags?: string[] | null;
+  notes?: string | null;
+  startMs?: number | null;
+  endMs?: number | null;
+  hidden?: boolean | null;
+  reset?: boolean;
+}
+
+export interface ManualEntryInput {
+  title: string;
+  project: string;
+  tags: string[];
+  notes: string;
+  startMs: number;
+  endMs: number;
 }
