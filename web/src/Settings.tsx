@@ -4,10 +4,13 @@ import { AUTO } from "./useTheme";
 import type { FleetResponse, Settings as AppSettings, Theme } from "./types";
 
 const SHORTCUTS: [string, string][] = [
+  ["Cambiar de vista (Sesiones / Bandeja / Tiempos)", "t"],
+  ["Colapsar / expandir barra lateral", "["],
+  ["Pantalla dividida", "v"],
   ["Mover la selección", "↑ / ↓"],
-  ["Desplegar la sesión", "Espacio"],
-  ["Dar por cerrada", "x"],
+  ["Dar por cerrada / tratado", "x"],
   ["Buscar", "/"],
+  ["Nueva entrada manual (en Tiempos)", "n"],
   ["Limpiar la búsqueda / volver", "Esc"],
   ["Anotar algo para la próxima corrida", "⌘⇧A"],
 ];
@@ -114,10 +117,11 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
         </div>
 
         <div>
-          <h2>Refresco</h2>
+          <h2>Refresco y tiempos</h2>
           <div className="sub">
             Escaneo cada {((cfg?.refreshMs ?? 5000) / 1000).toFixed(0)}s · el Fleet muestra lo vivo y lo
-            tocado en las últimas {cfg?.fleetWindowHours ?? 24}h.
+            tocado en las últimas {cfg?.fleetWindowHours ?? 24}h · Tiempos cubre los últimos{" "}
+            {cfg?.timeWindowDays ?? 30} días agrupando bloques con pausas de {cfg?.timeGapMinutes ?? 15}m.
           </div>
         </div>
 

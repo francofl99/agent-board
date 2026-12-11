@@ -1,22 +1,33 @@
 import { useCallback, useEffect, useState } from "react";
-import { getFleet, getInbox, saveDecision, saveUser, sendReply } from "./api";
+import { getFleet, getInbox, getTimeReport, saveDecision, saveUser, sendReply } from "./api";
+import { localYmd } from "./format";
 import { type Decide, Inbox } from "./Inbox";
 import { List } from "./List";
-import { groupByStatus } from "./sessions";
+import { groupByStatus, projectOf } from "./sessions";
 import { Settings } from "./Settings";
+import { type AppView, Sidebar } from "./Sidebar";
+import { TimeTracker } from "./TimeTracker";
 import { useTheme } from "./useTheme";
 import type { InboxItem, InboxResponse, Session } from "./types";
 
-type View = "sessions" | "inbox" | "split";
 type Pane = "sessions" | "inbox";
 const VIEW_KEY = "agent-board.view";
+const RAIL_KEY = "agent-board.railCollapsed";
 
-function readView(): View {
+function readView(): AppView {
   try {
     const v = localStorage.getItem(VIEW_KEY);
-    return v === "inbox" || v === "split" ? v : "sessions";
+    return v === "inbox" || v === "time" || v === "split" ? v : "sessions";
   } catch {
     return "sessions";
+  }
+}
+
+function readCollapsed(): boolean {
+  try {
+    return localStorage.getItem(RAIL_KEY) === "1";
+  } catch {
+    return false;
   }
 }
 
@@ -49,53 +60,48 @@ function usePoll<T>(load: () => Promise<T>, every: (d: T) => number) {
   return { data, setData, error };
 }
 
-interface TabsProps {
-  view: View;
-  onView: (v: View) => void;
-  waiting: number;
-  inbox: number;
-}
-
-function Tabs({ view, onView, waiting, inbox }: TabsProps) {
-  return (
-    <nav className="tabs" aria-label="Vistas">
-      <button aria-current={view === "sessions" ? "page" : undefined} onClick={() => onView("sessions")}>
-        Sesiones <span className="n">{waiting}</span>
-      </button>
-      <button aria-current={view === "inbox" ? "page" : undefined} onClick={() => onView("inbox")}>
-        Bandeja <span className="n">{inbox}</span>
-      </button>
-      <button
-        className="split-btn"
-        aria-current={view === "split" ? "page" : undefined}
-        onClick={() => onView("split")}
-        title="Pantalla dividida (v)"
-        aria-label="Pantalla dividida"
-      >
-        <svg width="14" height="14" viewBox="0 0 24 24" aria-hidden="true">
-          <rect x="3" y="4.5" width="18" height="15" rx="2.5" fill="none" stroke="currentColor" strokeWidth="2" />
-          <path d="M12 4.5v15" stroke="currentColor" strokeWidth="2" />
-        </svg>
-      </button>
-    </nav>
-  );
-}
-
 export function App() {
   const fleet = usePoll(getFleet, (d) => d.refreshMs);
   const inbox = usePoll<InboxResponse>(getInbox, () => 10_000);
-  const [settings, setSettings] = useState(false);
-  const [view, setViewState] = useState<View>(readView);
+  const todayTime = usePoll(
+    () => {
+      const today = localYmd(new Date());
+      return getTimeReport({ from: today, to: today });
+    },
+    () => 30_000
+  );
+
+  const [view, setViewState] = useState<AppView>(readView);
+  const [prevView, setPrevView] = useState<AppView>("sessions");
   const [pane, setPane] = useState<Pane>("inbox");
+  const [railCollapsed, setRailCollapsed] = useState(readCollapsed);
+  const [timeJumpProject, setTimeJumpProject] = useState("");
   const { themes, themesDir, themeId, setThemeId } = useTheme();
 
-  const setView = useCallback((v: View) => {
-    setViewState(v);
-    try {
-      localStorage.setItem(VIEW_KEY, v);
-    } catch {
-      // Private windows may refuse storage; the tab still switches for this visit.
+  const setView = useCallback((v: AppView) => {
+    setViewState((cur) => {
+      if (cur !== "settings" && v === "settings") setPrevView(cur);
+      return v;
+    });
+    if (v !== "settings") {
+      try {
+        localStorage.setItem(VIEW_KEY, v);
+      } catch {
+        // Private windows may refuse storage; the tab still switches for this visit.
+      }
     }
+  }, []);
+
+  const toggleRail = useCallback(() => {
+    setRailCollapsed((c) => {
+      const next = !c;
+      try {
+        localStorage.setItem(RAIL_KEY, next ? "1" : "0");
+      } catch {
+        /* ignore */
+      }
+      return next;
+    });
   }, []);
 
   const patch = useCallback((id: string, p: Partial<Session>) => {
@@ -104,7 +110,6 @@ export function App() {
     );
   }, []);
 
-  // Optimistic: the row must move on the keypress, not on the next poll.
   const dismiss = useCallback(
     (s: Session, dismissed: boolean) => {
       patch(s.id, { dismissed, dismissedAt: dismissed ? s.lastActivity : "" });
@@ -136,97 +141,118 @@ export function App() {
     );
   }, []);
 
+  const openSessionInTime = useCallback(
+    (s: Session) => {
+      setTimeJumpProject(projectOf(s));
+      setView("time");
+    },
+    [setView]
+  );
+
+  const consumeInitialTime = useCallback(() => setTimeJumpProject(""), []);
+
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (settings) {
-        if (e.key === "Escape") setSettings(false);
+      if (view === "settings" && e.key === "Escape") {
+        setView(prevView);
         return;
       }
       const tag = (e.target as HTMLElement).tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === "t") {
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (e.key === "[") {
+        e.preventDefault();
+        toggleRail();
+      } else if (e.key === "t") {
         if (view === "split") setPane(pane === "inbox" ? "sessions" : "inbox");
-        else setView(view === "inbox" ? "sessions" : "inbox");
-      } else if (e.key === "v") setView(view === "split" ? pane : "split");
+        else if (view === "sessions") setView("inbox");
+        else if (view === "inbox") setView("time");
+        else setView("sessions");
+      } else if (e.key === "v") {
+        setView(view === "split" ? pane : "split");
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [settings, view, pane, setView]);
+  }, [view, prevView, pane, setView, toggleRail]);
 
-  if (settings) {
-    return (
-      <div className="app">
-        <div className="sethead">
-          <button onClick={() => setSettings(false)}>
-            ← Lista <kbd>Esc</kbd>
-          </button>
-          <b>Ajustes</b>
-        </div>
-        <Settings
-          themes={themes}
-          themesDir={themesDir}
-          themeId={themeId}
-          onPickTheme={setThemeId}
-          fleet={fleet.data}
-        />
-      </div>
-    );
-  }
-
-  const waiting = groupByStatus(fleet.data?.sessions ?? []).waiting.length;
+  const grouped = groupByStatus(fleet.data?.sessions ?? []);
   const pending = (inbox.data?.items ?? []).filter((i) => i.status === "pending" && i.executed === null).length;
-  const tabs = <Tabs view={view} onView={setView} waiting={waiting} inbox={pending} />;
 
-  const openSettings = () => setSettings(true);
+  return (
+    <div className="appshell">
+      <Sidebar
+        view={view}
+        onView={setView}
+        collapsed={railCollapsed}
+        onToggleCollapsed={toggleRail}
+        waitingCount={grouped.waiting.length}
+        workingSessions={grouped.working}
+        inboxCount={pending}
+        todayRealMs={todayTime.data?.summary.wallClockMs ?? null}
+      />
 
-  if (view === "split") {
-    return (
-      <div className="splitapp">
-        <div className="lhead apphead">
-          <b className="lbrand">Agent Board</b>
-          {tabs}
-          <span className="grow" />
-          <span className="lmuted mono">
-            <b>t</b> cambia de panel · <b>v</b> vuelve a una sola
-          </span>
-        </div>
-        <div className="split">
-          <div className={`pane${pane === "sessions" ? " active" : ""}`} onMouseDown={() => setPane("sessions")}>
-            <List
-              data={fleet.data}
-              error={fleet.error}
-              onDismiss={dismiss}
-              onSettings={openSettings}
-              active={pane === "sessions"}
-              brand={false}
+      <main className="appmain">
+        {view === "settings" ? (
+          <div className="list">
+            <div className="lhead">
+              <b className="lbrand">Ajustes</b>
+              <span className="grow" />
+              <button className="lbyproj" onClick={() => setView(prevView)}>
+                ← Volver <kbd>Esc</kbd>
+              </button>
+            </div>
+            <Settings
+              themes={themes}
+              themesDir={themesDir}
+              themeId={themeId}
+              onPickTheme={setThemeId}
+              fleet={fleet.data}
             />
           </div>
-          <div className={`pane${pane === "inbox" ? " active" : ""}`} onMouseDown={() => setPane("inbox")}>
-            <Inbox
-              data={inbox.data}
-              error={inbox.error}
-              onDecide={decide}
-              onSend={send}
-              onSettings={openSettings}
-              active={pane === "inbox"}
-              brand={false}
-            />
+        ) : view === "split" ? (
+          <div className="splitapp">
+            <div className="lhead apphead">
+              <b className="lbrand">Pantalla dividida</b>
+              <span className="grow" />
+              <span className="lmuted mono">
+                <b>t</b> cambia de panel · <b>v</b> vuelve a una sola
+              </span>
+            </div>
+            <div className="split">
+              <div className={`pane${pane === "sessions" ? " active" : ""}`} onMouseDown={() => setPane("sessions")}>
+                <List
+                  data={fleet.data}
+                  error={fleet.error}
+                  onDismiss={dismiss}
+                  active={pane === "sessions"}
+                  compact
+                />
+              </div>
+              <div className={`pane${pane === "inbox" ? " active" : ""}`} onMouseDown={() => setPane("inbox")}>
+                <Inbox
+                  data={inbox.data}
+                  error={inbox.error}
+                  onDecide={decide}
+                  onSend={send}
+                  active={pane === "inbox"}
+                  compact
+                />
+              </div>
+            </div>
           </div>
-        </div>
-      </div>
-    );
-  }
-
-  return view === "inbox" ? (
-    <Inbox data={inbox.data} error={inbox.error} tabs={tabs} onDecide={decide}
-              onSend={send} onSettings={() => setSettings(true)} />
-  ) : (
-    <List
-      data={fleet.data}
-      error={fleet.error}
-      onDismiss={dismiss}
-      onSettings={() => setSettings(true)}
-      tabs={tabs}
-    />
+        ) : view === "time" ? (
+          <TimeTracker initialProject={timeJumpProject} onConsumeInitial={consumeInitialTime} />
+        ) : view === "inbox" ? (
+          <Inbox data={inbox.data} error={inbox.error} onDecide={decide} onSend={send} />
+        ) : (
+          <List
+            data={fleet.data}
+            error={fleet.error}
+            onDismiss={dismiss}
+            onOpenInTime={openSessionInTime}
+          />
+        )}
+      </main>
+    </div>
   );
 }

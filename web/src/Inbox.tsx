@@ -1,4 +1,4 @@
-import { type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import { getSlack, launchAutopilot, openLink } from "./api";
 import { ago, clock } from "./format";
 import { RichText } from "./RichText";
@@ -13,7 +13,6 @@ export interface Decide {
 
 type Filter = "all" | InboxSource;
 
-// The server opens it in the configured browser profile; if it can't, the plain link still works.
 function viaBrowserProfile(e: MouseEvent<HTMLAnchorElement>) {
   const url = e.currentTarget.href;
   e.preventDefault();
@@ -49,28 +48,31 @@ const resolved = (i: InboxItem) => i.status !== "pending" || i.executed !== null
 const hot = (i: InboxItem) => !resolved(i) && (i.priority === "red" || i.priority === "orange");
 const matches = (i: InboxItem, q: string) =>
   [i.label, i.title, i.hint, i.where, i.who, i.summary].join(" ").toLowerCase().includes(q);
+const isDm = (url: string) => /\/archives\/D[A-Z0-9]+\//i.test(url);
 
-interface RowProps {
+interface DetailBodyProps {
   item: InboxItem;
-  selected: boolean;
-  open: boolean;
   draft: string | undefined;
-  onToggle: () => void;
   onDraft: (text: string) => void;
   onDecide: (patch: Decide) => void;
   slackReady: boolean;
   onSend: (text: string) => Promise<void>;
+  inPanel?: boolean;
 }
 
-const isDm = (url: string) => /\/archives\/D[A-Z0-9]+\//i.test(url);
-
-function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackReady, onSend }: RowProps) {
+function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPanel = false }: DetailBodyProps) {
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
   const [sendError, setSendError] = useState("");
+
+  useEffect(() => {
+    setSending("idle");
+    setSendError("");
+  }, [item.id]);
+
   const done = item.status === "done";
-  const tag = item.executed !== null ? `ejecutada · ${item.executed.result}` : STATUS_TAG[item.status];
   const text = draft ?? (item.approved ? item.approvedText : item.action?.text ?? "");
   const sendable = item.canSend && slackReady && item.sent === null && item.status === "pending";
+
   const send = async () => {
     if (!sendable || text.trim() === "" || sending === "sending") return;
     setSending("sending");
@@ -83,13 +85,161 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
       try {
         reason = (JSON.parse(raw) as { error?: string }).error ?? raw;
       } catch {
-        // Not the API's JSON (network down): show it as it came.
+        // Not the API's JSON: show as-is.
       }
       setSendError(reason);
       setSending("error");
     }
   };
-  const cls = ["irow", item.source === "note" ? "pinsrc" : item.source, hot(item) ? "hot" : "", resolved(item) ? "resolved" : "", selected ? "sel" : ""];
+
+  return (
+    <div className={`ibody${inPanel ? " panel" : ""}`}>
+      <div className="iacts">
+        {sendable && (
+          <button className="primary" disabled={sending === "sending" || text.trim() === ""} onClick={send}>
+            {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
+          </button>
+        )}
+        {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+          <button
+            className={`primary${item.approved ? " on" : ""}`}
+            onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
+          >
+            {item.approved ? "Aprobada · deshacer" : "Aprobar"} <kbd>a</kbd>
+          </button>
+        )}
+        <button onClick={() => onDecide({ status: done ? "pending" : "done" })}>
+          {done ? "Reabrir" : "Tratado"} <kbd>x</kbd>
+        </button>
+        <button onClick={() => onDecide({ status: item.status === "snoozed" ? "pending" : "snoozed" })}>
+          {item.status === "snoozed" ? "Despertar" : "Posponer"} <kbd>s</kbd>
+        </button>
+        <button
+          className="ghost"
+          onClick={() => onDecide({ status: item.status === "dismissed" ? "pending" : "dismissed" })}
+        >
+          {item.status === "dismissed" ? "Restaurar" : "Descartar"} <kbd>d</kbd>
+        </button>
+        {item.url !== "" && (
+          <a className="iopen" href={item.url} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
+            Abrir en {SOURCE_NAME[item.source]} ↗
+          </a>
+        )}
+      </div>
+      {sending === "error" && <p className="ierr">No se envió: {sendError}</p>}
+      {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
+        <section className="isub">
+          <h4>Tu nota</h4>
+          <RichText text={item.noteText} onLink={viaBrowserProfile} />
+        </section>
+      )}
+      {item.summary !== "" && (
+        <section className="isub">
+          <h4>Resumen</h4>
+          <RichText text={item.summary} onLink={viaBrowserProfile} />
+        </section>
+      )}
+      {item.suggestion !== "" && (
+        <section className="isub">
+          <h4>Sugerencia</h4>
+          <RichText text={item.suggestion} onLink={viaBrowserProfile} />
+        </section>
+      )}
+      {item.findings.length > 0 && (
+        <section className="isub">
+          <h4>Hallazgos</h4>
+          <ul className="ifind">
+            {item.findings.map((f, i) => (
+              <li key={i}>
+                <span className={`isev ${f.severity.toLowerCase()}`}>{f.severity}</span>
+                <span>
+                  {f.location !== "" && <code>{f.location}</code>} {f.text}
+                </span>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      {sendable && (
+        <label className="isub iprop">
+          <span className="ilabel">
+            <span>{item.action?.label ?? "Respuesta"}</span>
+            <span className="dim">Slack · {isDm(item.url) ? "DM" : "hilo"}</span>
+          </span>
+          <textarea
+            rows={5}
+            value={text}
+            placeholder="Escribí la respuesta…"
+            disabled={sending === "sending"}
+            onChange={(e) => onDraft(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && e.metaKey) {
+                e.preventDefault();
+                send();
+              }
+            }}
+          />
+        </label>
+      )}
+      {item.sent !== null && (
+        <section className="isub isent">
+          <h4>
+            Enviado {clock(item.sent.at)} ·{" "}
+            <a href={item.sent.permalink} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
+              ver en Slack ↗
+            </a>
+          </h4>
+          <p>{item.sent.text}</p>
+        </section>
+      )}
+      {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+        <label className="isub iprop">
+          <span className="ilabel">
+            <span>{item.action.label}</span>
+            <span className="dim">{item.action.target}</span>
+          </span>
+          <textarea rows={5} value={text} disabled={item.approved} onChange={(e) => onDraft(e.target.value)} />
+        </label>
+      )}
+      {sendable ? (
+        <p className="inote">Se envía como vos, al confirmar, y el item queda como tratado.</p>
+      ) : item.canSend && !slackReady && item.sent === null ? (
+        <p className="inote">Para responder desde acá, configurá el token de Slack (ver README).</p>
+      ) : (
+        item.action !== null && (
+          <p className="inote">
+            Nada se envía desde acá: Claude ejecuta lo aprobado en la próxima corrida, y solo si la propuesta sigue
+            siendo la misma.
+          </p>
+        )
+      )}
+    </div>
+  );
+}
+
+interface RowProps {
+  item: InboxItem;
+  selected: boolean;
+  open: boolean;
+  compact: boolean;
+  draft: string | undefined;
+  onSelect: () => void;
+  onDraft: (text: string) => void;
+  onDecide: (patch: Decide) => void;
+  slackReady: boolean;
+  onSend: (text: string) => Promise<void>;
+}
+
+function Row({ item, selected, open, compact, draft, onSelect, onDraft, onDecide, slackReady, onSend }: RowProps) {
+  const done = item.status === "done";
+  const tag = item.executed !== null ? `ejecutada · ${item.executed.result}` : STATUS_TAG[item.status];
+  const cls = [
+    "irow",
+    item.source === "note" ? "pinsrc" : item.source,
+    hot(item) ? "hot" : "",
+    resolved(item) ? "resolved" : "",
+    selected ? "sel" : "",
+  ];
   return (
     <article className={cls.filter(Boolean).join(" ")} data-row={item.id}>
       <div className="iline">
@@ -109,7 +259,7 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
           <span className="sr">{SOURCE_NAME[item.source]} </span>
           {item.label}
         </span>
-        <button className="imain" aria-expanded={open} onClick={onToggle}>
+        <button className="imain" aria-expanded={compact ? open : selected} onClick={onSelect}>
           <span className="ititle">{item.title}</span>
         </button>
         {item.approved && <span className="itag ok">aprobada · próxima corrida</span>}
@@ -118,135 +268,22 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
         {tag !== undefined && <span className="itag">{tag}</span>}
         {item.autopilot !== undefined && !resolved(item) && (
           <span className={`itag${item.autopilot.ready ? " ok" : ""}`} title={item.autopilot.reason}>
-            {item.autopilot.ready ? "la toma el autopilot" : `autopilot: ${item.autopilot.reason}`}
+            {item.autopilot.ready ? "autopilot listo" : `autopilot: ${item.autopilot.reason}`}
           </span>
         )}
         <span className="iwhere">{item.where}</span>
         <span className="iwho">{item.who}</span>
         <span className="itime">{item.since === "" ? "—" : ago(item.since)}</span>
       </div>
-      {open && (
-        <div className="ibody">
-          <div className="iacts">
-            {sendable && (
-              <button className="primary" disabled={sending === "sending" || text.trim() === ""} onClick={send}>
-                {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
-              </button>
-            )}
-            {!sendable && item.sent === null && item.action !== null && item.executed === null && (
-              <button
-                className={`primary${item.approved ? " on" : ""}`}
-                onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
-              >
-                {item.approved ? "Aprobada · deshacer" : "Aprobar"} <kbd>a</kbd>
-              </button>
-            )}
-            <button onClick={() => onDecide({ status: done ? "pending" : "done" })}>
-              {done ? "Reabrir" : "Tratado"} <kbd>x</kbd>
-            </button>
-            <button onClick={() => onDecide({ status: item.status === "snoozed" ? "pending" : "snoozed" })}>
-              {item.status === "snoozed" ? "Despertar" : "Posponer a mañana"} <kbd>s</kbd>
-            </button>
-            <button
-              className="ghost"
-              onClick={() => onDecide({ status: item.status === "dismissed" ? "pending" : "dismissed" })}
-            >
-              {item.status === "dismissed" ? "Restaurar" : "Descartar"} <kbd>d</kbd>
-            </button>
-            {item.url !== "" && (
-              <a className="iopen" href={item.url} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
-                Abrir en {SOURCE_NAME[item.source]} ↗
-              </a>
-            )}
-          </div>
-          {sending === "error" && <p className="ierr">No se envió: {sendError}</p>}
-          {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
-            <section className="isub">
-              <h4>Tu nota</h4>
-              <RichText text={item.noteText} onLink={viaBrowserProfile} />
-            </section>
-          )}
-          {item.summary !== "" && (
-            <section className="isub">
-              <h4>Resumen</h4>
-              <RichText text={item.summary} onLink={viaBrowserProfile} />
-            </section>
-          )}
-          {item.suggestion !== "" && (
-            <section className="isub">
-              <h4>Sugerencia</h4>
-              <RichText text={item.suggestion} onLink={viaBrowserProfile} />
-            </section>
-          )}
-          {item.findings.length > 0 && (
-            <section className="isub">
-              <h4>Hallazgos</h4>
-              <ul className="ifind">
-                {item.findings.map((f, i) => (
-                  <li key={i}>
-                    <span className={`isev ${f.severity.toLowerCase()}`}>{f.severity}</span>
-                    <span>
-                      {f.location !== "" && <code>{f.location}</code>} {f.text}
-                    </span>
-                  </li>
-                ))}
-              </ul>
-            </section>
-          )}
-          {sendable && (
-            <label className="isub iprop">
-              <span className="ilabel">
-                <span>{item.action?.label ?? "Respuesta"}</span>
-                <span className="dim">Slack · {isDm(item.url) ? "DM" : "hilo"}</span>
-              </span>
-              <textarea
-                rows={5}
-                value={text}
-                placeholder="Escribí la respuesta…"
-                disabled={sending === "sending"}
-                onChange={(e) => onDraft(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" && e.metaKey) {
-                    e.preventDefault();
-                    send();
-                  }
-                }}
-              />
-            </label>
-          )}
-          {item.sent !== null && (
-            <section className="isub isent">
-              <h4>
-                Enviado {clock(item.sent.at)} ·{" "}
-                <a href={item.sent.permalink} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
-                  ver en Slack ↗
-                </a>
-              </h4>
-              <p>{item.sent.text}</p>
-            </section>
-          )}
-          {!sendable && item.sent === null && item.action !== null && item.executed === null && (
-            <label className="isub iprop">
-              <span className="ilabel">
-                <span>{item.action.label}</span>
-                <span className="dim">{item.action.target}</span>
-              </span>
-              <textarea rows={5} value={text} disabled={item.approved} onChange={(e) => onDraft(e.target.value)} />
-            </label>
-          )}
-          {sendable ? (
-            <p className="inote">Se envía como vos, al confirmar, y el item queda como tratado.</p>
-          ) : item.canSend && !slackReady && item.sent === null ? (
-            <p className="inote">Para responder desde acá, configurá el token de Slack (ver README).</p>
-          ) : (
-            item.action !== null && (
-              <p className="inote">
-                Nada se envía desde acá: Claude ejecuta lo aprobado en la próxima corrida, y solo si la propuesta sigue
-                siendo la misma.
-              </p>
-            )
-          )}
-        </div>
+      {compact && open && (
+        <DetailBody
+          item={item}
+          draft={draft}
+          onDraft={onDraft}
+          onDecide={onDecide}
+          slackReady={slackReady}
+          onSend={onSend}
+        />
       )}
     </article>
   );
@@ -255,15 +292,13 @@ function Row({ item, selected, open, draft, onToggle, onDraft, onDecide, slackRe
 interface Props {
   data: InboxResponse | null;
   error: string;
-  tabs?: ReactNode;
   onDecide: (item: InboxItem, patch: Decide) => void;
   onSend: (item: InboxItem, text: string) => Promise<void>;
-  onSettings: () => void;
   active?: boolean;
-  brand?: boolean;
+  compact?: boolean;
 }
 
-export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active = true, brand = true }: Props) {
+export function Inbox({ data, error, onDecide, onSend, active = true, compact = false }: Props) {
   const [slackReady, setSlackReady] = useState(false);
   useEffect(() => {
     getSlack().then(
@@ -312,15 +347,14 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
   const flat = [...pinned, ...now, ...auto, ...sections.flatMap((s) => s.rows), ...done];
   const sel = flat.find((i) => i.id === selId) ?? flat[0];
 
-  const toggle = (id: string) => {
+  const selectItem = (id: string) => {
     setSelId(id);
-    setOpened((o) => ({ ...o, [id]: !o[id] }));
+    if (compact) setOpened((o) => ({ ...o, [id]: !o[id] }));
   };
 
   const decide = (item: InboxItem, patch: Decide) => {
     setSelId(item.id);
-    if (patch.approve !== undefined)
-      setDrafts(({ [item.id]: _, ...rest }) => rest);
+    if (patch.approve !== undefined) setDrafts(({ [item.id]: _, ...rest }) => rest);
     onDecide(item, patch);
   };
 
@@ -348,7 +382,7 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
           setSelId(next.id);
           document.querySelector(`[data-row="${CSS.escape(next.id)}"]`)?.scrollIntoView({ block: "nearest" });
         }
-      } else if (e.key === " " && sel !== undefined) toggle(sel.id);
+      } else if (e.key === " " && sel !== undefined) selectItem(sel.id);
       else if (e.key === "x" && sel !== undefined) decide(sel, { status: sel.status === "done" ? "pending" : "done" });
       else if (e.key === "s" && sel !== undefined)
         decide(sel, { status: sel.status === "snoozed" ? "pending" : "snoozed" });
@@ -376,8 +410,9 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
       item={item}
       selected={item.id === sel?.id}
       open={opened[item.id] === true}
+      compact={compact}
       draft={drafts[item.id]}
-      onToggle={() => toggle(item.id)}
+      onSelect={() => selectItem(item.id)}
       onDraft={(text) => setDrafts((d) => ({ ...d, [item.id]: text }))}
       onDecide={(patch) => decide(item, patch)}
       slackReady={slackReady}
@@ -388,11 +423,126 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
     />
   );
 
+  const listBody = (
+    <div className={`lcontent${compact ? "" : " full"}`}>
+      {data !== null && items.length === 0 ? (
+        <div className="lempty">
+          <b>La bandeja está vacía</b>
+          <span>La rutina inbox-triage escribe ~/.agent-board/inbox.json en cada corrida.</span>
+        </div>
+      ) : (
+        <>
+          <div className="ichips" role="group" aria-label="Filtrar por fuente">
+            {FILTERS.map(([key, label], n) => (
+              <button
+                key={key}
+                className={`ichip ${key}${filter === key ? " on" : ""}`}
+                aria-pressed={filter === key}
+                onClick={() => setFilter(key)}
+                title={`${label} (${n + 1})`}
+              >
+                {key !== "all" && <SourceIcon source={key} />}
+                {label}
+                <span className="n">{count(key)}</span>
+              </button>
+            ))}
+          </div>
+
+          {(report?.sourcesDown.length ?? 0) > 0 && (
+            <div className="iwarn">
+              Fuentes caídas en la última corrida:{" "}
+              {report!.sourcesDown.map((s) => `${s.source} (${s.error})`).join(" · ")}
+            </div>
+          )}
+
+          {pinned.length > 0 && (
+            <section className="lgroup">
+              <div className="igrouphead now">
+                <SourceIcon source="pin" />
+                <span className="nm">Anotados</span>
+                <span className="n">{pinned.length}</span>
+                <span className="rule" />
+              </div>
+              {pinned.map(row)}
+            </section>
+          )}
+
+          {now.length > 0 && (
+            <section className="lgroup">
+              <div className="igrouphead now">
+                <SourceIcon source="now" />
+                <span className="nm">Ahora</span>
+                <span className="n">{now.length}</span>
+                <span className="rule" />
+              </div>
+              {now.map(row)}
+            </section>
+          )}
+
+          {(auto.length > 0 || (report?.notes.autopilot !== undefined && (filter === "all" || filter === "jira"))) && (
+            <section className="lgroup">
+              <div className="igrouphead jira">
+                <SourceIcon source="jira" />
+                <span className="nm">Autopilot · label Claude</span>
+                <span className="n">{auto.length}</span>
+                <span className="rule" />
+                <span className="iacts">
+                  <button
+                    className="primary"
+                    disabled={launch.state === "busy"}
+                    title="Abre una tab de terminal y corre /jira-autopilot"
+                    onClick={startAutopilot}
+                  >
+                    {launch.state === "busy"
+                      ? "Abriendo…"
+                      : `Lanzar jira-autopilot · ${auto.filter((i) => i.autopilot?.ready === true).length} listas`}
+                  </button>
+                </span>
+              </div>
+              {auto.length === 0 && <p className="iempty">{report?.notes.autopilot}</p>}
+              {auto.map(row)}
+              {auto.length > 0 && report?.notes.autopilot && <p className="ifoot">{report.notes.autopilot}</p>}
+              {launch.state === "ok" && (
+                <p className="ifoot">{launch.text}. Confirmá el diálogo de confianza en cada tab que abra.</p>
+              )}
+              {launch.state === "error" && <p className="ierr">No se pudo abrir la terminal: {launch.text}</p>}
+            </section>
+          )}
+
+          {sections.map((s) => (
+            <section className="lgroup" key={s.key}>
+              <div className={`igrouphead ${s.key}`}>
+                <SourceIcon source={s.key} />
+                <span className="nm">{s.label}</span>
+                <span className="n">{s.rows.length}</span>
+                <span className="rule" />
+              </div>
+              {s.rows.length === 0 && <p className="iempty">{report?.notes[s.key] ?? s.empty}</p>}
+              {s.rows.map(row)}
+              {s.rows.length > 0 && report?.notes[s.key] && <p className="ifoot">{report.notes[s.key]}</p>}
+            </section>
+          ))}
+
+          {done.length > 0 && (
+            <section className="lgroup">
+              <div className="igrouphead done">
+                <SourceIcon source="done" />
+                <span className="nm">Resueltos</span>
+                <span className="n">{done.length}</span>
+                <span className="rule" />
+              </div>
+              {done.map(row)}
+            </section>
+          )}
+        </>
+      )}
+    </div>
+  );
+
   return (
     <div className="list inbox">
       <div className="lhead">
-        {brand && <b className="lbrand">Agent Board</b>}
-        {tabs}
+        <b className="lbrand">Bandeja</b>
         <span className="icount red">
           <i />
           {red} urgente
@@ -417,140 +567,59 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
             ? `corrida hace ${ago(report.generatedAt)}${report.nextRunAt ? ` · próxima ${clock(report.nextRunAt)}` : ""}`
             : "sin corridas"}
         </span>
-        <button className="lgear" onClick={onSettings} title="Ajustes">
-          <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
-            <circle cx="12" cy="12" r="3.2" fill="none" stroke="currentColor" strokeWidth="2" />
-            <path
-              d="M12 2.8v2.6M12 18.6v2.6M21.2 12h-2.6M5.4 12H2.8M18.5 5.5l-1.8 1.8M7.3 16.7l-1.8 1.8M18.5 18.5l-1.8-1.8M7.3 7.3 5.5 5.5"
-              stroke="currentColor"
-              strokeWidth="2"
-              strokeLinecap="round"
-            />
-          </svg>
-        </button>
       </div>
 
-      <div className="lscroll">
-        <div className="lcontent">
-          {data !== null && items.length === 0 ? (
-            <div className="lempty">
-              <b>La bandeja está vacía</b>
-              <span>La rutina inbox-triage escribe ~/.agent-board/inbox.json en cada corrida.</span>
-            </div>
-          ) : (
-            <>
-              <div className="ichips" role="group" aria-label="Filtrar por fuente">
-                {FILTERS.map(([key, label], n) => (
-                  <button
-                    key={key}
-                    className={`ichip ${key}${filter === key ? " on" : ""}`}
-                    aria-pressed={filter === key}
-                    onClick={() => setFilter(key)}
-                    title={`${label} (${n + 1})`}
-                  >
-                    {key !== "all" && <SourceIcon source={key} />}
-                    {label}
-                    <span className="n">{count(key)}</span>
-                  </button>
-                ))}
-              </div>
-
-              {(report?.sourcesDown.length ?? 0) > 0 && (
-                <div className="iwarn">
-                  Fuentes caídas en la última corrida:{" "}
-                  {report!.sourcesDown.map((s) => `${s.source} (${s.error})`).join(" · ")}
-                </div>
-              )}
-
-              {pinned.length > 0 && (
-                <section className="lgroup">
-                  <div className="igrouphead now">
-                    <SourceIcon source="pin" />
-                    <span className="nm">Anotados</span>
-                    <span className="n">{pinned.length}</span>
-                    <span className="rule" />
-                  </div>
-                  {pinned.map(row)}
-                </section>
-              )}
-
-              {now.length > 0 && (
-                <section className="lgroup">
-                  <div className="igrouphead now">
-                    <SourceIcon source="now" />
-                    <span className="nm">Ahora</span>
-                    <span className="n">{now.length}</span>
-                    <span className="rule" />
-                  </div>
-                  {now.map(row)}
-                </section>
-              )}
-
-              {(auto.length > 0 || (report?.notes.autopilot !== undefined && (filter === "all" || filter === "jira"))) && (
-                <section className="lgroup">
-                  <div className="igrouphead jira">
-                    <SourceIcon source="jira" />
-                    <span className="nm">Autopilot · label Claude</span>
-                    <span className="n">{auto.length}</span>
-                    <span className="rule" />
-                    <span className="iacts">
-                      <button
-                        className="primary"
-                        disabled={launch.state === "busy"}
-                        title="Abre una tab de terminal y corre /jira-autopilot"
-                        onClick={startAutopilot}
-                      >
-                        {launch.state === "busy"
-                          ? "Abriendo…"
-                          : `Lanzar jira-autopilot · ${auto.filter((i) => i.autopilot?.ready === true).length} listas`}
-                      </button>
+      {compact ? (
+        <div className="lscroll">{listBody}</div>
+      ) : (
+        <div className="md-split inbox-split">
+          <div className="md-list">{listBody}</div>
+          <aside className="md-detail" aria-label="Detalle del item">
+            {sel ? (
+              <>
+                <div className={`md-det-head ${sel.source === "note" ? "pinsrc" : sel.source}`}>
+                  <div className="md-det-top">
+                    <i className={`iprio ${sel.priority}`} aria-hidden="true" />
+                    <span className="ipill" title={SOURCE_NAME[sel.source]}>
+                      <SourceIcon source={sel.source} />
+                      {sel.label}
                     </span>
+                    {sel.where && <span className="iwhere">{sel.where}</span>}
+                    <span className="grow" />
+                    {sel.who && <span className="md-det-who">{sel.who}</span>}
+                    <span className="mono md-det-cost">{sel.since === "" ? "—" : ago(sel.since)}</span>
                   </div>
-                  {auto.length === 0 && <p className="iempty">{report?.notes.autopilot}</p>}
-                  {auto.map(row)}
-                  {auto.length > 0 && report?.notes.autopilot && <p className="ifoot">{report.notes.autopilot}</p>}
-                  {launch.state === "ok" && <p className="ifoot">{launch.text}. Confirmá el diálogo de confianza en cada tab que abra.</p>}
-                  {launch.state === "error" && <p className="ierr">No se pudo abrir la terminal: {launch.text}</p>}
-                </section>
-              )}
-
-              {sections.map((s) => (
-                <section className="lgroup" key={s.key}>
-                  <div className={`igrouphead ${s.key}`}>
-                    <SourceIcon source={s.key} />
-                    <span className="nm">{s.label}</span>
-                    <span className="n">{s.rows.length}</span>
-                    <span className="rule" />
-                  </div>
-                  {s.rows.length === 0 && <p className="iempty">{report?.notes[s.key] ?? s.empty}</p>}
-                  {s.rows.map(row)}
-                  {s.rows.length > 0 && report?.notes[s.key] && <p className="ifoot">{report.notes[s.key]}</p>}
-                </section>
-              ))}
-
-              {done.length > 0 && (
-                <section className="lgroup">
-                  <div className="igrouphead done">
-                    <SourceIcon source="done" />
-                    <span className="nm">Resueltos</span>
-                    <span className="n">{done.length}</span>
-                    <span className="rule" />
-                  </div>
-                  {done.map(row)}
-                </section>
-              )}
-            </>
-          )}
+                  <h2 className="md-det-title">{sel.title}</h2>
+                </div>
+                <div className="md-det-body">
+                  <DetailBody
+                    item={sel}
+                    draft={drafts[sel.id]}
+                    onDraft={(text) => setDrafts((d) => ({ ...d, [sel.id]: text }))}
+                    onDecide={(patch) => decide(sel, patch)}
+                    slackReady={slackReady}
+                    onSend={async (text) => {
+                      await onSend(sel, text);
+                      setDrafts(({ [sel.id]: _, ...rest }) => rest);
+                    }}
+                    inPanel
+                  />
+                </div>
+              </>
+            ) : (
+              <div className="md-empty">
+                <b>Seleccioná un item de la bandeja</b>
+                <span>Acá vas a ver el resumen, hallazgos y compositor de respuesta.</span>
+              </div>
+            )}
+          </aside>
         </div>
-      </div>
+      )}
 
       <div className="lfoot">
         <span className="lnote mono">{error !== "" ? `sin backend — ${error}` : ""}</span>
         <span>
-          <b>↑↓</b> moverse
-        </span>
-        <span>
-          <b>Espacio</b> desplegar
+          <b>↑↓</b> seleccionar
         </span>
         <span>
           <b>x</b> tratado
@@ -568,7 +637,7 @@ export function Inbox({ data, error, tabs, onDecide, onSend, onSettings, active 
           <b>1–5</b> fuente
         </span>
         <span>
-          <b>t</b> pestaña
+          <b>[</b> barra lateral
         </span>
         <span className="lnote" />
       </div>

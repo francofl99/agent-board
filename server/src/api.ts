@@ -11,6 +11,14 @@ import { sendReply, slackConfigured, targetOf } from "./slack.js";
 import { readTranscript } from "./timeline.js";
 import { addGroup, knownGroups, saveUserData } from "./store.js";
 import { loadThemes, THEMES_DIR } from "./themes.js";
+import { buildTimeReport, warmTimeCache } from "./time.js";
+import {
+  addManualEntry,
+  deleteManualEntry,
+  saveEntryOverride,
+  saveSessionOverride,
+  updateManualEntry,
+} from "./time-store.js";
 import type { ScanResult } from "./fleet.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -105,7 +113,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   const url = new URL(req.url ?? "/", "http://localhost");
   const p = url.pathname;
   res.setHeader("access-control-allow-origin", "*"); // the Vite dev server is another origin
-  res.setHeader("access-control-allow-methods", "GET,POST,PATCH,OPTIONS");
+  res.setHeader("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
   res.setHeader("access-control-allow-headers", "content-type");
   if (req.method === "OPTIONS") {
     res.writeHead(204).end();
@@ -120,6 +128,79 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (p === "/api/fleet" && req.method === "GET") {
     const [result, groups, cfg] = await Promise.all([scan(), knownGroups(), loadAppConfig()]);
     json(res, 200, { ...result, groups, refreshMs: cfg.refreshMs });
+    return;
+  }
+
+  if (p === "/api/time" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const gapRaw = url.searchParams.get("gap");
+    const gap = gapRaw !== null && gapRaw !== "" ? Number(gapRaw) : undefined;
+    const report = await buildTimeReport(appCfg, {
+      from: url.searchParams.get("from") ?? undefined,
+      to: url.searchParams.get("to") ?? undefined,
+      gap: Number.isFinite(gap) ? gap : undefined,
+      project: url.searchParams.get("project") ?? undefined,
+      provider: url.searchParams.get("provider") ?? undefined,
+      tag: url.searchParams.get("tag") ?? undefined,
+      q: url.searchParams.get("q") ?? undefined,
+      includeHidden: url.searchParams.get("includeHidden") === "1" || url.searchParams.get("includeHidden") === "true",
+    });
+    json(res, 200, report);
+    return;
+  }
+
+  if (p === "/api/time/manual" && req.method === "POST") {
+    try {
+      const created = await addManualEntry(await readBody(req));
+      json(res, 201, created);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const manualMatch = p.match(/^\/api\/time\/manual\/(.+)$/);
+  if (manualMatch !== null) {
+    const id = decodeURIComponent(manualMatch[1]);
+    if (req.method === "PATCH") {
+      try {
+        const updated = await updateManualEntry(id, await readBody(req));
+        if (updated === null) json(res, 404, { error: "manual entry not found" });
+        else json(res, 200, updated);
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
+    if (req.method === "DELETE") {
+      const ok = await deleteManualEntry(id);
+      if (!ok) json(res, 404, { error: "manual entry not found" });
+      else json(res, 200, { ok: true });
+      return;
+    }
+  }
+
+  const timeSessionMatch = p.match(/^\/api\/time\/sessions\/(.+)$/);
+  if (timeSessionMatch !== null && req.method === "PATCH") {
+    const id = decodeURIComponent(timeSessionMatch[1]);
+    try {
+      const saved = await saveSessionOverride(id, await readBody(req));
+      json(res, 200, { ok: true, override: saved });
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const timeEntryMatch = p.match(/^\/api\/time\/entries\/(.+)$/);
+  if (timeEntryMatch !== null && req.method === "PATCH") {
+    const id = decodeURIComponent(timeEntryMatch[1]);
+    try {
+      const saved = await saveEntryOverride(id, await readBody(req));
+      json(res, 200, { ok: true, override: saved });
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
     return;
   }
 
@@ -319,4 +400,5 @@ cfgPort = cfg.port;
 // from the network.
 server.listen(cfg.port, "127.0.0.1", () => {
   console.log(`Agent Board → http://127.0.0.1:${cfg.port}`);
+  warmTimeCache(cfg);
 });

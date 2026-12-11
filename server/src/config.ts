@@ -10,6 +10,8 @@ export interface AppConfig {
   antigravityDir: string;
   refreshMs: number;
   fleetWindowHours: number; // how far back a dead session still shows in Fleet
+  timeWindowDays: number; // how far back the Clockify-style time report scans transcripts
+  timeGapMinutes: number; // inactivity gap that splits a session into separate time blocks
   port: number;
   theme: string; // a theme id, or "auto" to follow the system appearance
   linkBrowser: LinkBrowser;
@@ -41,6 +43,8 @@ export function defaultConfig(): AppConfig {
     antigravityDir: path.join(home, ".gemini", "antigravity"),
     refreshMs: 5000,
     fleetWindowHours: 24,
+    timeWindowDays: 30,
+    timeGapMinutes: 15,
     port: 4319,
     theme: "auto",
     linkBrowser: { app: "Brave Browser", profileDirectory: "" },

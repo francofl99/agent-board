@@ -1,4 +1,17 @@
-import type { DetailResponse, FleetResponse, InboxResponse, InboxStatus, SentReply, Settings, Theme } from "./types";
+import type {
+  DetailResponse,
+  EntryOverridePatch,
+  FleetResponse,
+  InboxResponse,
+  InboxStatus,
+  ManualEntryInput,
+  SentReply,
+  SessionOverridePatch,
+  Settings,
+  Theme,
+  TimeQueryParams,
+  TimeReport,
+} from "./types";
 
 // The desktop shell serves the bundled page from its own origin, so it has to name
 // the local API explicitly; the browser build is served by the API itself.
@@ -20,6 +33,18 @@ export const saveTheme = (theme: string) =>
 export const getSettings = () => req<Settings>("/api/settings");
 
 export const getDetail = (id: string) => req<DetailResponse>(`/api/sessions/${encodeURIComponent(id)}`);
+
+export const openSessionInApp = (id: string, target?: string) =>
+  req<{ ok: boolean; ran?: string; error?: string }>(`/api/sessions/${encodeURIComponent(id)}/open`, {
+    method: "POST",
+    body: JSON.stringify(target ? { target } : {}),
+  });
+
+export const revealSessionFile = (id: string) =>
+  req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/reveal`, {
+    method: "POST",
+    body: "{}",
+  });
 
 
 export const saveUser = (id: string, patch: { group?: string; notes?: string; dismissed?: boolean }) =>
@@ -44,3 +69,46 @@ export const openLink = (url: string) =>
 
 export const launchAutopilot = () =>
   req<{ app: string; cwd: string; command: string }>("/api/autopilot/launch", { method: "POST", body: "{}" });
+
+export function getTimeReport(params: TimeQueryParams = {}): Promise<TimeReport> {
+  const qs = new URLSearchParams();
+  if (params.from) qs.set("from", params.from);
+  if (params.to) qs.set("to", params.to);
+  if (params.gap !== undefined) qs.set("gap", String(params.gap));
+  if (params.project) qs.set("project", params.project);
+  if (params.provider) qs.set("provider", params.provider);
+  if (params.tag) qs.set("tag", params.tag);
+  if (params.q) qs.set("q", params.q);
+  if (params.includeHidden) qs.set("includeHidden", "1");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return req<TimeReport>(`/api/time${suffix}`);
+}
+
+export const saveTimeSessionOverride = (sessionId: string, patch: SessionOverridePatch) =>
+  req<{ ok: boolean }>(`/api/time/sessions/${encodeURIComponent(sessionId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+
+export const saveTimeEntryOverride = (entryId: string, patch: EntryOverridePatch) =>
+  req<{ ok: boolean }>(`/api/time/entries/${encodeURIComponent(entryId)}`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+
+export const addManualTimeEntry = (input: ManualEntryInput) =>
+  req<unknown>("/api/time/manual", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+export const updateManualTimeEntry = (id: string, input: Partial<ManualEntryInput>) =>
+  req<unknown>(`/api/time/manual/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(input),
+  });
+
+export const deleteManualTimeEntry = (id: string) =>
+  req<{ ok: boolean }>(`/api/time/manual/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
