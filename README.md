@@ -119,7 +119,7 @@ anything else into it.
 ### Bandeja
 
 A second tab next to the session list shows what waits on you outside the agents:
-PRs to review, Jira, Slack and mail, each source with its own colour and icon. An
+PRs to review, Mirror issues, Slack and mail, each source with its own colour and icon. An
 external routine (a scheduled Claude Code task) gathers it and writes the report;
 the board only displays it and records what you decide.
 
