@@ -16,7 +16,9 @@ function detect(url: string): { source: InboxSource; ref: string } | null {
   if (m) return { source: "slack", ref: "hilo" };
   m = url.match(/^https?:\/\/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/(\d+)/i);
   if (m) return { source: "pr", ref: `${m[1]}#${m[2]}` };
-  m = url.match(/^https?:\/\/[\w-]+\.atlassian\.net\/browse\/([A-Z][A-Z0-9]+-\d+)/);
+  m =
+    url.match(/^https?:\/\/mirror\.picallex\.com\/work\/issue\/([A-Z][A-Z0-9]+-\d+)/) ??
+    url.match(/^https?:\/\/[\w-]+\.atlassian\.net\/browse\/([A-Z][A-Z0-9]+-\d+)/);
   if (m) return { source: "jira", ref: m[1] };
   if (/^https?:\/\/mail\.google\.com\//i.test(url)) return { source: "mail", ref: "Gmail" };
   return null;
@@ -37,7 +39,7 @@ const tauri = () => (window as any).__TAURI__;
 const close = () => tauri()?.core.invoke("note_close");
 
 // The ⌘⇧A capture box. The desktop shell shows it over any app and hands it what is on the
-// clipboard, so a copied Slack, GitHub, Jira or Gmail link comes attached already.
+// clipboard, so a copied Slack, GitHub, Mirror or Gmail link comes attached already.
 export function NoteCapture() {
   const [text, setText] = useState("");
   const [url, setUrl] = useState("");
@@ -135,7 +137,7 @@ export function NoteCapture() {
             </button>
           </span>
         ) : (
-          <span className="note-hint">sin proveedor · pegá un link de Slack, GitHub, Jira o Gmail</span>
+          <span className="note-hint">sin proveedor · pegá un link de Slack, GitHub, Mirror o Gmail</span>
         )}
         {fromClipboard && <span className="note-hint">del portapapeles</span>}
         <span className="grow" />

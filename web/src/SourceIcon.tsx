@@ -10,7 +10,7 @@ const common = {
 
 export const SOURCE_NAME: Record<InboxSource, string> = {
   pr: "GitHub",
-  jira: "Jira",
+  jira: "Mirror",
   slack: "Slack",
   mail: "Mail",
   alert: "Alerta",

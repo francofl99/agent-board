@@ -9,7 +9,8 @@
     "sync:prs": "tsx src/sync-prs.ts",
     "sync:prs:once": "tsx src/sync-prs.ts --once",
     "setup:summary": "tsx src/setup-summary.ts",
-    "serve": "tsx src/api.ts"
+    "serve": "tsx src/api.ts",
+    "test": "tsx --test src/*.test.ts"
   },
   "devDependencies": {
     "@types/node": "^20.14.0",

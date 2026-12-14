@@ -22,14 +22,14 @@ function viaBrowserProfile(e: MouseEvent<HTMLAnchorElement>) {
 const FILTERS: [Filter, string][] = [
   ["all", "Todo"],
   ["pr", "PRs"],
-  ["jira", "Jira"],
+  ["jira", "Mirror"],
   ["slack", "Slack"],
   ["mail", "Mail"],
 ];
 
 const SECTIONS: { key: InboxSource; label: string; empty: string }[] = [
   { key: "pr", label: "Pull requests", empty: "Sin PRs esperando tu review." },
-  { key: "jira", label: "Jira", empty: "Sin novedades." },
+  { key: "jira", label: "Mirror", empty: "Sin novedades." },
   { key: "slack", label: "Slack", empty: "Sin menciones pendientes." },
   { key: "mail", label: "Mail", empty: "Nada relevante." },
   { key: "alert", label: "Alertas", empty: "" },

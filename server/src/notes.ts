@@ -25,6 +25,8 @@ export interface Note {
 
 const SLACK = /https?:\/\/[\w-]+\.slack\.com\/archives\/([A-Z0-9]+)\/p\d+/i;
 const PR = /https?:\/\/github\.com\/([\w.-]+\/[\w.-]+)\/pull\/(\d+)/i;
+const MIRROR_URL = /https?:\/\/mirror\.picallex\.com\/work\/issue\/([A-Z][A-Z0-9]+-\d+)/;
+// Jira was replaced by Mirror (same issue keys); links in older notes still resolve to the key.
 const JIRA_URL = /https?:\/\/[\w-]+\.atlassian\.net\/browse\/([A-Z][A-Z0-9]+-\d+)/;
 const JIRA_KEY = /\b([A-Z][A-Z0-9]+-\d+)\b/;
 const GMAIL = /https?:\/\/mail\.google\.com\//i;
@@ -34,7 +36,7 @@ export function detectSource(url: string, text: string): { source: NoteSource; r
   if (m) return { source: "slack", ref: "hilo" };
   m = url.match(PR);
   if (m) return { source: "pr", ref: `${m[1].split("/")[1]}#${m[2]}` };
-  m = url.match(JIRA_URL) ?? text.match(JIRA_KEY);
+  m = url.match(MIRROR_URL) ?? url.match(JIRA_URL) ?? text.match(JIRA_KEY);
   if (m) return { source: "jira", ref: m[1] };
   if (GMAIL.test(url)) return { source: "mail", ref: "Gmail" };
   return { source: "note", ref: "" };
