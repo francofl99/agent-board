@@ -309,6 +309,8 @@ export interface MentionAnalysis {
   startedAt: string;
   finishedAt: string;
   error: string;
+  canApprove?: boolean;
+  gateReasons?: string[];
 }
 
 export interface MentionsConfig {
@@ -325,9 +327,17 @@ export interface MentionsConfig {
   toHour: number;
   weekdaysOnly: boolean;
   ignoredChannels: string[];
+  ignoredUsers: string[];
+  maxDailyUsd: number;
   allowedTools: string[];
   disallowedTools: string[];
   extraInstructions: string;
+  prReviewEnabled: boolean;
+  prRepoOwner: string;
+  prApproveAuthors: string[];
+  prReviewSkill: string;
+  prReviewAddDirs: string[];
+  prMaxLinksPerMessage: number;
 }
 
 export interface MentionThread {
@@ -372,6 +382,7 @@ export interface MentionsResponse {
   nextTickAt: string;
   running: number;
   queued: number;
+  spentToday: number;
   threads: MentionThread[];
   runs: MentionRun[];
 }

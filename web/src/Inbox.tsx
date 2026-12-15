@@ -1,5 +1,5 @@
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { getSlack, launchAutopilot, openLink, openMentionSession } from "./api";
+import { approvePrFromInbox, getSlack, launchAutopilot, openLink, openMentionSession } from "./api";
 import { ago, clock } from "./format";
 import { RichText } from "./RichText";
 import { SOURCE_NAME, SourceIcon } from "./SourceIcon";
@@ -70,15 +70,40 @@ const MENTION_TAG: Record<MentionThreadStatus, string> = {
 function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPanel = false }: DetailBodyProps) {
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
   const [sendError, setSendError] = useState("");
+  const [approving, setApproving] = useState<"idle" | "busy" | "done">("idle");
 
   useEffect(() => {
     setSending("idle");
     setSendError("");
+    setApproving("idle");
   }, [item.id]);
 
   const done = item.status === "done";
   const text = draft ?? (item.approved ? item.approvedText : item.action?.text ?? "");
   const sendable = item.canSend && slackReady && item.sent === null && item.status === "pending";
+  const canApprovePr = item.mention?.canApprove === true && item.executed === null && approving !== "done";
+  const reviewedPr = item.source === "pr" && item.mention !== undefined;
+
+  const approvePr = async () => {
+    if (!canApprovePr || approving === "busy") return;
+    setApproving("busy");
+    try {
+      await approvePrFromInbox(item.id, text.trim());
+      setApproving("done");
+      onDecide({ status: "done" });
+    } catch (e) {
+      const raw = (e as Error).message.replace(/^\d+ /, "");
+      let reason = raw;
+      try {
+        reason = (JSON.parse(raw) as { error?: string }).error ?? raw;
+      } catch {
+        // Not the API's JSON: show as-is.
+      }
+      setSendError(reason);
+      setSending("error");
+      setApproving("idle");
+    }
+  };
 
   const send = async () => {
     if (!sendable || text.trim() === "" || sending === "sending") return;
@@ -107,7 +132,13 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
             {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
           </button>
         )}
-        {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+        {canApprovePr && (
+          <button className="primary" disabled={approving === "busy"} onClick={approvePr}>
+            {approving === "busy" ? "Aprobando…" : "Aprobar en GitHub"}
+          </button>
+        )}
+        {approving === "done" && <span className="itag ok">aprobado en GitHub</span>}
+        {!reviewedPr && !sendable && item.sent === null && item.action !== null && item.executed === null && (
           <button
             className={`primary${item.approved ? " on" : ""}`}
             onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
@@ -138,7 +169,7 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           </a>
         )}
       </div>
-      {sending === "error" && <p className="ierr">No se envió: {sendError}</p>}
+      {sending === "error" && <p className="ierr">{approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}</p>}
       {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
         <section className="isub">
           <h4>Tu nota</h4>

@@ -46,7 +46,16 @@ export interface InboxItem {
   // Set by the routine on a note's item when the source shows it was handled.
   resolved?: boolean;
   // Set on items the Slack mention watcher produced: the state of their Claude analysis.
-  mention?: { status: ThreadStatus; sessionId: string; startedAt: string; finishedAt: string; error: string };
+  mention?: {
+    status: ThreadStatus;
+    sessionId: string;
+    startedAt: string;
+    finishedAt: string;
+    error: string;
+    // PR items only: the server-checked gate for the one-click Approve.
+    canApprove?: boolean;
+    gateReasons?: string[];
+  };
 }
 
 export interface InboxReport {

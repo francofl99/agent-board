@@ -34,9 +34,19 @@ export interface MentionsConfig {
   toHour: number;
   weekdaysOnly: boolean;
   ignoredChannels: string[];
+  // Slack search does not flag app messages: apps that post as users are ignored by id or name.
+  ignoredUsers: string[];
+  maxDailyUsd: number; // no new session starts once today's analyses cost this much
   allowedTools: string[];
   disallowedTools: string[];
   extraInstructions: string;
+  // PRs that someone sends you by DM: reviewed by a session, approvable with one click.
+  prReviewEnabled: boolean;
+  prRepoOwner: string;
+  prApproveAuthors: string[]; // GitHub logins whose PRs can get the Approve button
+  prReviewSkill: string;
+  prReviewAddDirs: string[];
+  prMaxLinksPerMessage: number; // more PR links than this in one DM reads as a digest, not a request
 }
 
 // What the Bandeja's launch button runs, in a new terminal tab.
@@ -51,7 +61,8 @@ export interface LinkBrowser {
   profileDirectory: string;
 }
 
-export const CONFIG_DIR = path.join(os.homedir(), ".agent-board");
+// AGENT_BOARD_DIR gives a board under test its own state, next to the installed one.
+export const CONFIG_DIR = process.env.AGENT_BOARD_DIR?.trim() || path.join(os.homedir(), ".agent-board");
 const CONFIG_FILE = path.join(CONFIG_DIR, "app.json");
 
 const SLACK_MCP = "mcp__claude_ai_Slack__";
@@ -77,6 +88,8 @@ export function defaultMentionsConfig(): MentionsConfig {
       "pcx-wpp-qr-debug",
       "pcx-pull-requests",
     ],
+    ignoredUsers: ["U04HWVD9UQ6", "github", "rocky console"],
+    maxDailyUsd: 10,
     allowedTools: [
       "Read",
       "Grep",
@@ -101,6 +114,12 @@ export function defaultMentionsConfig(): MentionsConfig {
       `${SLACK_MCP}slack_schedule_message`,
     ],
     extraInstructions: "",
+    prReviewEnabled: true,
+    prRepoOwner: "picallex",
+    prApproveAuthors: ["irastorzatobias", "ValenCardozo", "matiasg99", "federf"],
+    prReviewSkill: path.join(home, "Projects", "franco-harness", ".agents", "skills", "pr-review", "SKILL.md"),
+    prReviewAddDirs: [path.join(home, "Projects", "franco-harness")],
+    prMaxLinksPerMessage: 3,
   };
 }
 

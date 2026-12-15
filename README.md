@@ -203,6 +203,19 @@ resumes that session in a terminal tab with `claude --resume`.
 
 The watcher owns `~/.agent-board/mentions.json`; inbox-triage only reads it to skip those threads.
 
+**PRs sent to you by DM** go through the same watcher: each `github.com/<prRepoOwner>/*/pull/N` link
+someone DMs you starts one review session (your `pr-review` checklist, read-only) and the PR lands
+in Bandeja under Pull requests, replacing the routine's item. **Aprobar en GitHub** shows up only
+when the server, not the model, confirms every condition against GitHub: open and not draft,
+mergeable, CI green, the head that was reviewed, an author in `prApproveAuthors`, a verdict of
+`approve` and no P0/P1 finding. It checks them again on click and then runs
+`gh pr review --approve` with the proposed comment. Otherwise the item says which condition failed.
+
+Guards: `ignoredUsers` (apps that post as users, like the GitHub app: Slack search does not flag
+them), more than `prMaxLinksPerMessage` PR links in one DM reads as a digest, and `maxDailyUsd`
+stops new sessions for the day. `AGENT_BOARD_DIR` gives a board under test its own state; copy
+`app.json` with `mentions.enabled: false` so it does not start sessions on its own.
+
 ### Closing a session you're done with
 
 A session can sit in `waiting_input` forever because you already moved on. `x` — or

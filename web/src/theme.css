@@ -1220,25 +1220,25 @@ button.tm-proj-pill:hover { border-color: var(--line2); background: var(--bg3); 
 .mentions button.primary { background: var(--acc); color: var(--acc-ink); font-weight: 600; }
 .mentions button.ghost { background: none; color: var(--dim2); padding: 2px 6px; }
 .mentions button:disabled { opacity: 0.5; cursor: default; }
-.mbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
-.mstate { font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px; background: var(--bg3); color: var(--dim); }
-.mstate.on { background: var(--ok-row); color: var(--ok-ink); }
-.mmeta { font-size: var(--fs-mono); color: var(--dim2); }
-.mgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 12px; margin-bottom: 10px; }
-.mfield { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-mono); color: var(--dim2); }
-.mfield.check { flex-direction: row; align-items: center; gap: 6px; padding-top: 18px; }
-.mfield.wide { margin-bottom: 10px; }
-.mfield input:not([type="checkbox"]), .mfield textarea { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; color: var(--txt); font: inherit; padding: 5px 8px; }
-.rows .r2.mrow { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto auto; align-items: center; gap: 8px; }
-.mtitle { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mdot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim2); }
-.mdot.running { background: var(--acc); }
-.mdot.done { background: var(--ok-ink); }
-.mdot.failed { background: #d9534f; }
-.merr, .merrline { color: #d9534f; font-size: var(--fs-mono); }
-.merr { padding: 0 12px 8px 30px; }
-.rows .r2.mrun { width: 100%; display: grid; grid-template-columns: 44px 52px minmax(0, 1fr) 48px; gap: 10px; text-align: left; border: none; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg2); color: var(--dim); padding: 9px 12px; }
-.rows .r2.mrun > span:nth-child(3) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.mtrig { font-family: var(--mono); font-size: 11px; color: var(--dim2); }
-.mtrig.manual { color: var(--acc); }
-.mlog { margin: 0; padding: 8px 12px; max-height: 260px; overflow: auto; background: var(--bg2); border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: pre-wrap; }
+.mn-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px; }
+.mn-state { font-family: var(--mono); font-size: 11px; padding: 3px 8px; border-radius: 6px; background: var(--bg3); color: var(--dim); }
+.mn-state.on { background: var(--ok-row); color: var(--ok-ink); }
+.mn-meta { font-size: var(--fs-mono); color: var(--dim2); }
+.mn-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px 12px; margin-bottom: 10px; }
+.mn-field { display: flex; flex-direction: column; gap: 4px; font-size: var(--fs-mono); color: var(--dim2); }
+.mn-field.check { flex-direction: row; align-items: center; gap: 6px; padding-top: 18px; }
+.mn-field.wide { margin-bottom: 10px; }
+.mn-field input:not([type="checkbox"]), .mn-field textarea { background: var(--bg2); border: 1px solid var(--line); border-radius: 6px; color: var(--txt); font: inherit; padding: 5px 8px; }
+.rows .r2.mn-row { display: grid; grid-template-columns: 10px minmax(0, 1fr) auto auto auto; align-items: center; gap: 8px; }
+.mn-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mn-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--dim2); }
+.mn-dot.running { background: var(--acc); }
+.mn-dot.done { background: var(--ok-ink); }
+.mn-dot.failed { background: #d9534f; }
+.mn-err, .mn-errline { color: #d9534f; font-size: var(--fs-mono); }
+.mn-err { padding: 0 12px 8px 30px; }
+.rows .r2.mn-run { width: 100%; display: grid; grid-template-columns: 44px 52px minmax(0, 1fr) 48px; gap: 10px; text-align: left; border: none; border-bottom: 1px solid var(--line); border-radius: 0; background: var(--bg2); color: var(--dim); padding: 9px 12px; }
+.rows .r2.mn-run > span:nth-child(3) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mn-trig { font-family: var(--mono); font-size: 11px; color: var(--dim2); }
+.mn-trig.manual { color: var(--acc); }
+.mn-log { margin: 0; padding: 8px 12px; max-height: 260px; overflow: auto; background: var(--bg2); border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: pre-wrap; }

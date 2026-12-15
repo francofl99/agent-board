@@ -3,6 +3,22 @@ import { createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
 import { CONFIG_DIR, loadAppConfig, type MentionsConfig } from "./config.js";
 import type { InboxItem, InboxPriority } from "./inbox.js";
+import {
+  approvePr,
+  blocking,
+  gateOf,
+  ghLogin,
+  livePr,
+  parsePrReview,
+  PR_REVIEW_SCHEMA,
+  prKeyOf,
+  prLinksIn,
+  prPrompt,
+  prUrlOf,
+  type PrGate,
+  type PrRef,
+  type PrReview,
+} from "./pr-review.js";
 import { searchMessages, slackConfigured, targetOf, type SlackMatch } from "./slack.js";
 
 // The watcher owns mentions.json and the mentions/ folder; inbox-triage owns inbox.json.
@@ -46,6 +62,16 @@ export interface MentionThread {
   costUsd: number;
   error: string;
   result: Analysis | null;
+  // Absent on mention threads; a PR someone sent you by DM, reviewed instead of answered.
+  kind?: "mention" | "pr";
+  pr?: PrThread;
+}
+
+export interface PrThread extends PrRef {
+  headSha: string; // the head the review read
+  review: PrReview | null;
+  gate: PrGate | null;
+  approved: { at: string; url: string; text: string } | null;
 }
 
 interface MentionsState {
@@ -77,6 +103,7 @@ export interface MentionsStatus {
   nextTickAt: string;
   running: number;
   queued: number;
+  spentToday: number;
   threads: MentionThread[];
 }
 
@@ -126,9 +153,14 @@ const TRIVIAL = /^(gracias|grax|thanks|thx|genial|dale|ok|okey|listo|buen[ií]si
 const LIKE_REQUEST = /\b(like|check|aprob|approve|review)\b/i;
 const PR_LINK = /github\.com\/[^/\s>]+\/[^/\s>]+\/pull\/\d+/i;
 
+export function fromIgnoredUser(m: SlackMatch, cfg: MentionsConfig): boolean {
+  const names = cfg.ignoredUsers.map((u) => u.toLowerCase());
+  return names.includes(m.user.toLowerCase()) || names.includes(m.username.toLowerCase());
+}
+
 export function skipReason(m: SlackMatch, cfg: MentionsConfig): string {
   if (m.user === cfg.userId) return "es tuyo";
-  if (m.user === "" || m.bot) return "bot";
+  if (m.user === "" || m.bot || fromIgnoredUser(m, cfg)) return "bot";
   const ignored = cfg.ignoredChannels.map((c) => c.replace(/^#/, "").toLowerCase());
   if (ignored.includes(m.channel.id.toLowerCase()) || ignored.includes(m.channel.name.toLowerCase())) {
     return "canal ignorado";
@@ -157,6 +189,7 @@ function permalinkOf(t: MentionThread): string {
 
 // Same id scheme as inbox-triage (slack:<permalink without query>), on the thread root.
 export function itemIdOf(t: MentionThread): string {
+  if (t.pr !== undefined) return prKeyOf(t.pr);
   if (t.threadTs === "") return `slack:${permalinkOf(t)}`;
   const u = new URL(t.permalink);
   return `slack:${u.origin}/archives/${t.channel}/p${t.threadTs.replace(".", "")}`;
@@ -174,7 +207,65 @@ function clip(text: string, max: number): string {
   return flat.length > max ? flat.slice(0, max - 1) + "…" : flat;
 }
 
+function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
+  const r = pr.review;
+  const where = `${pr.repo.split("/")[1]}#${pr.number} · DM ${t.who}`;
+  const gate = pr.gate;
+  const blocked = gate !== null && !gate.ok ? `No se puede aprobar: ${gate.reasons.join(", ")}` : "";
+  const hint =
+    pr.approved !== null
+      ? `Aprobado ${pr.approved.at.slice(11, 16)}`
+      : r === null
+        ? STATUS_HINT[t.status] + (t.error !== "" ? `: ${t.error}` : "")
+        : gate?.ok === true
+          ? `Listo para aprobar · riesgo ${r.risk}`
+          : blocked !== ""
+            ? blocked
+            : `Riesgo ${r.risk}`;
+  const approvable = r !== null && gate?.ok === true && pr.approved === null;
+  return {
+    id: prKeyOf(pr),
+    label,
+    source: "pr",
+    priority: r?.priority ?? "orange",
+    now: r?.priority === "red",
+    title: r?.title ?? `${where.split(" · ")[0]} · te lo pasó ${t.who}`,
+    hint,
+    where,
+    who: t.who,
+    since: new Date(Number(t.mentionTs) * 1000).toISOString(),
+    url: prUrlOf(pr),
+    fingerprint: pr.headSha !== "" ? pr.headSha : t.mentionTs,
+    summary: [r?.summary ?? "", blocked !== "" && r !== null ? `**${blocked}**` : "", `Pedido por DM: ${t.permalink}`]
+      .filter((l) => l !== "")
+      .join("\n\n"),
+    suggestion: approvable ? "- Aprobar" : r !== null && r.verdict !== "approve" ? "- Publicar el comentario o pedir cambios en GitHub" : "",
+    findings: r?.findings ?? [],
+    action:
+      r !== null && r.comment.trim() !== ""
+        ? {
+            kind: approvable ? "approve_pr" : "comment_pr",
+            label: approvable ? "Aprobar con comentario" : "Comentario propuesto",
+            target: `GitHub · ${pr.repo}#${pr.number}`,
+            text: r.comment,
+            hash: `${pr.headSha}:${t.finishedAt}`,
+          }
+        : null,
+    executed: pr.approved !== null ? { at: pr.approved.at, result: `Aprobado en ${pr.approved.url}` } : null,
+    mention: {
+      status: t.status,
+      sessionId: t.sessionId,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      error: t.error,
+      canApprove: approvable,
+      gateReasons: gate?.reasons ?? [],
+    },
+  };
+}
+
 export function itemOf(t: MentionThread, label: string): InboxItem {
+  if (t.pr !== undefined) return prItemOf(t, t.pr, label);
   const r = t.result;
   const where = t.channelName === "" ? t.channel : t.channel.startsWith("D") ? `DM ${t.who}` : `#${t.channelName}`;
   return {
@@ -299,13 +390,14 @@ export function promptOf(t: MentionThread, cfg: MentionsConfig): string {
 }
 
 function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
+  const pr = t.pr;
   const args = [
     "-p",
-    promptOf(t, cfg),
+    pr !== undefined ? prPrompt(pr, pr.headSha, t.who, cfg) : promptOf(t, cfg),
     "--output-format",
     "json",
     "--json-schema",
-    JSON.stringify(ANALYSIS_SCHEMA),
+    JSON.stringify(pr !== undefined ? PR_REVIEW_SCHEMA : ANALYSIS_SCHEMA),
     "--allowedTools",
     ...cfg.allowedTools,
     "--disallowedTools",
@@ -313,8 +405,9 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
     "--max-budget-usd",
     String(cfg.maxBudgetUsd),
     "--name",
-    `mención · ${t.who} · ${t.channelName || t.channel}`.slice(0, 120),
+    (pr !== undefined ? `review · ${pr.repo}#${pr.number}` : `mención · ${t.who} · ${t.channelName || t.channel}`).slice(0, 120),
   ];
+  if (pr !== undefined) for (const dir of cfg.prReviewAddDirs) args.push("--add-dir", dir);
   if (cfg.model !== "") args.push("--model", cfg.model);
   return args;
 }
@@ -364,6 +457,15 @@ async function runSession(key: string): Promise<void> {
     th.error = "";
     return { ...th };
   });
+  if (t.pr !== undefined) {
+    const pr = t.pr;
+    const head = await livePr(pr).then((p) => p.headRefOid).catch(() => "");
+    t.pr = { ...pr, headSha: head };
+    await withState((s) => {
+      const th = s.threads[key];
+      if (th?.pr !== undefined) th.pr.headSha = head;
+    });
+  }
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
   log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
@@ -398,7 +500,9 @@ async function runSession(key: string): Promise<void> {
   } catch {
     // Not JSON: the error below says so.
   }
-  const analysis = parseAnalysis(parsed);
+  const review = t.pr !== undefined ? parsePrReview(parsed.structured_output) : null;
+  const analysis = t.pr !== undefined ? (review !== null ? asAnalysis(review) : null) : parseAnalysis(parsed);
+  const gate = t.pr !== undefined && review !== null ? await gateFor(t.pr, review).catch(() => null) : null;
   const error =
     analysis !== null
       ? ""
@@ -411,13 +515,17 @@ async function runSession(key: string): Promise<void> {
   await withState((s) => {
     const th = s.threads[key];
     if (th === undefined) return;
-    const newer = th.mentionTs !== t.mentionTs;
+    const newer = th.pr === undefined && th.mentionTs !== t.mentionTs;
     th.status = newer ? "queued" : analysis !== null ? "done" : "failed";
     th.finishedAt = new Date().toISOString();
     th.sessionId = parsed.session_id ?? th.sessionId;
     th.costUsd = (th.costUsd ?? 0) + (parsed.total_cost_usd ?? 0);
     th.error = error;
     if (analysis !== null) th.result = analysis;
+    if (th.pr !== undefined && review !== null) {
+      th.pr.review = review;
+      th.pr.gate = gate;
+    }
   });
   await appendRun({
     at: new Date().toISOString(),
@@ -434,10 +542,38 @@ async function runSession(key: string): Promise<void> {
   void pump();
 }
 
+function asAnalysis(r: PrReview): Analysis {
+  return {
+    title: r.title,
+    priority: r.priority,
+    summary: r.summary,
+    suggestion: "",
+    codeIssue: r.findings.some(blocking),
+    findings: r.findings,
+    reply: "",
+  };
+}
+
+let myLogin = "";
+async function gateFor(pr: PrThread, review: PrReview | null): Promise<PrGate> {
+  const cfg = (await loadAppConfig()).mentions;
+  if (myLogin === "") myLogin = await ghLogin().catch(() => "");
+  return gateOf(await livePr(pr), review, pr.headSha, myLogin, cfg);
+}
+
 // Starts queued threads up to the concurrency cap; called by ticks and by every session exit.
+export function spentToday(s: { threads: Record<string, MentionThread> }, now = new Date()): number {
+  const day = now.toDateString();
+  return Object.values(s.threads)
+    .filter((t) => t.finishedAt !== "" && new Date(t.finishedAt).toDateString() === day)
+    .reduce((sum, t) => sum + (t.costUsd ?? 0), 0);
+}
+
 async function pump(): Promise<string[]> {
   const cfg = (await loadAppConfig()).mentions;
   const s = await loadState();
+  // The queue waits for tomorrow instead of spending past the cap; a session already running finishes.
+  if (spentToday(s) >= cfg.maxDailyUsd) return [];
   const free = Math.max(0, cfg.maxConcurrent - live.size);
   const next = Object.values(s.threads)
     .filter((t) => t.status === "queued" && !live.has(t.key))
@@ -446,6 +582,73 @@ async function pump(): Promise<string[]> {
     .map((t) => t.key);
   for (const key of next) void runSession(key).catch(() => undefined);
   return next;
+}
+
+function prThreadOf(m: SlackMatch, ref: PrRef): MentionThread {
+  return {
+    key: prKeyOf(ref),
+    channel: m.channel.id,
+    channelName: m.channel.name,
+    threadTs: "",
+    mentionTs: m.ts,
+    permalink: m.permalink,
+    who: m.username,
+    text: m.text,
+    status: "queued",
+    queuedAt: new Date().toISOString(),
+    startedAt: "",
+    finishedAt: "",
+    sessionId: "",
+    costUsd: 0,
+    error: "",
+    result: null,
+    kind: "pr",
+    pr: { ...ref, headSha: "", review: null, gate: null, approved: null },
+  };
+}
+
+const GATE_REFRESH_LIMIT = 10;
+
+// CI turning green or a new push changes what the Approve button may do, without any new DM.
+async function refreshPrGates(run: RunLog): Promise<void> {
+  const s = await loadState();
+  const open = Object.values(s.threads)
+    .filter((t) => t.pr !== undefined && t.status === "done" && t.pr.approved === null && t.pr.gate?.state !== "MERGED" && t.pr.gate?.state !== "CLOSED")
+    .slice(0, GATE_REFRESH_LIMIT);
+  for (const t of open) {
+    const pr = t.pr as PrThread;
+    const gate = await gateFor(pr, pr.review).catch(() => null);
+    if (gate === null) continue;
+    await withState((st) => {
+      const th = st.threads[t.key];
+      if (th?.pr === undefined) return;
+      th.pr.gate = gate;
+      if (pr.headSha !== "" && gate.headSha !== pr.headSha && gate.state === "OPEN") {
+        th.status = "queued";
+        th.queuedAt = new Date().toISOString();
+        run.updated.push(t.key);
+      }
+    });
+  }
+}
+
+export async function approveThread(itemId: string, text: string): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
+  const t = await findThreadByItemId(itemId);
+  if (t?.pr === undefined) return { ok: false, reasons: ["no es un PR revisado por el board"] };
+  const gate = await gateFor(t.pr, t.pr.review);
+  await withState((s) => {
+    const th = s.threads[t.key];
+    if (th?.pr !== undefined) th.pr.gate = gate;
+  });
+  if (!gate.ok) return { ok: false, reasons: gate.reasons };
+  const body = text.trim() !== "" ? text.trim() : (t.pr.review?.comment ?? "");
+  const url = await approvePr(t.pr, body);
+  const at = new Date().toISOString();
+  await withState((s) => {
+    const th = s.threads[t.key];
+    if (th?.pr !== undefined) th.pr.approved = { at, url, text: body };
+  });
+  return { ok: true, url };
 }
 
 function answeredByMe(mine: SlackMatch[], key: string, afterTs: string, cfg: MentionsConfig): boolean {
@@ -480,9 +683,10 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       state.cursorTs !== "" ? Number(state.cursorTs) * 1000 : started - cfg.lookbackHours * 3_600_000;
     // after: is exclusive by day, so start the day before and filter by ts below.
     const after = slackDate(sinceMs - DAY_MS);
-    const [mentions, mine] = await Promise.all([
+    const [mentions, mine, prDms] = await Promise.all([
       searchMessages(`<@${cfg.userId}> after:${after}`),
       searchMessages(`from:<@${cfg.userId}> after:${after}`),
+      cfg.prReviewEnabled ? searchMessages(`github.com is:dm after:${after}`) : Promise.resolve([]),
     ]);
     const fresh = mentions.filter((m) => Number(m.ts) * 1000 > sinceMs - INDEX_LAG_MS);
     const isNew = (m: SlackMatch) => state.cursorTs === "" || Number(m.ts) > Number(state.cursorTs);
@@ -530,8 +734,25 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
         };
         (prev === undefined ? run.queued : run.updated).push(key);
       }
+      for (const m of prDms.filter((d) => Number(d.ts) * 1000 > sinceMs - INDEX_LAG_MS)) {
+        if (cursor === "" || Number(m.ts) > Number(cursor)) cursor = m.ts;
+        if (m.user === cfg.userId || m.user === "" || m.bot || fromIgnoredUser(m, cfg)) continue;
+        const refs = prLinksIn(m.text, cfg.prRepoOwner);
+        if (refs.length > cfg.prMaxLinksPerMessage) {
+          if (isNew(m)) run.skipped.push({ key: m.channel.id, reason: `${refs.length} PRs en un mensaje: parece un digest` });
+          continue;
+        }
+        for (const ref of refs) {
+          const key = prKeyOf(ref);
+          // One review per PR: a second DM about it does not start another; new commits do (refreshPrGates).
+          if (s.threads[key] !== undefined) continue;
+          s.threads[key] = prThreadOf(m, ref);
+          run.queued.push(key);
+          if (isNew(m)) run.found += 1;
+        }
+      }
       for (const t of Object.values(s.threads)) {
-        if (t.status === "done" || t.status === "failed") continue;
+        if (t.pr !== undefined || t.status === "done" || t.status === "failed") continue;
         if (answeredByMe(mine, t.key, t.mentionTs, cfg)) {
           t.status = "done";
           t.error = "";
@@ -542,6 +763,7 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       s.cursorTs = cursor !== "" ? cursor : String(Math.floor(sinceMs / 1000));
       s.lastTickAt = run.at;
     });
+    if (cfg.prReviewEnabled) await refreshPrGates(run);
     run.launched = await pump();
   } catch (e) {
     run.error = (e as Error).message;
@@ -607,6 +829,7 @@ export async function mentionsStatus(): Promise<MentionsStatus> {
     nextTickAt: cfg.enabled ? nextTickAt : "",
     running: live.size,
     queued: threads.filter((t) => t.status === "queued").length,
+    spentToday: spentToday(s),
     threads,
   };
 }
