@@ -120,6 +120,7 @@ export interface InboxItem {
   // "autopilot" = a Jira issue labelled Claude; the routine says whether /jira-autopilot would take it.
   group?: "autopilot";
   autopilot?: { ready: boolean; reason: string };
+  mention?: MentionAnalysis;
   status: InboxStatus;
   approved: boolean;
   approvedText: string;
@@ -298,4 +299,79 @@ export interface ManualEntryInput {
   notes: string;
   startMs: number;
   endMs: number;
+}
+
+export type MentionThreadStatus = "queued" | "running" | "done" | "failed";
+
+export interface MentionAnalysis {
+  status: MentionThreadStatus;
+  sessionId: string;
+  startedAt: string;
+  finishedAt: string;
+  error: string;
+}
+
+export interface MentionsConfig {
+  enabled: boolean;
+  intervalSec: number;
+  lookbackHours: number;
+  userId: string;
+  cwd: string;
+  claudeBin: string;
+  model: string;
+  maxConcurrent: number;
+  maxBudgetUsd: number;
+  fromHour: number;
+  toHour: number;
+  weekdaysOnly: boolean;
+  ignoredChannels: string[];
+  allowedTools: string[];
+  disallowedTools: string[];
+  extraInstructions: string;
+}
+
+export interface MentionThread {
+  key: string;
+  channel: string;
+  channelName: string;
+  threadTs: string;
+  mentionTs: string;
+  permalink: string;
+  who: string;
+  text: string;
+  status: MentionThreadStatus;
+  queuedAt: string;
+  startedAt: string;
+  finishedAt: string;
+  sessionId: string;
+  costUsd: number;
+  error: string;
+  result: { title: string; priority: InboxPriority } | null;
+}
+
+export interface MentionRun {
+  at: string;
+  trigger: "auto" | "manual" | "session";
+  durationMs: number;
+  found: number;
+  queued: string[];
+  updated: string[];
+  skipped: { key: string; reason: string }[];
+  launched: string[];
+  finished: { key: string; status: MentionThreadStatus; error?: string }[];
+  error: string;
+}
+
+export interface MentionsResponse {
+  configured: boolean;
+  config: MentionsConfig;
+  paused: boolean;
+  inHours: boolean;
+  ticking: boolean;
+  lastTickAt: string;
+  nextTickAt: string;
+  running: number;
+  queued: number;
+  threads: MentionThread[];
+  runs: MentionRun[];
 }

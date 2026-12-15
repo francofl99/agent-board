@@ -75,3 +75,68 @@ export async function sendReply(target: SlackTarget, text: string): Promise<Sent
     permalink: `https://${target.workspace}/archives/${target.channel}/p${id}${thread}`,
   };
 }
+
+export interface SlackMatch {
+  ts: string;
+  text: string;
+  user: string;
+  username: string;
+  bot: boolean;
+  permalink: string;
+  channel: { id: string; name: string };
+}
+
+interface RawMatch {
+  ts?: string;
+  text?: string;
+  user?: string;
+  username?: string;
+  bot_id?: string;
+  subtype?: string;
+  permalink?: string;
+  channel?: { id?: string; name?: string };
+}
+
+const SEARCH_PAGE = 100;
+const SEARCH_MAX_PAGES = 3;
+
+// search.messages needs the search:read user scope; without it Slack answers missing_scope.
+export async function searchMessages(query: string): Promise<SlackMatch[]> {
+  const token = await userToken();
+  if (token === "") throw new Error("Falta el token de Slack (SLACK_USER_TOKEN o el Llavero)");
+  const out: SlackMatch[] = [];
+  for (let page = 1; page <= SEARCH_MAX_PAGES; page++) {
+    const qs = new URLSearchParams({
+      query,
+      sort: "timestamp",
+      sort_dir: "desc",
+      count: String(SEARCH_PAGE),
+      page: String(page),
+    });
+    const r = await fetch(`https://slack.com/api/search.messages?${qs}`, {
+      headers: { authorization: `Bearer ${token}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const body = (await r.json()) as {
+      ok: boolean;
+      error?: string;
+      needed?: string;
+      messages?: { matches?: RawMatch[]; paging?: { pages?: number } };
+    };
+    if (!body.ok) throw new Error(`Slack: ${body.error ?? r.status}${body.needed ? ` (falta ${body.needed})` : ""}`);
+    for (const m of body.messages?.matches ?? []) {
+      if (!m.ts || !m.permalink || !m.channel?.id) continue;
+      out.push({
+        ts: m.ts,
+        text: m.text ?? "",
+        user: m.user ?? "",
+        username: m.username ?? "",
+        bot: m.bot_id !== undefined || m.subtype === "bot_message",
+        permalink: m.permalink,
+        channel: { id: m.channel.id, name: m.channel.name ?? "" },
+      });
+    }
+    if (page >= (body.messages?.paging?.pages ?? 1)) break;
+  }
+  return out;
+}

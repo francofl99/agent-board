@@ -1,11 +1,11 @@
 {
   "display_information": {
     "name": "Agent Board",
-    "description": "Replies from the local Agent Board inbox, as you."
+    "description": "Replies from the local Agent Board inbox, as you, and finds your mentions to analyse."
   },
   "oauth_config": {
     "scopes": {
-      "user": ["chat:write"]
+      "user": ["chat:write", "search:read"]
     }
   },
   "settings": {

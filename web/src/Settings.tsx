@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getSettings } from "./api";
+import { MentionsPanel } from "./MentionsPanel";
 import { AUTO } from "./useTheme";
 import type { FleetResponse, Settings as AppSettings, Theme } from "./types";
 
@@ -97,6 +98,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
             <span className="path">{themesDir}</span>
           </div>
         </div>
+
+        <MentionsPanel />
 
         <div>
           <h2>Rutas de descubrimiento</h2>

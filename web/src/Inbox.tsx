@@ -1,9 +1,9 @@
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { getSlack, launchAutopilot, openLink } from "./api";
+import { getSlack, launchAutopilot, openLink, openMentionSession } from "./api";
 import { ago, clock } from "./format";
 import { RichText } from "./RichText";
 import { SOURCE_NAME, SourceIcon } from "./SourceIcon";
-import type { InboxItem, InboxResponse, InboxSource, InboxStatus } from "./types";
+import type { InboxItem, InboxResponse, InboxSource, InboxStatus, MentionThreadStatus } from "./types";
 
 export interface Decide {
   status?: InboxStatus;
@@ -59,6 +59,13 @@ interface DetailBodyProps {
   onSend: (text: string) => Promise<void>;
   inPanel?: boolean;
 }
+
+const MENTION_TAG: Record<MentionThreadStatus, string> = {
+  queued: "en cola",
+  running: "Claude analizando…",
+  done: "analizado por Claude",
+  failed: "análisis falló",
+};
 
 function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPanel = false }: DetailBodyProps) {
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
@@ -120,6 +127,11 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
         >
           {item.status === "dismissed" ? "Restaurar" : "Descartar"} <kbd>d</kbd>
         </button>
+        {item.mention !== undefined && item.mention.sessionId !== "" && (
+          <button className="ghost" onClick={() => void openMentionSession(item.id)} title="Retoma la sesión del análisis en una tab de terminal">
+            Continuar sesión
+          </button>
+        )}
         {item.url !== "" && (
           <a className="iopen" href={item.url} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
             Abrir en {SOURCE_NAME[item.source]} ↗
@@ -269,6 +281,11 @@ function Row({ item, selected, open, compact, draft, onSelect, onDraft, onDecide
         {item.autopilot !== undefined && !resolved(item) && (
           <span className={`itag${item.autopilot.ready ? " ok" : ""}`} title={item.autopilot.reason}>
             {item.autopilot.ready ? "autopilot listo" : `autopilot: ${item.autopilot.reason}`}
+          </span>
+        )}
+        {item.mention !== undefined && !resolved(item) && (
+          <span className={`itag${item.mention.status === "done" ? " ok" : ""}`} title={item.mention.error}>
+            {MENTION_TAG[item.mention.status]}
           </span>
         )}
         <span className="iwhere">{item.where}</span>
