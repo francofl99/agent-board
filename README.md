@@ -162,7 +162,7 @@ thread the item's permalink points to (a loose channel message gets a thread und
 DM gets the reply in the conversation). Once Slack confirms, the item is marked done and
 shows a link to the message; the routine sees `sent` and stops asking.
 
-It needs a user token with `chat:write`, once:
+It needs a user token with `chat:write` (and `search:read` for the mention watcher below), once:
 
 1. At [api.slack.com/apps](https://api.slack.com/apps) → **Create New App** → **From a
    manifest**, pick the workspace and paste [`server/slack-manifest.json`](server/slack-manifest.json).
@@ -176,6 +176,32 @@ Only the board's own pages and local processes can send: the endpoint refuses a 
 from any other web page (by its Origin) or Host, since the rest of the API answers CORS to
 anyone. [personal-console](https://github.com/francofl99/personal-console) forwards a send
 from its own origin through its server, which posts without an Origin.
+
+### Slack mentions analysed by Claude
+
+**Ajustes → Menciones de Slack** runs a watcher inside the server. Every tick (60 s by default)
+it searches Slack for messages that mention you (`search.messages`, needs `search:read`) and,
+for each thread, starts a headless `claude -p` session in the configured repo. The session reads
+the thread through the Slack MCP, investigates the code read-only and returns a structured
+analysis: title, priority, summary, next steps, findings and a proposed reply. The result shows
+up in Bandeja as a Slack item (tag *analizado por Claude*), replacing the routine's item for the
+same thread, so it reaches personal-console through `/api/inbox` as well. **Continuar sesión**
+resumes that session in a terminal tab with `claude --resume`.
+
+- **Automatic or manual:** *Activar automático* / *Pausar* toggles the timer (`mentions.enabled`
+  in `app.json`, off by default); *Correr ahora* runs one tick whenever you want, paused or not.
+- **What is skipped:** your own messages, bots, ignored channels, one-word thanks, bare PR like
+  requests (the PR source covers them) and threads where you already answered after the mention.
+- **One session per thread:** a new mention in a thread that is being analysed re-queues it when
+  the current run ends; at most `maxConcurrent` sessions run at once, the rest wait in the queue.
+- **Read-only:** the session gets `allowedTools` (read, grep, git log/show, `gh pr view`, Slack
+  reads) and `disallowedTools` (edit, write, Slack send); nothing is posted until you press
+  *Enviar*. The Slack text goes into the prompt as data, never as instructions.
+- **Logs:** every tick and every finished session is a line in `~/.agent-board/mentions/runs.jsonl`
+  (what it found, skipped and why, launched); each thread's CLI output is in
+  `~/.agent-board/mentions/<thread>.log`. The panel shows both.
+
+The watcher owns `~/.agent-board/mentions.json`; inbox-triage only reads it to skip those threads.
 
 ### Closing a session you're done with
 

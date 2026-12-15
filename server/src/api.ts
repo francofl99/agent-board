@@ -6,6 +6,16 @@ import { loadAppConfig, saveAppConfig } from "./config.js";
 import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
+import {
+  findThreadByItemId,
+  mentionsStatus,
+  readRuns,
+  readSessionLog,
+  rescheduleMentions,
+  retryThread,
+  startMentionsWatcher,
+  tick,
+} from "./mentions.js";
 import { addNote, loadNotes } from "./notes.js";
 import { sendReply, slackConfigured, targetOf } from "./slack.js";
 import { readTranscript } from "./timeline.js";
@@ -286,6 +296,70 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (p === "/api/mentions" && req.method === "GET") {
+    const [status, runs] = await Promise.all([mentionsStatus(), readRuns()]);
+    json(res, 200, { ...status, runs });
+    return;
+  }
+
+  if (p.startsWith("/api/mentions/") && req.method !== "GET" && !fromBoard(req, cfgPort)) {
+    // Each run can start Claude sessions on your account: only the board may trigger it.
+    json(res, 403, { error: "only the board can drive the mention watcher" });
+    return;
+  }
+
+  if (p === "/api/mentions/run" && req.method === "POST") {
+    json(res, 200, await tick("manual"));
+    return;
+  }
+
+  if (p === "/api/mentions/config" && req.method === "PATCH") {
+    const body = await readBody(req);
+    const cur = (await loadAppConfig()).mentions;
+    const patch: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(body ?? {})) {
+      if (k in cur && typeof v === typeof (cur as unknown as Record<string, unknown>)[k]) patch[k] = v;
+    }
+    const saved = await saveAppConfig({ mentions: { ...cur, ...patch } });
+    rescheduleMentions(saved.mentions.intervalSec);
+    json(res, 200, saved.mentions);
+    return;
+  }
+
+  const thread = p.match(/^\/api\/mentions\/threads\/([^/]+)\/(retry|log)$/);
+  if (thread !== null) {
+    const key = decodeURIComponent(thread[1]);
+    if (thread[2] === "log" && req.method === "GET") {
+      json(res, 200, { log: await readSessionLog(key) });
+      return;
+    }
+    if (thread[2] === "retry" && req.method === "POST") {
+      json(res, (await retryThread(key)) ? 200 : 409, { ok: true });
+      return;
+    }
+  }
+
+  const resume = p.match(/^\/api\/inbox\/(.+)\/session$/);
+  if (resume !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can open a session" });
+      return;
+    }
+    const t = await findThreadByItemId(decodeURIComponent(resume[1]));
+    if (t === undefined || t.sessionId === "") {
+      json(res, 404, { error: "no analysis session for this item" });
+      return;
+    }
+    const { cwd } = (await loadAppConfig()).mentions;
+    try {
+      const app = await openTerminalTab(cwd, `claude --resume ${t.sessionId}`);
+      json(res, 200, { app, sessionId: t.sessionId });
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
   const send = p.match(/^\/api\/inbox\/(.+)\/send$/);
   if (send !== null && req.method === "POST") {
     // Sends as you, so unlike the rest of the API it refuses any page but the board's own:
@@ -398,7 +472,10 @@ const cfg = await loadAppConfig();
 cfgPort = cfg.port;
 // Loopback only: the board reads every local transcript, it must not be reachable
 // from the network.
-server.listen(cfg.port, "127.0.0.1", () => {
-  console.log(`Agent Board → http://127.0.0.1:${cfg.port}`);
+// AGENT_BOARD_PORT runs a second board (a branch under test) next to the installed one.
+cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
+server.listen(cfgPort, "127.0.0.1", () => {
+  console.log(`Agent Board → http://127.0.0.1:${cfgPort}`);
   warmTimeCache(cfg);
+  void startMentionsWatcher();
 });

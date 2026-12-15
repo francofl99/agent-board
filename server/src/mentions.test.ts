@@ -1,0 +1,116 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { defaultMentionsConfig } from "./config.js";
+import { inHours, itemOf, parseAnalysis, skipReason, threadKeyOf, type MentionThread } from "./mentions.js";
+import type { SlackMatch } from "./slack.js";
+
+const cfg = defaultMentionsConfig();
+const ME = cfg.userId;
+
+function match(over: Partial<SlackMatch> = {}): SlackMatch {
+  return {
+    ts: "1797340083.344589",
+    text: `<@${ME}> se cayó el login de manage, podés mirar?`,
+    user: "U09CWS7DMPF",
+    username: "camila",
+    bot: false,
+    permalink: "https://picallex.slack.com/archives/GT2RLRKLZ/p1797340083344589?thread_ts=1797338630.817429&cid=GT2RLRKLZ",
+    channel: { id: "GT2RLRKLZ", name: "dev-team" },
+    ...over,
+  };
+}
+
+test("a reply inside a thread is keyed by the thread root", () => {
+  assert.deepEqual(threadKeyOf(match()), { key: "GT2RLRKLZ:1797338630.817429", threadTs: "1797338630.817429" });
+});
+
+test("a channel message opens its own thread", () => {
+  const m = match({ permalink: "https://picallex.slack.com/archives/GT2RLRKLZ/p1797340083344589" });
+  assert.deepEqual(threadKeyOf(m), { key: "GT2RLRKLZ:1797340083.344589", threadTs: "1797340083.344589" });
+});
+
+test("a DM without a thread is one conversation", () => {
+  const m = match({
+    channel: { id: "D030YM6ANQ6", name: "" },
+    permalink: "https://picallex.slack.com/archives/D030YM6ANQ6/p1797340083344589",
+  });
+  assert.deepEqual(threadKeyOf(m), { key: "D030YM6ANQ6", threadTs: "" });
+});
+
+test("a real question is analysed", () => {
+  assert.equal(skipReason(match(), cfg), "");
+});
+
+test("own messages, bots, thanks and ignored channels are skipped", () => {
+  assert.equal(skipReason(match({ user: ME }), cfg), "es tuyo");
+  assert.equal(skipReason(match({ bot: true }), cfg), "bot");
+  assert.equal(skipReason(match({ text: `<@${ME}> gracias!` }), cfg), "trivial");
+  assert.equal(skipReason(match({ channel: { id: "C1", name: "notifications" } }), cfg), "canal ignorado");
+});
+
+test("a bare like request on a PR is left to the PR source", () => {
+  const text = `<@${ME}> me das un check? https://github.com/picallex/picallex/pull/32026`;
+  assert.equal(skipReason(match({ text }), cfg), "pedido de review (lo cubre PRs)");
+});
+
+test("working hours follow the config", () => {
+  assert.equal(inHours(cfg, new Date(2026, 11, 15, 10, 0)), true);
+  assert.equal(inHours(cfg, new Date(2026, 11, 15, 20, 0)), false);
+  assert.equal(inHours(cfg, new Date(2026, 11, 13, 10, 0)), false);
+});
+
+test("structured output becomes the analysis, with a safe priority", () => {
+  const a = parseAnalysis({
+    structured_output: {
+      title: "Login de manage caído (Camila)",
+      priority: "urgent",
+      summary: "- Falla el login",
+      suggestion: "- Revisar Auth0",
+      codeIssue: true,
+      findings: [],
+      reply: "Lo miro ya",
+    },
+  });
+  assert.equal(a?.priority, "orange");
+  assert.equal(a?.reply, "Lo miro ya");
+});
+
+test("a fenced JSON result is accepted when there is no structured output", () => {
+  const a = parseAnalysis({ result: '```json\n{"title":"x","summary":"y"}\n```' });
+  assert.equal(a?.title, "x");
+  assert.equal(parseAnalysis({ result: "no pude" }), null);
+});
+
+test("an analysed thread is a Slack item on the thread root with a reply to send", () => {
+  const t: MentionThread = {
+    key: "GT2RLRKLZ:1797338630.817429",
+    channel: "GT2RLRKLZ",
+    channelName: "dev-team",
+    threadTs: "1797338630.817429",
+    mentionTs: "1797340083.344589",
+    permalink: match().permalink,
+    who: "camila",
+    text: match().text,
+    status: "done",
+    queuedAt: "",
+    startedAt: "",
+    finishedAt: "2026-12-15T13:10:00Z",
+    sessionId: "abc",
+    costUsd: 0.4,
+    error: "",
+    result: {
+      title: "Login caído",
+      priority: "red",
+      summary: "s",
+      suggestion: "",
+      codeIssue: false,
+      findings: [],
+      reply: "ya lo miro",
+    },
+  };
+  const item = itemOf(t, "C1");
+  assert.equal(item.id, "slack:https://picallex.slack.com/archives/GT2RLRKLZ/p1797338630817429");
+  assert.equal(item.now, true);
+  assert.equal(item.action?.kind, "reply_slack");
+  assert.equal(item.where, "#dev-team");
+});

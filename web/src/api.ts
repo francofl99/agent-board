@@ -5,6 +5,9 @@ import type {
   InboxResponse,
   InboxStatus,
   ManualEntryInput,
+  MentionRun,
+  MentionsConfig,
+  MentionsResponse,
   SentReply,
   SessionOverridePatch,
   Settings,
@@ -111,4 +114,18 @@ export const updateManualTimeEntry = (id: string, input: Partial<ManualEntryInpu
 export const deleteManualTimeEntry = (id: string) =>
   req<{ ok: boolean }>(`/api/time/manual/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  });
+
+export const getMentions = () => req<MentionsResponse>("/api/mentions");
+export const runMentions = () => req<MentionRun>("/api/mentions/run", { method: "POST", body: "{}" });
+export const saveMentionsConfig = (patch: Partial<MentionsConfig>) =>
+  req<MentionsConfig>("/api/mentions/config", { method: "PATCH", body: JSON.stringify(patch) });
+export const retryMention = (key: string) =>
+  req<{ ok: boolean }>(`/api/mentions/threads/${encodeURIComponent(key)}/retry`, { method: "POST", body: "{}" });
+export const getMentionLog = (key: string) =>
+  req<{ log: string }>(`/api/mentions/threads/${encodeURIComponent(key)}/log`);
+export const openMentionSession = (itemId: string) =>
+  req<{ app: string; sessionId: string }>(`/api/inbox/${encodeURIComponent(itemId)}/session`, {
+    method: "POST",
+    body: "{}",
   });

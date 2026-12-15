@@ -1,6 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { CONFIG_DIR } from "./config.js";
+import { mentionItems, type ThreadStatus } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { type Sent, targetOf } from "./slack.js";
 
@@ -44,6 +45,8 @@ export interface InboxItem {
   autopilot?: { ready: boolean; reason: string };
   // Set by the routine on a note's item when the source shows it was handled.
   resolved?: boolean;
+  // Set on items the Slack mention watcher produced: the state of their Claude analysis.
+  mention?: { status: ThreadStatus; sessionId: string; startedAt: string; finishedAt: string; error: string };
 }
 
 export interface InboxReport {
@@ -94,6 +97,20 @@ async function readJson<T>(file: string, fallback: T): Promise<T> {
 export async function loadReport(): Promise<InboxReport> {
   const r = await readJson<Partial<InboxReport>>(REPORT_FILE, {});
   return { ...EMPTY_REPORT, ...r, items: Array.isArray(r.items) ? r.items : [] };
+}
+
+// The watcher's analysis of a thread replaces the routine's item for the same thread.
+function threadOf(item: InboxItem): string {
+  const t = item.source === "slack" ? targetOf(item.url) : null;
+  return t === null ? "" : `${t.channel}:${t.threadTs}`;
+}
+
+export async function loadItems(): Promise<InboxItem[]> {
+  const [report, mentions] = await Promise.all([loadReport(), mentionItems().catch(() => [])]);
+  const covered = new Set(mentions.map(threadOf).filter((k) => k !== ""));
+  const ids = new Set(mentions.map((m) => m.id));
+  const rest = report.items.filter((i) => i.id.startsWith("note:") || (!ids.has(i.id) && !covered.has(threadOf(i))));
+  return [...rest, ...mentions];
 }
 
 export const loadDecisions = () => readJson<Record<string, Decision>>(DECISIONS_FILE, {});
@@ -162,7 +179,12 @@ function closedToday(note: Note): boolean {
 }
 
 export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">; items: InboxView[] }> {
-  const [{ items, ...report }, decisions, notes] = await Promise.all([loadReport(), loadDecisions(), loadNotes()]);
+  const [{ items: _routineItems, ...report }, items, decisions, notes] = await Promise.all([
+    loadReport(),
+    loadItems(),
+    loadDecisions(),
+    loadNotes(),
+  ]);
   const now = Date.now();
   const enriched = new Map(items.filter((i) => i.id.startsWith(NOTE_PREFIX)).map((i) => [i.id, i]));
   const pinned = notes
@@ -214,7 +236,7 @@ export async function saveDecision(id: string, patch: DecisionPatch): Promise<un
       ...(patch.status === "snoozed" ? { remindAt: tomorrowMorning() } : {}),
     });
   }
-  const item = (await loadReport()).items.find((i) => i.id === id);
+  const item = (await loadItems()).find((i) => i.id === id);
   if (item === undefined) return null;
   const all = await loadDecisions();
   const prev = all[id];
