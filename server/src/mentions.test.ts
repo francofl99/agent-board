@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { inHours, itemOf, parseAnalysis, skipReason, threadKeyOf, type MentionThread } from "./mentions.js";
+import { inHours, itemOf, parseAnalysis, skipReason, spentToday, threadKeyOf, type MentionThread } from "./mentions.js";
 import type { SlackMatch } from "./slack.js";
 
 const cfg = defaultMentionsConfig();
@@ -113,4 +113,22 @@ test("an analysed thread is a Slack item on the thread root with a reply to send
   assert.equal(item.now, true);
   assert.equal(item.action?.kind, "reply_slack");
   assert.equal(item.where, "#dev-team");
+});
+
+test("apps that post as users are skipped by id or name", () => {
+  assert.equal(skipReason(match({ user: "U04HWVD9UQ6", username: "github" }), cfg), "bot");
+  assert.equal(skipReason(match({ user: "U0ROCKY", username: "rocky console" }), cfg), "bot");
+});
+
+test("today's spend only counts analyses finished today", () => {
+  const today = new Date(2026, 11, 15, 12, 0);
+  const t = (finishedAt: string, costUsd: number) => ({ finishedAt, costUsd }) as MentionThread;
+  const s = {
+    threads: {
+      a: t(new Date(2026, 11, 15, 9).toISOString(), 1.5),
+      b: t(new Date(2026, 11, 14, 9).toISOString(), 9),
+      c: t("", 3),
+    },
+  };
+  assert.equal(spentToday(s, today), 1.5);
 });

@@ -124,6 +124,11 @@ export const retryMention = (key: string) =>
   req<{ ok: boolean }>(`/api/mentions/threads/${encodeURIComponent(key)}/retry`, { method: "POST", body: "{}" });
 export const getMentionLog = (key: string) =>
   req<{ log: string }>(`/api/mentions/threads/${encodeURIComponent(key)}/log`);
+export const approvePrFromInbox = (itemId: string, text: string) =>
+  req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
+    method: "POST",
+    body: JSON.stringify({ text }),
+  });
 export const openMentionSession = (itemId: string) =>
   req<{ app: string; sessionId: string }>(`/api/inbox/${encodeURIComponent(itemId)}/session`, {
     method: "POST",

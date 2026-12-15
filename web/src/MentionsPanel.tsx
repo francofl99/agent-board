@@ -54,7 +54,7 @@ function NumberField({
     else setV(String(value));
   };
   return (
-    <label className="mfield">
+    <label className="mn-field">
       <span>{label}</span>
       <input
         type="number"
@@ -76,6 +76,8 @@ export function MentionsPanel() {
   const [log, setLog] = useState<{ key: string; text: string } | null>(null);
   const [ignored, setIgnored] = useState("");
   const [extra, setExtra] = useState("");
+  const [authors, setAuthors] = useState("");
+  const [users, setUsers] = useState("");
 
   const load = useCallback(() => {
     getMentions()
@@ -96,6 +98,8 @@ export function MentionsPanel() {
     if (data === null) return;
     setIgnored(data.config.ignoredChannels.join(", "));
     setExtra(data.config.extraInstructions);
+    setAuthors(data.config.prApproveAuthors.join(", "));
+    setUsers(data.config.ignoredUsers.join(", "));
     // Only on first load: later polls must not overwrite what is being typed.
   }, [data === null]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -162,13 +166,13 @@ export function MentionsPanel() {
         se manda solo.
       </div>
 
-      <div className="mbar">
-        <span className={`mstate ${state === "automático" ? "on" : ""}`}>{state}</span>
-        <span className="mmeta">
+      <div className="mn-bar">
+        <span className={`mn-state ${state === "automático" ? "on" : ""}`}>{state}</span>
+        <span className="mn-meta">
           {lastAt !== "" ? `última corrida ${ago(lastAt)}` : "nunca corrió"}
           {lastRun !== undefined && lastRun.error !== "" ? " (con error)" : ""}
           {data.nextTickAt !== "" && !data.paused ? ` · próxima ${clock(data.nextTickAt)}` : ""}
-          {` · ${data.running} analizando · ${data.queued} en cola`}
+          {` · ${data.running} analizando · ${data.queued} en cola · hoy $${data.spentToday.toFixed(2)} de $${cfg.maxDailyUsd}`}
         </span>
         <span style={{ flex: 1 }} />
         <button onClick={runNow} disabled={busy || data.ticking || !data.configured}>
@@ -186,18 +190,19 @@ export function MentionsPanel() {
         </p>
       )}
 
-      <div className="mgrid">
+      <div className="mn-grid">
         <NumberField label="Cada (seg)" value={cfg.intervalSec} min={15} onSave={(v) => save({ intervalSec: v })} />
         <NumberField label="Sesiones a la vez" value={cfg.maxConcurrent} min={1} onSave={(v) => save({ maxConcurrent: v })} />
         <NumberField label="Tope por sesión (USD)" value={cfg.maxBudgetUsd} min={0.1} onSave={(v) => save({ maxBudgetUsd: v })} />
+        <NumberField label="Tope diario (USD)" value={cfg.maxDailyUsd} min={0} onSave={(v) => save({ maxDailyUsd: v })} />
         <NumberField label="Desde (hora)" value={cfg.fromHour} min={0} onSave={(v) => save({ fromHour: v })} />
         <NumberField label="Hasta (hora)" value={cfg.toHour} min={1} onSave={(v) => save({ toHour: v })} />
-        <label className="mfield check">
+        <label className="mn-field check">
           <input type="checkbox" checked={cfg.weekdaysOnly} onChange={(e) => save({ weekdaysOnly: e.target.checked })} />
           <span>Solo días hábiles</span>
         </label>
       </div>
-      <label className="mfield wide">
+      <label className="mn-field wide">
         <span>Canales ignorados (nombre o id, separados por coma)</span>
         <input
           value={ignored}
@@ -212,9 +217,50 @@ export function MentionsPanel() {
           }
         />
       </label>
-      <label className="mfield wide">
+      <label className="mn-field wide">
+        <span>Autores ignorados: apps que escriben como usuario (id o nombre de Slack, separados por coma)</span>
+        <input
+          value={users}
+          onChange={(e) => setUsers(e.target.value)}
+          onBlur={() =>
+            save({
+              ignoredUsers: users
+                .split(",")
+                .map((u) => u.trim())
+                .filter(Boolean),
+            })
+          }
+        />
+      </label>
+      <label className="mn-field wide">
         <span>Indicaciones extra para el análisis</span>
         <textarea rows={2} value={extra} onChange={(e) => setExtra(e.target.value)} onBlur={() => save({ extraInstructions: extra })} />
+      </label>
+
+      <h3>PRs que te pasan por DM</h3>
+      <div className="sub">
+        Cada PR de <span className="mono">{cfg.prRepoOwner}</span> que te mandan por privado se revisa con tu checklist. El
+        botón <b>Aprobar en GitHub</b> aparece solo si el server confirma CI verde, sin conflictos, sin hallazgos P0/P1,
+        el head que se revisó y un autor de la lista; lo vuelve a confirmar al apretarlo.
+      </div>
+      <label className="mn-field check">
+        <input type="checkbox" checked={cfg.prReviewEnabled} onChange={(e) => save({ prReviewEnabled: e.target.checked })} />
+        <span>Revisar los PRs que me pasan por DM</span>
+      </label>
+      <label className="mn-field wide">
+        <span>Autores que pueden recibir el botón Aprobar (logins de GitHub, separados por coma)</span>
+        <input
+          value={authors}
+          onChange={(e) => setAuthors(e.target.value)}
+          onBlur={() =>
+            save({
+              prApproveAuthors: authors
+                .split(",")
+                .map((a) => a.trim())
+                .filter(Boolean),
+            })
+          }
+        />
       </label>
 
       <h3>Hilos</h3>
@@ -222,9 +268,9 @@ export function MentionsPanel() {
       <div className="rows">
         {data.threads.slice(0, 20).map((t) => (
           <div key={t.key}>
-            <div className="r2 mrow">
-              <span className={`mdot ${t.status}`} title={THREAD_STATUS[t.status]} />
-              <span className="mtitle" title={t.text}>
+            <div className="r2 mn-row">
+              <span className={`mn-dot ${t.status}`} title={THREAD_STATUS[t.status]} />
+              <span className="mn-title" title={t.text}>
                 {t.result?.title ?? t.text.replace(/<@[A-Z0-9]+(\|[^>]*)?>/g, "@")}
               </span>
               <span className="n">
@@ -240,8 +286,8 @@ export function MentionsPanel() {
                 </button>
               )}
             </div>
-            {t.error !== "" && <div className="merr">{t.error}</div>}
-            {log?.key === t.key && <pre className="mlog">{log.text}</pre>}
+            {t.error !== "" && <div className="mn-err">{t.error}</div>}
+            {log?.key === t.key && <pre className="mn-log">{log.text}</pre>}
           </div>
         ))}
       </div>
@@ -254,14 +300,14 @@ export function MentionsPanel() {
           const detail = r.skipped.length + r.queued.length + r.updated.length + r.launched.length > 0;
           return (
             <div key={id}>
-              <button className="r2 mrun" onClick={() => detail && setOpenRun(openRun === id ? null : id)}>
+              <button className="r2 mn-run" onClick={() => detail && setOpenRun(openRun === id ? null : id)}>
                 <span className="mono">{clock(r.at)}</span>
-                <span className={`mtrig ${r.trigger}`}>{r.trigger === "manual" ? "manual" : r.trigger === "session" ? "sesión" : "auto"}</span>
-                <span className={r.error !== "" ? "merrline" : ""}>{runLine(r)}</span>
+                <span className={`mn-trig ${r.trigger}`}>{r.trigger === "manual" ? "manual" : r.trigger === "session" ? "sesión" : "auto"}</span>
+                <span className={r.error !== "" ? "mn-errline" : ""}>{runLine(r)}</span>
                 <span className="n">{(r.durationMs / 1000).toFixed(1)}s</span>
               </button>
               {openRun === id && (
-                <pre className="mlog">
+                <pre className="mn-log">
                   {[
                     ...r.queued.map((k) => `+ en cola       ${k}`),
                     ...r.updated.map((k) => `~ actualizada   ${k}`),

@@ -7,6 +7,7 @@ import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import {
+  approveThread,
   findThreadByItemId,
   mentionsStatus,
   readRuns,
@@ -337,6 +338,24 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, (await retryThread(key)) ? 200 : 409, { ok: true });
       return;
     }
+  }
+
+  const approve = p.match(/^\/api\/inbox\/(.+)\/approve$/);
+  if (approve !== null && req.method === "POST") {
+    // Approves on GitHub as you: the board's own page only, and the gate is checked again here.
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can approve" });
+      return;
+    }
+    const body = await readBody(req);
+    try {
+      const out = await approveThread(decodeURIComponent(approve[1]), typeof body.text === "string" ? body.text : "");
+      if (out.ok) json(res, 200, out);
+      else json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
   }
 
   const resume = p.match(/^\/api\/inbox\/(.+)\/session$/);
