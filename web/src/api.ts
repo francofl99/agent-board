@@ -157,6 +157,11 @@ export const approvePrFromInbox = (itemId: string, text: string) =>
     method: "POST",
     body: JSON.stringify({ text }),
   });
+export const postToAutopilot = (itemId: string) =>
+  req<{ ok: boolean; did?: string[]; error?: string }>(`/api/inbox/${encodeURIComponent(itemId)}/autopilot`, {
+    method: "POST",
+    body: "{}",
+  });
 export const openMentionSession = (itemId: string) =>
   req<{ app: string; sessionId: string }>(`/api/inbox/${encodeURIComponent(itemId)}/session`, {
     method: "POST",

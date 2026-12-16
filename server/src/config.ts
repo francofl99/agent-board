@@ -58,6 +58,12 @@ export interface MentionsConfig {
   prReviewSkill: string;
   prReviewAddDirs: string[];
   prMaxLinksPerMessage: number; // more PR links than this in one DM reads as a digest, not a request
+  // Mirror sprint tasks analysed as autopilot candidates; posting one is your click.
+  issueReviewEnabled: boolean;
+  issueIntervalMin: number;
+  issueQuery: string; // LQL for your not-started tasks of the active sprint
+  issueAddDirs: string[];
+  mirrorBin: string;
 }
 
 // What the Bandeja's launch button runs, in a new terminal tab.
@@ -132,6 +138,12 @@ export function defaultMentionsConfig(): MentionsConfig {
     prReviewSkill: path.join(home, "Projects", "franco-harness", ".agents", "skills", "pr-review", "SKILL.md"),
     prReviewAddDirs: [path.join(home, "Projects", "franco-harness")],
     prMaxLinksPerMessage: 3,
+    issueReviewEnabled: true,
+    issueIntervalMin: 30,
+    issueQuery:
+      "assignee = me AND sprint = currentSprint() AND statusCategory = todo AND type not in (Subtask, Epic) ORDER BY priority DESC",
+    issueAddDirs: [path.join(home, "Projects")],
+    mirrorBin: path.join(home, ".local", "bin", "mirror"),
   };
 }
 

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { CONFIG_DIR } from "./config.js";
-import { handledKeys, mentionItems, slackKeyOf, type ThreadStatus } from "./mentions.js";
+import { autopilotNote, handledKeys, mentionItems, slackKeyOf, type ThreadStatus } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { type Sent, targetOf } from "./slack.js";
 
@@ -55,6 +55,8 @@ export interface InboxItem {
     // PR items only: the server-checked gate for the one-click Approve.
     canApprove?: boolean;
     gateReasons?: string[];
+    // Mirror task items only: can be posted to the autopilot.
+    canPost?: boolean;
   };
 }
 
@@ -115,11 +117,14 @@ function threadOf(item: InboxItem): string {
 }
 
 export async function loadItems(): Promise<InboxItem[]> {
-  const [report, mentions, handled] = await Promise.all([
+  const [report, mentions, handled, note] = await Promise.all([
     loadReport(),
     mentionItems().catch(() => []),
     handledKeys().catch(() => new Set<string>()),
+    autopilotNote().catch(() => null),
   ]);
+  // The board analyses the sprint itself; the routine's label-based autopilot list would contradict it.
+  const boardAutopilot = note !== null;
   const covered = new Set(mentions.map(threadOf).filter((k) => k !== ""));
   const ids = new Set(mentions.map((m) => m.id));
   const answered = (i: InboxItem) => {
@@ -127,7 +132,9 @@ export async function loadItems(): Promise<InboxItem[]> {
     return k !== null && handled.has(k.key);
   };
   const rest = report.items.filter(
-    (i) => i.id.startsWith("note:") || (!ids.has(i.id) && !covered.has(threadOf(i)) && !answered(i))
+    (i) =>
+      i.id.startsWith("note:") ||
+      (!ids.has(i.id) && !covered.has(threadOf(i)) && !answered(i) && !(boardAutopilot && i.group === "autopilot"))
   );
   return [...rest, ...mentions];
 }
@@ -225,7 +232,9 @@ export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">;
         noteText: "",
       };
     });
-  return { report, items: [...pinned, ...regular] };
+  const note = await autopilotNote().catch(() => null);
+  const shown = note === null ? report : { ...report, notes: { ...report.notes, autopilot: note } };
+  return { report: shown, items: [...pinned, ...regular] };
 }
 
 function tomorrowMorning(): string {

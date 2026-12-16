@@ -345,6 +345,7 @@ export interface MentionAnalysis {
   error: string;
   canApprove?: boolean;
   gateReasons?: string[];
+  canPost?: boolean;
 }
 
 export interface MentionsConfig {
@@ -373,6 +374,11 @@ export interface MentionsConfig {
   prReviewSkill: string;
   prReviewAddDirs: string[];
   prMaxLinksPerMessage: number;
+  issueReviewEnabled: boolean;
+  issueIntervalMin: number;
+  issueQuery: string;
+  issueAddDirs: string[];
+  mirrorBin: string;
 }
 
 export interface MentionThread {

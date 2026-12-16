@@ -15,6 +15,7 @@ import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import {
+  postThread,
   approveThread,
   findThreadByItemId,
   mentionsStatus,
@@ -480,6 +481,18 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, (await retryThread(key)) ? 200 : 409, { ok: true });
       return;
     }
+  }
+
+  const post = p.match(/^\/api\/inbox\/(.+)\/autopilot$/);
+  if (post !== null && req.method === "POST") {
+    // Writes to Mirror as you (label + status): the board's own page only.
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can post a task to the autopilot" });
+      return;
+    }
+    const out = await postThread(decodeURIComponent(post[1]));
+    json(res, out.ok ? 200 : 409, out);
+    return;
   }
 
   const approve = p.match(/^\/api\/inbox\/(.+)\/approve$/);
