@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { getSettings } from "./api";
+import { CalendarPanel } from "./CalendarPanel";
 import { MentionsPanel } from "./MentionsPanel";
 import { AUTO } from "./useTheme";
 import type { FleetResponse, Settings as AppSettings, Theme } from "./types";
@@ -127,6 +128,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
             {cfg?.timeWindowDays ?? 30} días agrupando bloques con pausas de {cfg?.timeGapMinutes ?? 15}m.
           </div>
         </div>
+
+        <CalendarPanel />
 
         <div>
           <h2>Atajos</h2>

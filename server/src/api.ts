@@ -2,6 +2,14 @@ import { createReadStream, promises as fs } from "node:fs";
 import http from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import {
+  createCalendarAuthUrl,
+  disconnectCalendar,
+  getCalendarStatus,
+  handleCalendarOAuthCallback,
+  parseGoogleCredentialsJson,
+  syncCalendar,
+} from "./calendar.js";
 import { loadAppConfig, saveAppConfig } from "./config.js";
 import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
@@ -232,13 +240,147 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (p === "/api/calendar/callback" && req.method === "GET") {
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const renderHtml = (ok: boolean, title: string, detail: string) => `<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>${esc(title)} — Agent Board</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#16171b;color:#f2f3f5;font:14px/1.55 system-ui,-apple-system,sans-serif;}
+  .card{max-width:440px;padding:26px 28px;border-radius:14px;background:#1f2128;border:1px solid #323642;box-shadow:0 16px 40px rgba(0,0,0,.35);}
+  h1{margin:0 0 8px;font-size:17px;color:${ok ? "#6ee7a8" : "#f87171"};}
+  p{margin:0 0 18px;color:#b8beca;}
+  a{display:inline-block;padding:8px 14px;border-radius:8px;background:#e5a93c;color:#1b1506;text-decoration:none;font-weight:600;}
+</style></head><body><div class="card"><h1>${esc(title)}</h1><p>${esc(detail)}</p><a href="http://127.0.0.1:${cfgPort}/">Volver a Agent Board</a></div></body></html>`;
+    try {
+      const appCfg = await loadAppConfig();
+      const { accountEmail } = await handleCalendarOAuthCallback(appCfg, url.searchParams);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(
+        renderHtml(
+          true,
+          "Google Calendar conectado",
+          `Cuenta vinculada${accountEmail ? `: ${accountEmail}` : ""}. Ya se están sincronizando las reuniones aceptadas de los últimos ${appCfg.calendar.historyDays || 180} días. Podés cerrar esta pestaña.`
+        )
+      );
+    } catch (e) {
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(renderHtml(false, "No se pudo conectar Google Calendar", (e as Error).message));
+    }
+    return;
+  }
+
+  if (p === "/api/calendar/status" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    json(res, 200, await getCalendarStatus(appCfg, cfgPort));
+    return;
+  }
+
+  if (p === "/api/calendar/config" && req.method === "PATCH") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can change calendar settings" });
+      return;
+    }
+    const body = await readBody(req);
+    const cur = await loadAppConfig();
+    const next = { ...cur.calendar };
+
+    if (typeof body?.credentialsJson === "string" && body.credentialsJson.trim() !== "") {
+      const parsed = parseGoogleCredentialsJson(body.credentialsJson);
+      if (!parsed) {
+        json(res, 400, { error: "JSON de credenciales inválido (se esperaba installed o web con client_id)." });
+        return;
+      }
+      next.clientId = parsed.clientId;
+      if (parsed.clientSecret) next.clientSecret = parsed.clientSecret;
+    }
+    if (typeof body?.clientId === "string") next.clientId = body.clientId.trim();
+    if (typeof body?.clientSecret === "string" && body.clientSecret.trim() !== "") {
+      next.clientSecret = body.clientSecret.trim();
+    } else if (body?.clearClientSecret === true) {
+      next.clientSecret = "";
+    }
+    if (typeof body?.calendarId === "string") {
+      next.calendarId = body.calendarId.trim() || "primary";
+    }
+    if (typeof body?.defaultProject === "string") {
+      next.defaultProject = body.defaultProject.trim() || "Reuniones";
+    }
+    if (typeof body?.historyDays === "number" && Number.isFinite(body.historyDays)) {
+      next.historyDays = Math.max(7, Math.min(365, Math.round(body.historyDays)));
+    }
+    if (typeof body?.autoSyncMinutes === "number" && Number.isFinite(body.autoSyncMinutes)) {
+      next.autoSyncMinutes = Math.max(1, Math.min(120, Math.round(body.autoSyncMinutes)));
+    }
+
+    const saved = await saveAppConfig({ calendar: next });
+    json(res, 200, await getCalendarStatus(saved, cfgPort));
+    return;
+  }
+
+  if (p === "/api/calendar/auth-url" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can connect Google Calendar" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const body = await readBody(req);
+    try {
+      const auth = createCalendarAuthUrl(appCfg, cfgPort);
+      if (body?.open === true) {
+        await openLink(auth.url, appCfg.linkBrowser).catch(() => {});
+      }
+      json(res, 200, auth);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/calendar/sync" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can sync calendar" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const body = await readBody(req);
+    try {
+      await syncCalendar(appCfg, { full: body?.full === true });
+      json(res, 200, await getCalendarStatus(appCfg, cfgPort));
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/calendar/disconnect" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can disconnect calendar" });
+      return;
+    }
+    await disconnectCalendar();
+    const appCfg = await loadAppConfig();
+    json(res, 200, await getCalendarStatus(appCfg, cfgPort));
+    return;
+  }
+
   if (p === "/api/settings") {
     if (req.method === "GET") {
-      json(res, 200, await loadAppConfig());
+      const appCfg = await loadAppConfig();
+      json(res, 200, {
+        ...appCfg,
+        calendar: { ...appCfg.calendar, clientSecret: appCfg.calendar.clientSecret ? "••••••••" : "" },
+      });
       return;
     }
     if (req.method === "PATCH") {
-      json(res, 200, await saveAppConfig(await readBody(req)));
+      const patch = await readBody(req);
+      if (patch && typeof patch === "object") delete patch.calendar;
+      const saved = await saveAppConfig(patch);
+      json(res, 200, {
+        ...saved,
+        calendar: { ...saved.calendar, clientSecret: saved.calendar.clientSecret ? "••••••••" : "" },
+      });
       return;
     }
   }

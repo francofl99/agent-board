@@ -766,6 +766,7 @@ a.md-chip:hover { border-color: var(--acc); }
 
 /* time tracker (clockify module — full-bleed Variant A) ---------------- */
 .lprov.manual { background: var(--acc-soft); color: var(--acc); }
+.lprov.calendar { background: var(--ok-row); color: var(--ok); }
 
 .tm-head { gap: 10px; padding: 0 16px; height: 46px; }
 .tm-subbar {
@@ -994,7 +995,18 @@ a.md-chip:hover { border-color: var(--acc); }
 .tm-prov-pill.codex svg { color: var(--codex); }
 .tm-prov-pill.antigravity svg { color: var(--antigravity); }
 .tm-prov-pill.manual svg { color: var(--acc); }
+.tm-prov-pill.calendar svg { color: var(--ok); }
 .tm-prov-pill b { font-size: 11px; color: var(--txt); }
+
+.tm-cal-btn {
+  display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 10px;
+  border-radius: 13px; border: 1px solid var(--ok-line); background: var(--ok-row);
+  color: var(--ok-ink); font-size: 11.5px; font-weight: 500; cursor: pointer;
+  white-space: nowrap;
+}
+.tm-cal-btn:hover:not(:disabled) { filter: brightness(1.08); }
+.tm-cal-btn:disabled { opacity: 0.65; cursor: default; }
+.tm-cal-btn.err { border-color: var(--wait-line); background: var(--wait-row); color: var(--wait-ink); }
 
 /* Detailed log */
 .tm-log-head {
@@ -1242,3 +1254,47 @@ button.tm-proj-pill:hover { border-color: var(--line2); background: var(--bg3); 
 .mn-trig { font-family: var(--mono); font-size: 11px; color: var(--dim2); }
 .mn-trig.manual { color: var(--acc); }
 .mn-log { margin: 0; padding: 8px 12px; max-height: 260px; overflow: auto; background: var(--bg2); border-top: 1px solid var(--line); font-family: var(--mono); font-size: 11px; color: var(--dim); white-space: pre-wrap; }
+
+/* Google Calendar panel in Settings ---------------------------------- */
+.mini-btn {
+  padding: 4px 9px; border-radius: 6px; border: 1px solid var(--line2);
+  background: var(--bg3); color: var(--txt); font-size: 11.5px; cursor: pointer;
+  white-space: nowrap; text-decoration: none;
+}
+.mini-btn:hover { border-color: var(--acc); color: var(--acc); }
+.mini-btn:disabled { opacity: 0.5; cursor: default; }
+.mini-btn.primary {
+  background: var(--acc); color: var(--acc-ink); border-color: var(--acc); font-weight: 600;
+}
+.mini-btn.primary:hover:not(:disabled) { color: var(--acc-ink); filter: brightness(1.07); }
+.gcal-title { display: flex; align-items: center; gap: 8px; }
+.gcal-badge {
+  font-size: 11px; font-weight: 500; padding: 2px 8px; border-radius: 99px;
+  background: var(--bg3); color: var(--dim); border: 1px solid var(--line);
+}
+.gcal-badge.ok {
+  background: var(--ok-row); color: var(--ok-ink); border-color: var(--ok-line);
+}
+.rows .r2.gcal-row { grid-template-columns: 88px minmax(0, 1fr) auto; }
+.gcal-form {
+  display: flex; flex-direction: column; gap: 10px; padding: 12px;
+  border-radius: 8px; border: 1px solid var(--line); background: var(--bg2);
+}
+.gcal-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 560px) { .gcal-grid { grid-template-columns: minmax(0, 1fr); } }
+.gcal-field { display: flex; flex-direction: column; gap: 4px; }
+.gcal-field label { font-size: var(--fs-head); color: var(--dim); }
+.gcal-field input,
+.gcal-field textarea {
+  width: 100%; box-sizing: border-box; padding: 7px 9px; border-radius: 6px;
+  border: 1px solid var(--line); background: var(--bg); color: var(--txt);
+  font-family: var(--mono); font-size: 12px; outline: none; resize: vertical;
+}
+.gcal-field input:focus,
+.gcal-field textarea:focus { border-color: var(--acc); }
+.gcal-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 2px; }
+.gcal-msg {
+  margin-top: 8px; padding: 8px 11px; border-radius: 7px; font-size: var(--fs-head);
+}
+.gcal-msg.ok { background: var(--ok-row); border: 1px solid var(--ok-line); color: var(--ok-ink); }
+.gcal-msg.err { background: var(--wait-row); border: 1px solid var(--wait-line); color: var(--wait-ink); }

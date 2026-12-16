@@ -1,4 +1,6 @@
 import type {
+  CalendarConfigPatch,
+  CalendarStatus,
   DetailResponse,
   EntryOverridePatch,
   FleetResponse,
@@ -114,6 +116,32 @@ export const updateManualTimeEntry = (id: string, input: Partial<ManualEntryInpu
 export const deleteManualTimeEntry = (id: string) =>
   req<{ ok: boolean }>(`/api/time/manual/${encodeURIComponent(id)}`, {
     method: "DELETE",
+  });
+
+export const getCalendarStatus = () => req<CalendarStatus>("/api/calendar/status");
+
+export const saveCalendarConfig = (patch: CalendarConfigPatch) =>
+  req<CalendarStatus>("/api/calendar/config", {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+
+export const startCalendarAuth = (open = true) =>
+  req<{ url: string; redirectUri: string }>("/api/calendar/auth-url", {
+    method: "POST",
+    body: JSON.stringify({ open }),
+  });
+
+export const syncCalendarNow = (full = false) =>
+  req<CalendarStatus>("/api/calendar/sync", {
+    method: "POST",
+    body: JSON.stringify({ full }),
+  });
+
+export const disconnectCalendar = () =>
+  req<CalendarStatus>("/api/calendar/disconnect", {
+    method: "POST",
+    body: "{}",
   });
 
 export const getMentions = () => req<MentionsResponse>("/api/mentions");

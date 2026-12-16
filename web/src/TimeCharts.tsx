@@ -1,5 +1,5 @@
 import { type CSSProperties, useMemo, useState } from "react";
-import { compactDay, dayHeading, formatDurationMs, parseLocalYmd, shortDay, usd } from "./format";
+import { compactDay, dayHeading, formatDurationMs, localYmd, parseLocalYmd, shortDay, usd } from "./format";
 import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import { projectHue } from "./sessions";
 import type {
@@ -109,6 +109,39 @@ function buildHourlyBuckets(dateYmd: string, entries: TimeEntry[]): BarBucket[] 
   }));
 }
 
+function buildWeeklyBuckets(daily: DailyBucket[]): BarBucket[] {
+  const weeks = new Map<
+    string,
+    { start: string; end: string; totalMs: number; wallClockMs: number; byProject: Record<string, number> }
+  >();
+  for (const d of daily) {
+    const dt = parseLocalYmd(d.date);
+    const monOffset = (dt.getDay() + 6) % 7;
+    dt.setDate(dt.getDate() - monOffset);
+    const key = localYmd(dt);
+    let w = weeks.get(key);
+    if (!w) {
+      w = { start: d.date, end: d.date, totalMs: 0, wallClockMs: 0, byProject: {} };
+      weeks.set(key, w);
+    }
+    w.end = d.date;
+    w.totalMs += d.totalMs;
+    w.wallClockMs += d.wallClockMs;
+    for (const [proj, ms] of Object.entries(d.byProject)) {
+      w.byProject[proj] = (w.byProject[proj] ?? 0) + ms;
+    }
+  }
+  return [...weeks.entries()].map(([key, w]) => ({
+    key,
+    label: compactDay(w.start),
+    fullLabel: `Semana ${compactDay(w.start)} – ${compactDay(w.end)}`,
+    totalMs: w.totalMs,
+    wallClockMs: w.wallClockMs,
+    byProject: w.byProject,
+    clickable: false,
+  }));
+}
+
 interface DailyChartProps {
   daily: DailyBucket[];
   entries: TimeEntry[];
@@ -123,10 +156,14 @@ export function DailyChart({ daily, entries, projectOrder, selectedDay, onSelect
 
   const singleDate = selectedDay ?? (daily.length === 1 ? daily[0].date : null);
   const isHourly = singleDate !== null;
+  const isWeekly = !isHourly && daily.length > 45;
 
   const buckets: BarBucket[] = useMemo(() => {
     if (singleDate !== null) {
       return buildHourlyBuckets(singleDate, entries);
+    }
+    if (daily.length > 45) {
+      return buildWeeklyBuckets(daily);
     }
     return daily.map((d) => ({
       key: d.date,
@@ -156,13 +193,15 @@ export function DailyChart({ daily, entries, projectOrder, selectedDay, onSelect
     <section className="tm-card tm-chart-card">
       <div className="tm-card-head">
         <div>
-          <h3>{isHourly ? "Actividad por hora" : "Actividad diaria"}</h3>
+          <h3>{isHourly ? "Actividad por hora" : isWeekly ? "Actividad semanal" : "Actividad diaria"}</h3>
           <span className="tm-card-sub">
             {isHourly
               ? dayHeading(singleDate!)
-              : mode === "stacked"
-                ? "Click en un día para ver su detalle por hora"
-                : "Tiempo real sin solapar vs suma de sesiones"}
+              : isWeekly
+                ? "Agrupado por semana"
+                : mode === "stacked"
+                  ? "Click en un día para ver su detalle por hora"
+                  : "Tiempo real sin solapar vs suma de sesiones"}
           </span>
         </div>
         <div className="tm-seg" role="group" aria-label="Modo del gráfico">

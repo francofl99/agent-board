@@ -17,6 +17,16 @@ export interface AppConfig {
   linkBrowser: LinkBrowser;
   autopilot: Autopilot;
   mentions: MentionsConfig;
+  calendar: CalendarConfig;
+}
+
+export interface CalendarConfig {
+  clientId: string;
+  clientSecret: string;
+  calendarId: string; // default "primary"
+  defaultProject: string; // default "Reuniones"
+  historyDays: number; // default 180 (~6 months)
+  autoSyncMinutes: number; // default 10
 }
 
 // Slack mention watcher: each mention of userId starts a read-only `claude -p` analysis in cwd.
@@ -123,6 +133,17 @@ export function defaultMentionsConfig(): MentionsConfig {
   };
 }
 
+export function defaultCalendarConfig(): CalendarConfig {
+  return {
+    clientId: "",
+    clientSecret: "",
+    calendarId: "primary",
+    defaultProject: "Reuniones",
+    historyDays: 180,
+    autoSyncMinutes: 10,
+  };
+}
+
 export function defaultConfig(): AppConfig {
   const home = os.homedir();
   return {
@@ -140,6 +161,7 @@ export function defaultConfig(): AppConfig {
     linkBrowser: { app: "Brave Browser", profileDirectory: "" },
     autopilot: { cwd: path.join(home, "Projects", "Picallex", "picallex"), command: "claude '/jira-autopilot'" },
     mentions: defaultMentionsConfig(),
+    calendar: defaultCalendarConfig(),
   };
 }
 
@@ -149,7 +171,12 @@ export async function loadAppConfig(): Promise<AppConfig> {
   try {
     const parsed = JSON.parse(raw) as Partial<AppConfig>;
     const defaults = defaultConfig();
-    return { ...defaults, ...parsed, mentions: { ...defaults.mentions, ...(parsed.mentions ?? {}) } };
+    return {
+      ...defaults,
+      ...parsed,
+      mentions: { ...defaults.mentions, ...(parsed.mentions ?? {}) },
+      calendar: { ...defaults.calendar, ...(parsed.calendar ?? {}) },
+    };
   } catch {
     return defaultConfig();
   }
@@ -157,8 +184,13 @@ export async function loadAppConfig(): Promise<AppConfig> {
 
 export async function saveAppConfig(patch: Partial<AppConfig>): Promise<AppConfig> {
   const cur = await loadAppConfig();
-  const next = { ...cur, ...patch, mentions: { ...cur.mentions, ...(patch.mentions ?? {}) } };
+  const next: AppConfig = {
+    ...cur,
+    ...patch,
+    mentions: { ...cur.mentions, ...(patch.mentions ?? {}) },
+    calendar: patch.calendar ? { ...cur.calendar, ...patch.calendar } : cur.calendar,
+  };
   await fs.mkdir(CONFIG_DIR, { recursive: true });
-  await fs.writeFile(CONFIG_FILE, JSON.stringify(next, null, 2) + "\n");
+  await fs.writeFile(CONFIG_FILE, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   return next;
 }

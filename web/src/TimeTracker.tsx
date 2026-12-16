@@ -5,6 +5,7 @@ import {
   getTimeReport,
   saveTimeEntryOverride,
   saveTimeSessionOverride,
+  syncCalendarNow,
   updateManualTimeEntry,
 } from "./api";
 import {
@@ -30,7 +31,7 @@ import type {
   TimeSessionSummary,
 } from "./types";
 
-type Preset = "today" | "yesterday" | "this_week" | "last_week" | "7d" | "30d" | "this_month" | "custom";
+type Preset = "today" | "yesterday" | "this_week" | "last_week" | "7d" | "30d" | "this_month" | "6m" | "custom";
 type GroupMode = "day" | "session" | "project";
 
 const GAP_OPTIONS = [5, 10, 15, 30, 60];
@@ -66,6 +67,9 @@ function rangeForPreset(preset: Preset): { from: string; to: string } {
   }
   if (preset === "30d") {
     return { from: shiftDays(today, -29), to: today };
+  }
+  if (preset === "6m") {
+    return { from: shiftDays(today, -179), to: today };
   }
   return { from: shiftDays(today, -6), to: today };
 }
@@ -269,6 +273,7 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
   const [creatingManual, setCreatingManual] = useState(false);
   const [editingEntry, setEditingEntry] = useState<TimeEntry | null>(null);
   const [editingSession, setEditingSession] = useState<TimeSessionSummary | null>(null);
+  const [syncingCal, setSyncingCal] = useState(false);
 
   const searchRef = useRef<HTMLInputElement>(null);
 
@@ -330,7 +335,8 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
   const stepPeriod = (dir: -1 | 1) => {
     const span = daysBetween(from, to);
     const today = localYmd(new Date());
-    const minDay = shiftDays(today, -((report?.meta.windowDays ?? 30) - 1));
+    const maxDays = report?.meta.maxRangeDays ?? report?.meta.windowDays ?? 30;
+    const minDay = shiftDays(today, -(maxDays - 1));
     let nextFrom = shiftDays(from, dir * span);
     let nextTo = shiftDays(to, dir * span);
     if (nextTo > today) {
@@ -404,6 +410,19 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
     await load(true);
   };
 
+  const handleSyncCalendar = async () => {
+    if (syncingCal) return;
+    setSyncingCal(true);
+    try {
+      await syncCalendarNow(false);
+      await load(true);
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setSyncingCal(false);
+    }
+  };
+
   const filteredEntries = useMemo(() => {
     const list = report?.entries ?? [];
     if (!selectedDay) return list;
@@ -471,7 +490,9 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
   const avgTotalPerDay = summary && summary.activeDays > 0 ? summary.totalMs / summary.activeDays : 0;
   const hasFilters = project !== "" || provider !== "" || tag !== "" || query !== "" || selectedDay !== null;
   const today = localYmd(new Date());
-  const minDate = shiftDays(today, -((report?.meta.windowDays ?? 30) - 1));
+  const maxRangeDays = report?.meta.maxRangeDays ?? report?.meta.windowDays ?? 30;
+  const minDate = shiftDays(today, -(maxRangeDays - 1));
+  const cal = report?.meta.calendar;
   const projectOrder = useMemo(() => (report?.byProject ?? []).map((p) => p.project), [report]);
 
   const clearFilters = () => {
@@ -496,6 +517,7 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
               ["7d", "7d"],
               ["this_month", "Mes"],
               ["30d", "30d"],
+              ...(cal?.connected ? ([["6m", "6m"]] as [Preset, string][]) : []),
             ] as [Preset, string][]
           ).map(([id, lbl]) => (
             <button key={id} type="button" className={preset === id ? "on" : ""} onClick={() => applyPreset(id)}>
@@ -579,6 +601,7 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
           <option value="claude">Claude Code</option>
           <option value="antigravity">Antigravity</option>
           <option value="codex">Codex</option>
+          <option value="calendar">Google Meet</option>
           <option value="manual">Manual</option>
         </select>
 
@@ -628,6 +651,22 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
 
         <span className="grow" />
 
+        {cal?.connected && (
+          <button
+            type="button"
+            className={`tm-cal-btn${cal.error ? " err" : ""}`}
+            onClick={handleSyncCalendar}
+            disabled={syncingCal || cal.syncing}
+            title={
+              cal.error
+                ? `Google Calendar (${cal.accountEmail || "conectado"}): ${cal.error} — click para reintentar`
+                : `Google Calendar (${cal.accountEmail || "conectado"}) · ${cal.eventCount} meets${cal.lastSyncAt ? ` · sync hace ${ago(cal.lastSyncAt)}` : ""} — click para sincronizar ahora`
+            }
+          >
+            <ProviderIcon provider="calendar" size={11} />
+            <span>{syncingCal || cal.syncing ? "Sincronizando…" : cal.error ? "Calendar !" : "Meets"}</span>
+          </button>
+        )}
         {summary && summary.activeNowCount > 0 && (
           <span className="lcount work">
             <b>{summary.activeNowCount}</b>
@@ -837,6 +876,38 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
                     </section>
                   );
                 })}
+                {filteredEntries.some((e) => e.provider === "calendar" && e.sessionId === null) && (
+                  <section className="tm-day-group">
+                    <div className="tm-day-head">
+                      <b className="tm-day-title">Reuniones puntuales</b>
+                      <span className="grow" />
+                      <span className="tm-day-totals mono">
+                        <b>
+                          {formatDurationMs(
+                            filteredEntries
+                              .filter((e) => e.provider === "calendar" && e.sessionId === null && !e.hidden)
+                              .reduce((a, e) => a + e.durationMs, 0)
+                          )}
+                        </b>
+                      </span>
+                    </div>
+                    <div className="tm-entry-list">
+                      {filteredEntries
+                        .filter((e) => e.provider === "calendar" && e.sessionId === null)
+                        .map((e) => (
+                          <EntryRow
+                            key={e.id}
+                            e={e}
+                            showDate
+                            onEdit={setEditingEntry}
+                            onToggleHidden={handleToggleEntryHidden}
+                            onFilterProject={setProject}
+                            onFilterTag={setTag}
+                          />
+                        ))}
+                    </div>
+                  </section>
+                )}
                 {filteredEntries.some((e) => e.kind === "manual") && (
                   <section className="tm-day-group">
                     <div className="tm-day-head">
@@ -939,7 +1010,7 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
           {error !== ""
             ? `error — ${error}`
             : report
-              ? `actualizado hace ${ago(report.meta.scannedAt)} · ${report.meta.cachedFiles} archivos en caché`
+              ? `actualizado hace ${ago(report.meta.scannedAt)} · ${report.meta.cachedFiles} archivos en caché${report.meta.calendar?.connected ? ` · ${report.meta.calendar.eventCount} meets` : ""}`
               : ""}
         </span>
         <span>

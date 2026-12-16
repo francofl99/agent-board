@@ -5,6 +5,20 @@ import type { TimeProvider } from "./types";
 const CLAUDE_RAYS = [0, 45, 90, 135, 180, 225, 270, 315];
 
 export function ProviderIcon({ provider, size = 12 }: { provider: TimeProvider; size?: number }) {
+  if (provider === "calendar") {
+    return (
+      <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
+        <rect x="2.5" y="6" width="13.5" height="12" rx="2.5" fill="none" stroke="currentColor" strokeWidth="2.1" />
+        <path
+          d="M16 10.2l5.5-3.2v10L16 13.8z"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.1"
+          strokeLinejoin="round"
+        />
+      </svg>
+    );
+  }
   if (provider === "manual") {
     return (
       <svg width={size} height={size} viewBox="0 0 24 24" aria-hidden="true">
@@ -67,4 +81,5 @@ export const PROVIDER_LABEL: Record<string, string> = {
   antigravity: "Antigravity",
   opencode: "OpenCode",
   manual: "Manual",
+  calendar: "Google Meet",
 };
