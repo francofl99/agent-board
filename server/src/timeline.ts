@@ -30,6 +30,49 @@ function clean(s: string, max: number): string {
   return t.length > max ? t.slice(0, max) + "…" : t;
 }
 
+const MAX_MESSAGE_CHARS = 16_000;
+
+// Preserves paragraph/list line breaks for explicit agent messages so questions
+// and summaries stay readable in full instead of getting cut off mid-sentence.
+function cleanMessage(s: string, max = MAX_MESSAGE_CHARS): string {
+  const t = s
+    .replace(/\r\n/g, "\n")
+    .replace(/[ \t]+\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return t.length > max ? t.slice(0, max) + "…" : t;
+}
+
+function extractQuestionPrompt(name: string, input: any): string {
+  if (!/^(AskUserQuestion|ask_question)$/i.test(name)) return "";
+  if (input === null || typeof input !== "object") return "";
+  let questions = input.questions;
+  if (typeof questions === "string") {
+    try {
+      questions = JSON.parse(questions);
+    } catch {
+      return cleanMessage(questions);
+    }
+  }
+  if (!Array.isArray(questions) || questions.length === 0) {
+    const single = typeof input.question === "string" ? input.question : "";
+    return single ? cleanMessage(single) : "";
+  }
+  const parts: string[] = [];
+  for (const q of questions) {
+    if (!q || typeof q !== "object") continue;
+    const text = typeof q.question === "string" ? q.question.trim() : "";
+    if (!text) continue;
+    const opts = Array.isArray(q.options)
+      ? q.options
+          .map((o: any) => (typeof o === "string" ? o : typeof o?.label === "string" ? o.label : ""))
+          .filter(Boolean)
+      : [];
+    parts.push(opts.length > 0 ? `${text} (${opts.join(" / ")})` : text);
+  }
+  return cleanMessage(parts.join("\n"));
+}
+
 function unwrap(text: string): string {
   return text.replace(WRAPPED, " ").trim();
 }
@@ -135,10 +178,13 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
         const blocks = Array.isArray(o.message?.content) ? o.message.content : [];
         for (const b of blocks) {
           if (b?.type === "text" && !isNoise(unwrap(String(b.text ?? "")))) {
-            add("assistant", clean(unwrap(String(b.text)), 220), "");
+            add("assistant", cleanMessage(unwrap(String(b.text))), "");
           } else if (b?.type === "tool_use") {
             pushFile(files, b.input);
-            add("tool", String(b.name ?? "tool"), toolMeta(b.input));
+            const toolName = String(b.name ?? "tool");
+            const qText = extractQuestionPrompt(toolName, b.input);
+            if (qText !== "") add("assistant", qText, "");
+            add("tool", toolName, toolMeta(b.input));
           }
         }
       }
@@ -152,10 +198,13 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
         const calls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
         for (const tc of calls) {
           if (!tc || typeof tc !== "object") continue;
-          add("tool", String(tc.name ?? "tool"), antigravityToolMeta(tc.args, files));
+          const toolName = String(tc.name ?? "tool");
+          const qText = extractQuestionPrompt(toolName, tc.args);
+          if (qText !== "") add("assistant", qText, "");
+          add("tool", toolName, antigravityToolMeta(tc.args, files));
         }
         if (typeof o.content === "string" && o.content.trim() !== "") {
-          add("assistant", clean(o.content, 220), "");
+          add("assistant", cleanMessage(o.content), "");
         }
       }
     } else {
@@ -163,7 +212,11 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
         const t = unwrap(textOf(p.content));
         if (!isNoise(t)) {
-          add(p.role === "user" ? "prompt" : "assistant", clean(t, p.role === "user" ? 260 : 220), "");
+          add(
+            p.role === "user" ? "prompt" : "assistant",
+            p.role === "user" ? clean(t, 260) : cleanMessage(t),
+            ""
+          );
         }
       } else if (p.type === "custom_tool_call" || p.type === "function_call") {
         const { name, meta } = codexTool(String(p.name ?? "tool"), p.input ?? p.arguments ?? "");
