@@ -14,7 +14,9 @@ import { loadAppConfig, saveAppConfig } from "./config.js";
 import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
+import { namedAutopilot } from "./issues.js";
 import {
+  postedCount,
   recordLaunch,
   postCandidates,
   postThread,
@@ -130,6 +132,7 @@ function fromBoard(req: http.IncomingMessage, port: number): boolean {
 }
 
 let cfgPort = 4319;
+
 
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
@@ -443,7 +446,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 403, { error: "only the board can launch the autopilot" });
       return;
     }
-    const { cwd, command } = (await loadAppConfig()).autopilot;
+    const { cwd, command: configured } = (await loadAppConfig()).autopilot;
+    const command = namedAutopilot(configured, await postedCount().catch(() => 0));
     try {
       const app = await openTerminalTab(cwd, command);
       await recordLaunch();

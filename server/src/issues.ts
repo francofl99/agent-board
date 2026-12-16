@@ -22,7 +22,8 @@ export interface IssueInfo {
 
 export interface IssueReview {
   title: string;
-  recommend: boolean;
+  score: number; // the autopilot's triage scale, 0-3
+  recommend: boolean; // score >= AUTOPILOT_MIN_SCORE: decided here, not by the model
   confidence: "low" | "medium" | "high";
   repo: string;
   reason: string;
@@ -114,6 +115,41 @@ export async function launchedTasks(files: string[]): Promise<Record<string, Lau
   return out;
 }
 
+export interface TriageEntry {
+  run: string; // YYYYMMDD-HHMM
+  score: number;
+  reason: string;
+}
+
+// The newest run's triage across every runs dir: the autopilot only fetches posted tasks, so a posted
+// task in it with a score under 2 is one it looked at and turned down.
+export async function lastTriage(dirs: string[]): Promise<Record<string, TriageEntry>> {
+  let newest: { run: string; file: string } | null = null;
+  for (const dir of dirs) {
+    const runs = await fs.readdir(dir).catch(() => [] as string[]);
+    for (const run of runs) {
+      if (!/^\d{8}-\d{4}$/.test(run) || (newest !== null && run <= newest.run)) continue;
+      const file = path.join(dir, run, "triage.json");
+      if (await fs.stat(file).then(() => true, () => false)) newest = { run, file };
+    }
+  }
+  if (newest === null) return {};
+  const raw = await fs.readFile(newest.file, "utf8").catch(() => "");
+  let rows: { key?: unknown; score?: unknown; reason?: unknown }[] = [];
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    rows = Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return {};
+  }
+  const out: Record<string, TriageEntry> = {};
+  for (const r of rows) {
+    if (typeof r?.key !== "string" || typeof r.score !== "number") continue;
+    out[r.key] = { run: newest.run, score: r.score, reason: typeof r.reason === "string" ? r.reason : "" };
+  }
+  return out;
+}
+
 export async function issueStatus(cfg: MentionsConfig, key: string): Promise<{ status: string; category: string }> {
   const issue = await mirrorJson<RawIssue>(cfg, ["call", "work.get_issue", JSON.stringify({ key })]);
   return { status: issue.status?.name ?? "", category: issue.status?.category ?? "" };
@@ -160,13 +196,16 @@ export async function postIssue(cfg: MentionsConfig, info: IssueInfo): Promise<s
   return done;
 }
 
+// The autopilot dispatches only tasks its own triage scores 2 or more (.agents/skills/jira-autopilot).
+export const AUTOPILOT_MIN_SCORE = 2;
+
 export const ISSUE_REVIEW_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["title", "recommend", "confidence", "repo", "reason", "missing", "plan", "summary"],
+  required: ["title", "score", "confidence", "repo", "reason", "missing", "plan", "summary"],
   properties: {
     title: { type: "string" },
-    recommend: { type: "boolean" },
+    score: { type: "integer", minimum: 0, maximum: 3 },
     confidence: { type: "string", enum: ["low", "medium", "high"] },
     repo: { type: "string" },
     reason: { type: "string" },
@@ -192,16 +231,20 @@ export function issuePrompt(info: IssueInfo, text: string, cfg: MentionsConfig):
     "   tocaría: archivos, alcance, si hay tests donde apoyarse.",
     "3. Todo es de solo lectura: no edites, no comentes en Mirror ni en Slack, no cambies estados.",
     "",
-    "Recomendala (recommend: true) solo si se cumple todo esto:",
-    "- lo que hay que hacer está claro con lo que dice la tarea y su contexto, sin decisiones de producto abiertas;",
-    "- vive en un repo identificable y el cambio está acotado (no una épica ni una migración grande de infra);",
-    "- se puede verificar con tests o con una validación concreta, sin acceso a producción;",
-    "- no depende de credenciales, coordinación con terceros ni pasos manuales en servidores.",
+    "Puntuala con la misma escala que usa el triage del autopilot (solo despacha score 2 o más):",
+    "- 3: bug con síntoma concreto, archivo y línea probable identificados, fix acotado.",
+    "- 2: tarea o feature con criterio de aceptación claro y alcance chico.",
+    "- 1: se entiende el pedido pero falta definición de producto, o el alcance es grande.",
+    "- 0: descripción vaga o vacía, o no encontraste nada en el código.",
+    "Gate duro: si no podés nombrar al menos un archivo real, verificado, donde arrancaría el cambio, el score es 0.",
+    "Bajá a 1 o 0 si pide una decisión de producto que no está escrita, toca infra o datos de producción, es una",
+    "migración masiva o un refactor grande, o es un \"revisar\" sin síntoma concreto.",
+    "Bajá un punto si el repo primario no tiene CLAUDE.md ni AGENTS.md (mirá en su raíz).",
     "",
     "Devolvé el resultado con el schema pedido:",
     "- title: la tarea en menos de 80 caracteres.",
-    "- recommend, confidence (low/medium/high), repo (nombre del repo, vacío si no se sabe).",
-    "- reason: una oración con el porqué de la recomendación o del rechazo.",
+    "- score (0 a 3, después de los descuentos), confidence (low/medium/high), repo (nombre del repo, vacío si no se sabe).",
+    "- reason: una oración con el porqué del score, nombrando los descuentos que aplicaste.",
     "- missing: lo que le falta para que el autopilot la pueda resolver (criterios de aceptación, un dato, un acceso). Vacío si nada.",
     "- plan: los pasos que seguiría el autopilot, uno por línea con '- ', nombrando archivos.",
     "- summary: qué pide la tarea, en 2 o 3 líneas de markdown.",
@@ -212,11 +255,13 @@ export function issuePrompt(info: IssueInfo, text: string, cfg: MentionsConfig):
 export function parseIssueReview(raw: unknown): IssueReview | null {
   if (raw === null || typeof raw !== "object") return null;
   const r = raw as Partial<IssueReview>;
-  if (typeof r.title !== "string" || typeof r.summary !== "string" || typeof r.recommend !== "boolean") return null;
+  if (typeof r.title !== "string" || typeof r.summary !== "string" || typeof r.score !== "number") return null;
   const levels: IssueReview["confidence"][] = ["low", "medium", "high"];
+  const score = Math.max(0, Math.min(3, Math.round(r.score)));
   return {
     title: r.title,
-    recommend: r.recommend,
+    score,
+    recommend: score >= AUTOPILOT_MIN_SCORE,
     confidence: levels.includes(r.confidence as IssueReview["confidence"]) ? (r.confidence as IssueReview["confidence"]) : "low",
     repo: typeof r.repo === "string" ? r.repo : "",
     reason: typeof r.reason === "string" ? r.reason : "",
@@ -228,4 +273,13 @@ export function parseIssueReview(raw: unknown): IssueReview | null {
 
 export function issueUrl(key: string): string {
   return `https://mirror.picallex.com/work/issue/${key}`;
+}
+
+// The launched session opens with a bare /jira-autopilot, which names nothing: give it a name that
+// says what it is and when, unless the configured command already sets one.
+export function namedAutopilot(command: string, posted: number, now = new Date()): string {
+  if (!/^claude\s/.test(command) || /\s(--name|-n)\s/.test(command)) return command;
+  const when = now.toLocaleString("es-AR", { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false });
+  const name = `Autopilot · ${posted} ${posted === 1 ? "postulada" : "postuladas"} · ${when}`;
+  return command.replace(/^claude\s/, `claude --name '${name.replace(/'/g, "")}' `);
 }

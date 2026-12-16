@@ -65,6 +65,7 @@ export interface MentionsConfig {
   issueAddDirs: string[];
   mirrorBin: string;
   autopilotStateFiles: string[]; // the autopilot's state.json files: .processed[KEY] marks a launched task
+  autopilotRunsDirs: string[]; // its runs/<YYYYMMDD-HHMM>/triage.json: what the last run discarded and why
 }
 
 // What the Bandeja's launch button runs, in a new terminal tab.
@@ -148,6 +149,10 @@ export function defaultMentionsConfig(): MentionsConfig {
     autopilotStateFiles: [
       path.join(home, ".claude", "jira-autopilot", "state.json"),
       path.join(home, ".claude", "scheduled-tasks", "jira-autopilot", "state.json"),
+    ],
+    autopilotRunsDirs: [
+      path.join(home, ".claude", "jira-autopilot", "runs"),
+      path.join(home, ".claude", "scheduled-tasks", "jira-autopilot", "runs"),
     ],
   };
 }
