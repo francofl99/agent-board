@@ -979,7 +979,8 @@ export async function postThread(itemId: string): Promise<{ ok: boolean; did?: s
       if (th?.issue === undefined) return;
       th.issue.posted = { at: new Date().toISOString(), did };
       th.issue.postError = "";
-      if (did.includes("label Claude")) th.issue.labels = [...th.issue.labels, "Claude"];
+      // A sprint scan during the post may already have read the new label from Mirror.
+      if (did.includes("label Claude") && !hasAutopilotLabel(th.issue.labels)) th.issue.labels = [...th.issue.labels, "Claude"];
       if (did.length > 0) th.issue.status = "Seleccionado para desarrollo";
     });
     return { ok: true, did };
