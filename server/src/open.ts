@@ -1,5 +1,8 @@
 import { execFile } from "node:child_process";
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { promisify } from "node:util";
 import type { LinkBrowser } from "./config.js";
 import type { Client, Provider } from "./types.js";
@@ -46,6 +49,10 @@ function appleScriptString(s: string): string {
   return '"' + s.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
 }
 
+function shQuote(s: string): string {
+  return "'" + s.replace(/'/g, "'\\''") + "'";
+}
+
 // A CLI session resumes in a real terminal: there is no URL scheme for it, and
 // spawning the agent headless would defeat the point (the work happens in the CLI).
 async function openTerminal(cwd: string, command: string): Promise<void> {
@@ -63,24 +70,50 @@ async function itermRunning(): Promise<boolean> {
 
 // jira-autopilot dispatches its workers as iTerm tabs, so it starts in one too; Terminal can
 // only open a window without accessibility permission, hence the fallback stays a window.
+// Launching via `create tab/window ... command` (instead of `write text` on `current session`)
+// guarantees the command runs inside the newly created tab and never types into an existing session.
 export async function openTerminalTab(cwd: string, command: string): Promise<"iTerm" | "Terminal"> {
   if (!(await itermRunning())) {
     await openTerminal(cwd, command);
     return "Terminal";
   }
-  const shell = appleScriptString(`cd ${JSON.stringify(cwd)} && ${command}`);
+  const scriptPath = path.join(os.tmpdir(), `agent-board-tab-${crypto.randomBytes(6).toString("hex")}.sh`);
+  const targetDir = cwd || os.homedir();
+  const lines = [
+    "#!/bin/zsh",
+    'rm -f "$0"',
+    "unset TMUX",
+    '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
+    '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+    `cd ${shQuote(targetDir)} && ${command}`,
+    "exec /bin/zsh -l",
+  ];
+  await fs.writeFile(scriptPath, lines.join("\n") + "\n", { mode: 0o700 });
+
+  const launchCmd = appleScriptString(`/bin/zsh ${scriptPath}`);
   const script = [
     'tell application "iTerm"',
     "activate",
+    "try",
     "if (count of windows) = 0 then",
-    "create window with default profile",
+    `create window with default profile command ${launchCmd}`,
     "else",
-    "tell current window to create tab with default profile",
+    "tell current window",
+    `set newTab to (create tab with default profile command ${launchCmd})`,
+    "select newTab",
+    "end tell",
     "end if",
-    `tell current session of current window to write text ${shell}`,
+    "on error",
+    `create window with default profile command ${launchCmd}`,
+    "end try",
     "end tell",
   ].join("\n");
-  await run("osascript", ["-e", script]);
+  try {
+    await run("osascript", ["-e", script]);
+  } catch (e) {
+    await fs.unlink(scriptPath).catch(() => {});
+    throw e;
+  }
   return "iTerm";
 }
 
