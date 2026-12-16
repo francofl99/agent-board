@@ -993,6 +993,25 @@ export async function postThread(itemId: string): Promise<{ ok: boolean; did?: s
   }
 }
 
+export function candidateItemIds(threads: MentionThread[]): string[] {
+  return threads
+    .filter((t) => t.issue !== undefined && !t.issue.gone && t.issue.review?.recommend === true && !isPosted(t.issue))
+    .map(itemIdOf);
+}
+
+// One at a time: each post is a few Mirror calls, and a failure on one must not stop the rest.
+export async function postCandidates(): Promise<{ posted: string[]; failed: { id: string; error: string }[] }> {
+  const ids = candidateItemIds(Object.values((await loadState()).threads));
+  const posted: string[] = [];
+  const failed: { id: string; error: string }[] = [];
+  for (const id of ids) {
+    const out = await postThread(id);
+    if (out.ok) posted.push(id);
+    else failed.push({ id, error: out.error ?? "sin detalle" });
+  }
+  return { posted, failed };
+}
+
 export async function autopilotNote(): Promise<string | null> {
   const cfg = (await loadAppConfig()).mentions;
   if (!cfg.issueReviewEnabled) return null;

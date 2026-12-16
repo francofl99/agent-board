@@ -157,6 +157,11 @@ export const approvePrFromInbox = (itemId: string, text: string) =>
     method: "POST",
     body: JSON.stringify({ text }),
   });
+export const postAllCandidates = () =>
+  req<{ posted: string[]; failed: { id: string; error: string }[] }>("/api/autopilot/post-candidates", {
+    method: "POST",
+    body: "{}",
+  });
 export const postToAutopilot = (itemId: string) =>
   req<{ ok: boolean; did?: string[]; error?: string }>(`/api/inbox/${encodeURIComponent(itemId)}/autopilot`, {
     method: "POST",

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isPosted, parseIssueReview } from "./issues.js";
-import { issueItemOf, type IssueThread, type MentionThread } from "./mentions.js";
+import { candidateItemIds, issueItemOf, type IssueThread, type MentionThread } from "./mentions.js";
 
 const review = {
   title: "Bots: fix en monitor",
@@ -67,4 +67,13 @@ test("a task without analysis says it is being analysed and cannot be posted yet
 test("a review without the required fields is discarded", () => {
   assert.equal(parseIssueReview({ title: "x" }), null);
   assert.equal(parseIssueReview({ ...review, confidence: "total" })?.confidence, "low");
+});
+
+test("posting all candidates takes only recommended tasks not posted yet and still in the sprint", () => {
+  const candidate = thread();
+  const posted = thread({ key: "DB-9", labels: ["Claude"], status: "Seleccionado para desarrollo" });
+  const rejected = thread({ key: "ITWC-1870", review: parseIssueReview({ ...review, recommend: false }) });
+  const gone = thread({ key: "DB-13", gone: true });
+  const pending = thread({ key: "DB-10", review: null });
+  assert.deepEqual(candidateItemIds([candidate, posted, rejected, gone, pending]), ["jira:DB-14"]);
 });
