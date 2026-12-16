@@ -53,6 +53,8 @@ test("a posted task is ready and no longer offers the button", () => {
   const item = issueItemOf(t, t.issue as IssueThread, "C1");
   assert.equal(item.autopilot?.ready, true);
   assert.equal(item.mention?.canPost, false);
+  // Clients hide executed items; a posted task has to stay listed for Lanzar autopilot to count it.
+  assert.equal(item.executed, null);
 });
 
 test("a task without analysis says it is being analysed and cannot be posted yet", () => {
