@@ -1,5 +1,13 @@
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { approvePrFromInbox, getSlack, launchAutopilot, openLink, openMentionSession, postToAutopilot } from "./api";
+import {
+  approvePrFromInbox,
+  getSlack,
+  launchAutopilot,
+  openLink,
+  openMentionSession,
+  postAllCandidates,
+  postToAutopilot,
+} from "./api";
 import { ago, clock } from "./format";
 import { RichText } from "./RichText";
 import { SOURCE_NAME, SourceIcon } from "./SourceIcon";
@@ -410,6 +418,20 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
       setLaunch({ state: "error", text: (e as Error).message.replace(/^\d+ /, "") });
     }
   };
+  const [postAll, setPostAll] = useState<{ state: "idle" | "busy" | "ok" | "error"; text: string }>({ state: "idle", text: "" });
+  const postCandidates = async () => {
+    setPostAll({ state: "busy", text: "" });
+    try {
+      const r = await postAllCandidates();
+      const failed = r.failed.map((f) => `${f.id.replace(/^jira:/, "")}: ${f.error}`).join(" · ");
+      setPostAll({
+        state: r.failed.length > 0 ? "error" : "ok",
+        text: `${r.posted.length} postuladas${failed !== "" ? `. No se pudieron: ${failed}` : ""}`,
+      });
+    } catch (e) {
+      setPostAll({ state: "error", text: (e as Error).message.replace(/^\d+ /, "") });
+    }
+  };
   const search = useRef<HTMLInputElement>(null);
 
   const items = data?.items ?? [];
@@ -575,6 +597,17 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
                 <span className="n">{auto.length}</span>
                 <span className="rule" />
                 <span className="iacts">
+                  {auto.some((i) => i.autopilot?.reason.startsWith("candidata")) && (
+                    <button
+                      disabled={postAll.state === "busy"}
+                      title="Le pone el label Claude a todas las candidatas y pasa a Seleccionado las que están en Backlog"
+                      onClick={postCandidates}
+                    >
+                      {postAll.state === "busy"
+                        ? "Postulando…"
+                        : `Mandar candidatas · ${auto.filter((i) => i.autopilot?.reason.startsWith("candidata")).length}`}
+                    </button>
+                  )}
                   <button
                     className="primary"
                     disabled={launch.state === "busy"}
@@ -594,6 +627,8 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
                 <p className="ifoot">{launch.text}. Confirmá el diálogo de confianza en cada tab que abra.</p>
               )}
               {launch.state === "error" && <p className="ierr">No se pudo abrir la terminal: {launch.text}</p>}
+              {postAll.state === "ok" && <p className="ifoot">{postAll.text}. Ya las toma Lanzar autopilot.</p>}
+              {postAll.state === "error" && <p className="ierr">{postAll.text}</p>}
             </section>
           )}
 

@@ -15,6 +15,7 @@ import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import {
+  postCandidates,
   postThread,
   approveThread,
   findThreadByItemId,
@@ -422,6 +423,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     await openLink(link, (await loadAppConfig()).linkBrowser);
     json(res, 200, { ok: true });
+    return;
+  }
+
+  if (p === "/api/autopilot/post-candidates" && req.method === "POST") {
+    // Writes to Mirror as you, once per candidate: the board's own page only.
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can post tasks to the autopilot" });
+      return;
+    }
+    const out = await postCandidates();
+    json(res, out.failed.length > 0 && out.posted.length === 0 ? 409 : 200, out);
     return;
   }
 
