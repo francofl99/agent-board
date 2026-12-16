@@ -71,6 +71,14 @@ function truncate(s: string, max: number = MAX_LEN): string {
 }
 
 // content can be a string or an array of blocks ({ type, text, ... })
+// "<command-name>/jira-autopilot</command-name><command-args>x</command-args>" -> "/jira-autopilot x".
+export function slashCommandOf(text: string): string {
+  const name = text.match(/<command-name>([^<]+)<\/command-name>/)?.[1]?.trim() ?? "";
+  if (name === "") return "";
+  const args = text.match(/<command-args>([^<]*)<\/command-args>/)?.[1]?.trim() ?? "";
+  return args !== "" ? `${name} ${args}` : name;
+}
+
 function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -89,6 +97,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   const id = path.basename(filePath, ".jsonl");
   let customTitle: string | null = null;
   let firstUserText = "";
+  let firstCommand = "";
   let lastPrompt = "";
   let lastAssistantText = "";
   let cwd: string | null = null;
@@ -180,6 +189,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
       if (type === "user" && firstUserText === "" && text !== "" && !injected && !text.trimStart().startsWith("<")) {
         firstUserText = text;
       }
+      if (type === "user" && firstCommand === "" && !injected) firstCommand = slashCommandOf(text);
       if (type === "assistant" && text !== "") lastAssistantText = text;
       if (text !== "") {
         lastMsgText = text;
@@ -191,7 +201,8 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   }
 
   const scheduledTask = firstUserText.match(/<scheduled-task name="([^"]+)"/)?.[1] ?? "";
-  const title = truncate(customTitle || firstUserText || id);
+  // A session opened with a bare slash command (/jira-autopilot) has no prompt to name it.
+  const title = truncate(customTitle || firstUserText || firstCommand || id);
   const preview = truncate(lastPrompt || lastAssistantText || firstUserText || "");
   const lastActivity = stat.mtime.toISOString();
   const active = Date.now() - stat.mtimeMs < ACTIVE_WINDOW_MS;

@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { isPosted, parseIssueReview } from "./issues.js";
-import { candidateItemIds, issueItemOf, issueShown, type IssueThread, type MentionThread } from "./mentions.js";
+import { isPosted, namedAutopilot, parseIssueReview } from "./issues.js";
+import { candidateItemIds, issueItemOf, issueShown, turnedDown, type IssueThread, type MentionThread } from "./mentions.js";
+import { slashCommandOf } from "./parser.js";
 
 const review = {
   title: "Bots: fix en monitor",
-  recommend: true,
+  score: 3,
   confidence: "high",
   repo: "tiledesk-main",
   reason: "Acotado y con tests",
@@ -74,7 +75,7 @@ test("a review without the required fields is discarded", () => {
 test("posting all candidates takes only recommended tasks not posted yet and still in the sprint", () => {
   const candidate = thread();
   const posted = thread({ key: "DB-9", labels: ["Claude"], status: "Seleccionado para desarrollo" });
-  const rejected = thread({ key: "ITWC-1870", review: parseIssueReview({ ...review, recommend: false }) });
+  const rejected = thread({ key: "ITWC-1870", review: parseIssueReview({ ...review, score: 1 }) });
   const gone = thread({ key: "DB-13", gone: true });
   const pending = thread({ key: "DB-10", review: null });
   assert.deepEqual(candidateItemIds([candidate, posted, rejected, gone, pending]), ["jira:DB-14"]);
@@ -103,4 +104,37 @@ test("after a launch, what was analysed before it and not posted leaves the list
   const posted = thread({ labels: ["Claude"], status: "Seleccionado para desarrollo" });
   posted.finishedAt = "2026-12-16T16:00:00.000Z";
   assert.equal(issueShown(posted, launchAt), true);
+});
+
+test("the board recommends with the autopilot's own cut: score 2 or more", () => {
+  assert.equal(parseIssueReview({ ...review, score: 2 })?.recommend, true);
+  assert.equal(parseIssueReview({ ...review, score: 1 })?.recommend, false);
+  assert.equal(parseIssueReview({ ...review, score: 7 })?.score, 3);
+});
+
+test("a posted task the last triage scored under 2 is turned down, not posted", () => {
+  const t = thread({ labels: ["Claude"], status: "Seleccionado para desarrollo", triage: { run: "20261216-1333", score: 1, reason: "infra" } });
+  assert.equal(turnedDown(t.issue as IssueThread), true);
+  const item = issueItemOf(t, t.issue as IssueThread, "C1");
+  assert.equal(item.autopilot?.ready, false);
+  assert.equal(item.autopilot?.reason, "descartada por el autopilot · score 1");
+  assert.equal(item.mention?.canPost, false);
+  const kept = thread({ labels: ["Claude"], status: "Seleccionado para desarrollo", triage: { run: "20261216-1333", score: 2, reason: "ok" } });
+  assert.equal(turnedDown(kept.issue as IssueThread), false);
+});
+
+test("Lanzar names the autopilot session unless the command already does", () => {
+  const at = new Date(2026, 11, 16, 13, 33);
+  assert.equal(
+    namedAutopilot("claude '/jira-autopilot'", 6, at),
+    "claude --name 'Autopilot · 6 postuladas · 16/12, 13:33' '/jira-autopilot'"
+  );
+  assert.equal(namedAutopilot("claude --name x '/jira-autopilot'", 6, at), "claude --name x '/jira-autopilot'");
+  assert.equal(namedAutopilot("make autopilot", 6, at), "make autopilot");
+});
+
+test("a session opened with a bare slash command takes the command as its title", () => {
+  assert.equal(slashCommandOf("<command-message>jira-autopilot</command-message>\n<command-name>/jira-autopilot</command-name>"), "/jira-autopilot");
+  assert.equal(slashCommandOf("<command-name>/fix-jira-task</command-name><command-args>ITPCX-1</command-args>"), "/fix-jira-task ITPCX-1");
+  assert.equal(slashCommandOf("hola"), "");
 });

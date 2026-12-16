@@ -6,8 +6,11 @@ import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
   hasAutopilotLabel,
   ISSUE_REVIEW_SCHEMA,
+  AUTOPILOT_MIN_SCORE,
   issueStatus,
+  lastTriage,
   launchedTasks,
+  type TriageEntry,
   type Launched,
   issuePrompt,
   issueText,
@@ -89,6 +92,7 @@ export interface IssueThread extends IssueInfo {
   postError: string;
   gone: boolean; // no longer in the query: started, done or out of the sprint
   launched?: Launched; // the autopilot dispatched it (its state.json)
+  triage?: TriageEntry; // the autopilot's last triage of it, when it was posted
 }
 
 export interface PrThread extends PrRef {
@@ -371,10 +375,13 @@ export function issueShown(t: MentionThread, lastLaunchAt: string): boolean {
 
 export function issueItemOf(t: MentionThread, issue: IssueThread, label: string): InboxItem {
   const r = issue.review;
-  const posted = isPosted(issue);
   const launched = issue.launched;
+  const declined = turnedDown(issue);
+  const posted = isPosted(issue) && !declined;
   const reason = launched !== undefined
     ? `lanzada · ${launchedLabel(launched)}`
+    : declined
+    ? `descartada por el autopilot · score ${issue.triage?.score}`
     : posted
     ? "postulada"
     : r === null
@@ -390,7 +397,8 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
     ? statusLine(t, "analizando la tarea")
     : [
         r.summary,
-        `**${r.recommend ? "Candidata" : "No recomendada"}** (confianza ${CONFIDENCE[r.confidence]}${r.repo !== "" ? `, repo \`${r.repo}\`` : ""}): ${r.reason}`,
+        `**${r.recommend ? "Candidata" : "No recomendada"}** (${typeof r.score === "number" ? `score ${r.score}/3, ` : ""}confianza ${CONFIDENCE[r.confidence]}${r.repo !== "" ? `, repo \`${r.repo}\`` : ""}): ${r.reason}`,
+        declined ? `**Descartada por el autopilot** (corrida ${issue.triage?.run}, score ${issue.triage?.score}): ${issue.triage?.reason}` : "",
         r.missing.length > 0 ? `**Le falta**\n${r.missing.map((m) => `- ${m}`).join("\n")}` : "",
         r.plan.trim() !== "" ? `**Plan del autopilot**\n${r.plan}` : "",
       ]
@@ -403,7 +411,9 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
     priority: launched !== undefined ? "info" : posted ? "green" : r?.recommend === true ? "orange" : "info",
     now: false,
     title: `${issue.key} · ${r?.title ?? issue.title}`,
-    hint: launched !== undefined
+    hint: declined
+      ? `El autopilot la descartó (score ${issue.triage?.score}): ${issue.triage?.reason}`
+      : launched !== undefined
       ? `Lanzada: ${launchedLabel(launched)}${launched.branch !== "" ? ` · branch ${launched.branch}` : ""}${launched.pr !== "" ? ` · PR ${launched.pr}` : ""}`
       : posted ? `Postulada: la toma el próximo /jira-autopilot` : issue.postError !== "" ? issue.postError : r?.reason ?? STATUS_HINT[t.status],
     where: `${issue.status} · ${issue.sprint}`,
@@ -412,7 +422,9 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
     url: issueUrl(issue.key),
     fingerprint: issue.updatedAt,
     summary: [body, issue.postError !== "" ? `**No se pudo postular:** ${issue.postError}` : ""].filter((l) => l !== "").join("\n\n"),
-    suggestion: posted || launched !== undefined ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
+    suggestion: declined
+      ? "- Completar lo que le falta a la tarea, o sacarle el label Claude para que el autopilot no la vuelva a evaluar"
+      : posted || launched !== undefined ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
     findings: [],
     action: null,
     // Posting is not done: the task stays listed (and counted by Lanzar) until the autopilot starts it.
@@ -425,7 +437,7 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
       error: t.error,
-      canPost: r !== null && !posted && launched === undefined,
+      canPost: r !== null && !isPosted(issue) && launched === undefined,
     },
   };
 }
@@ -489,16 +501,35 @@ function prSettled(t: MentionThread): boolean {
 }
 
 // What the autopilot dispatched, read on every view (a local file) so a paused watcher still shows it.
-function withLaunched(s: MentionsState, launched: Record<string, Launched>): MentionsState {
+function withLaunched(
+  s: MentionsState,
+  launched: Record<string, Launched>,
+  triage: Record<string, TriageEntry> = {},
+): MentionsState {
   for (const t of Object.values(s.threads)) {
-    if (t.issue !== undefined && launched[t.issue.key] !== undefined) t.issue.launched = launched[t.issue.key];
+    if (t.issue === undefined) continue;
+    if (launched[t.issue.key] !== undefined) t.issue.launched = launched[t.issue.key];
+    if (triage[t.issue.key] !== undefined) t.issue.triage = triage[t.issue.key];
   }
   return s;
 }
 
+async function autopilotView(cfg: MentionsConfig, s: MentionsState): Promise<MentionsState> {
+  const [launched, triage] = await Promise.all([
+    launchedTasks(cfg.autopilotStateFiles).catch(() => ({})),
+    lastTriage(cfg.autopilotRunsDirs).catch(() => ({})),
+  ]);
+  return withLaunched(s, launched, triage);
+}
+
+// Posted, not launched, and the autopilot's last triage turned it down.
+export function turnedDown(issue: IssueThread): boolean {
+  return issue.launched === undefined && isPosted(issue) && issue.triage !== undefined && issue.triage.score < AUTOPILOT_MIN_SCORE;
+}
+
 export async function mentionItems(): Promise<InboxItem[]> {
   const cfg = (await loadAppConfig()).mentions;
-  const s = withLaunched(await loadState(), await launchedTasks(cfg.autopilotStateFiles).catch(() => ({})));
+  const s = await autopilotView(cfg, await loadState());
   dailyCapHit = spentToday(s) >= cfg.maxDailyUsd ? cfg.maxDailyUsd : null;
   const ignored = new Set(cfg.ignoredUsers.map((u) => u.toLowerCase()));
   quoteMe = cfg.userId;
@@ -1049,6 +1080,14 @@ async function refreshLaunched(cfg: MentionsConfig, withStatus: boolean): Promis
   });
 }
 
+export async function postedCount(): Promise<number> {
+  const cfg = (await loadAppConfig()).mentions;
+  const s = await autopilotView(cfg, await loadState());
+  return Object.values(s.threads).filter(
+    (t) => t.issue !== undefined && !t.issue.gone && t.issue.launched === undefined && isPosted(t.issue) && !turnedDown(t.issue)
+  ).length;
+}
+
 export async function recordLaunch(): Promise<void> {
   await withState((s) => {
     s.lastLaunchAt = new Date().toISOString();
@@ -1103,7 +1142,7 @@ export async function postCandidates(): Promise<{ posted: string[]; failed: { id
 export async function autopilotNote(): Promise<string | null> {
   const cfg = (await loadAppConfig()).mentions;
   if (!cfg.issueReviewEnabled) return null;
-  const s = withLaunched(await loadState(), await launchedTasks(cfg.autopilotStateFiles).catch(() => ({})));
+  const s = await autopilotView(cfg, await loadState());
   const shown = Object.values(s.threads).filter((t) => issueShown(t, s.lastLaunchAt ?? ""));
   const launchedCount = shown.filter((t) => t.issue?.launched !== undefined).length;
   const hidden = Object.values(s.threads).filter((t) => t.issue !== undefined && !t.issue.gone && !issueShown(t, s.lastLaunchAt ?? "")).length;
@@ -1113,12 +1152,14 @@ export async function autopilotNote(): Promise<string | null> {
     if (extra.length > 0) return extra.join(" · ");
     return s.lastIssueScanAt === "" ? "Todavía no se analizó el sprint" : "Sin tareas sin iniciar en el sprint activo";
   }
-  const posted = issues.filter((t) => isPosted(t.issue as IssueThread)).length;
+  const declinedCount = issues.filter((t) => turnedDown(t.issue as IssueThread)).length;
+  const posted = issues.filter((t) => isPosted(t.issue as IssueThread)).length - declinedCount;
   const candidates = issues.filter((t) => !isPosted(t.issue as IssueThread) && t.issue?.review?.recommend === true).length;
   const pending = issues.filter((t) => t.issue?.review === null).length;
-  const rest = issues.length - posted - candidates - pending;
+  const rest = issues.length - posted - declinedCount - candidates - pending;
   return [
     `${posted} postuladas`,
+    declinedCount > 0 ? `${declinedCount} descartadas por el autopilot` : "",
     `${candidates} candidatas`,
     rest > 0 ? `${rest} no recomendadas` : "",
     pending > 0 ? `${pending} ${spentToday(s) >= cfg.maxDailyUsd ? "en cola (tope diario)" : "analizándose"}` : "",
@@ -1336,7 +1377,14 @@ function schedule(ms: number): void {
 // A restart kills the child processes: whatever was running goes back to the queue.
 export async function startMentionsWatcher(): Promise<void> {
   await withState((s) => {
-    for (const t of Object.values(s.threads)) if (t.status === "running") t.status = "queued";
+    for (const t of Object.values(s.threads)) {
+      if (t.status === "running") t.status = "queued";
+      // Analyses from before the triage scale have no score: redo them with the autopilot's criteria.
+      if (t.issue?.review !== null && t.issue?.review !== undefined && typeof t.issue.review.score !== "number" && !t.issue.gone) {
+        t.status = "queued";
+        t.queuedAt = new Date().toISOString();
+      }
+    }
   });
   const cfg = (await loadAppConfig()).mentions;
   schedule(Math.max(15, cfg.intervalSec) * 1000);
