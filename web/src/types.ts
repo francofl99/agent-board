@@ -31,6 +31,7 @@ export interface Session {
   notes: string;
   dismissed: boolean;
   dismissedAt: string;
+  tmuxSession?: string;
 }
 
 export interface FleetResponse {
@@ -38,6 +39,7 @@ export interface FleetResponse {
   scannedAt: string;
   paths: { path: string; found: number }[];
   groups: string[];
+  dispatches?: DispatchRecord[];
   refreshMs: number;
 }
 
@@ -426,4 +428,72 @@ export interface MentionsResponse {
   spentToday: number;
   threads: MentionThread[];
   runs: MentionRun[];
+}
+
+export type DispatchProvider = "antigravity" | "claude" | "codex";
+
+export type TmuxDispatchState = "running" | "needs_trust" | "finished" | "ended";
+
+export interface DispatchEnvironment {
+  id: string;
+  provider: DispatchProvider;
+  name: string;
+  cwd: string;
+  additionalDirs: string[];
+  meta?: {
+    model?: string;
+    effort?: string;
+    branch?: string;
+    projectId?: string;
+    lastUsedAt?: number;
+    cliTrusted?: boolean;
+  };
+}
+
+export interface DispatchProviderInfo {
+  id: DispatchProvider;
+  label: string;
+  available: boolean;
+  binary: string;
+  environments: DispatchEnvironment[];
+}
+
+export interface DispatchAttachmentInput {
+  name: string;
+  mimeType?: string;
+  dataBase64: string;
+}
+
+export interface DispatchRecord {
+  id: string;
+  at: string;
+  provider: DispatchProvider;
+  environmentId: string;
+  environmentName: string;
+  name?: string;
+  cwd: string;
+  tmuxSession: string;
+  promptPreview: string;
+  url: string;
+  links?: string[];
+  attachments?: string[];
+  alive?: boolean;
+  tmuxState?: TmuxDispatchState;
+  paneSnippet?: string;
+}
+
+export interface DispatchOptionsResponse {
+  providers: DispatchProviderInfo[];
+  tmuxAvailable: boolean;
+  recent: DispatchRecord[];
+}
+
+export interface MobileSetupInfo {
+  token: string;
+  dnsName: string;
+  tailscalePort: number;
+  serveActive: boolean;
+  shareUrl: string;
+  serveCommand: string;
+  pairUrl: string;
 }

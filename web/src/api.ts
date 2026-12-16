@@ -2,6 +2,10 @@ import type {
   CalendarConfigPatch,
   CalendarStatus,
   DetailResponse,
+  DispatchAttachmentInput,
+  DispatchOptionsResponse,
+  DispatchProvider,
+  DispatchRecord,
   EntryOverridePatch,
   FleetResponse,
   InboxResponse,
@@ -10,6 +14,7 @@ import type {
   MentionRun,
   MentionsConfig,
   MentionsResponse,
+  MobileSetupInfo,
   SentReply,
   SessionOverridePatch,
   Settings,
@@ -21,13 +26,59 @@ import type {
 // The desktop shell serves the bundled page from its own origin, so it has to name
 // the local API explicitly; the browser build is served by the API itself.
 const BASE = "__TAURI__" in window ? "http://127.0.0.1:4319" : "";
+const TOKEN_KEY = "agent-board.mobileToken";
+
+export function getMobileToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+export function setMobileToken(token: string): void {
+  try {
+    const clean = token.trim();
+    if (clean) localStorage.setItem(TOKEN_KEY, clean);
+    else localStorage.removeItem(TOKEN_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (init?.body) headers["content-type"] = "application/json";
+  const token = getMobileToken();
+  if (token) headers["authorization"] = `Bearer ${token}`;
+
   const r = await fetch(BASE + url, {
     ...init,
-    headers: init?.body ? { "content-type": "application/json" } : undefined,
+    headers: Object.keys(headers).length > 0 ? headers : undefined,
   });
-  if (!r.ok) throw new Error(`${r.status} ${await r.text()}`);
+  if (!r.ok) {
+    let msg = `${r.status}`;
+    try {
+      const text = await r.text();
+      try {
+        const parsed = JSON.parse(text) as { error?: string };
+        msg = parsed.error || text || msg;
+      } catch {
+        msg = text || msg;
+      }
+    } catch {
+      /* ignore */
+    }
+    throw new ApiError(r.status, msg);
+  }
   return (await r.json()) as T;
 }
 
@@ -172,3 +223,50 @@ export const openMentionSession = (itemId: string) =>
     method: "POST",
     body: "{}",
   });
+export const getDispatchOptions = () => req<DispatchOptionsResponse>("/api/dispatch/options");
+
+export const launchDispatchSession = (input: {
+  provider: DispatchProvider;
+  environmentId: string;
+  name?: string;
+  prompt: string;
+  url?: string;
+  links?: string[];
+  attachments?: DispatchAttachmentInput[];
+}) =>
+  req<{ ok: boolean; dispatch: DispatchRecord }>("/api/dispatch", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+export const getMobileSetup = () => req<MobileSetupInfo>("/api/mobile/setup");
+
+export const rotateMobileToken = () =>
+  req<MobileSetupInfo>("/api/mobile/rotate-token", {
+    method: "POST",
+    body: "{}",
+  });
+
+export const attachDispatch = (tmuxSession: string) =>
+  req<{ ok: boolean; app: string; tmuxSession: string }>(
+    `/api/dispatches/${encodeURIComponent(tmuxSession)}/attach`,
+    { method: "POST", body: "{}" }
+  );
+
+export const killDispatch = (tmuxSession: string) =>
+  req<{ ok: boolean; tmuxSession: string }>(
+    `/api/dispatches/${encodeURIComponent(tmuxSession)}/kill`,
+    { method: "POST", body: "{}" }
+  );
+
+export const replyToDispatch = (tmuxSession: string, text: string) =>
+  req<{ ok: boolean; tmuxSession: string; sentAt: string }>(
+    `/api/dispatches/${encodeURIComponent(tmuxSession)}/reply`,
+    { method: "POST", body: JSON.stringify({ text }) }
+  );
+
+export const respondToDispatchTrust = (tmuxSession: string, allow: boolean) =>
+  req<{ ok: boolean; tmuxSession: string; action: "trusted" | "cancelled"; tmuxState: string }>(
+    `/api/dispatches/${encodeURIComponent(tmuxSession)}/trust`,
+    { method: "POST", body: JSON.stringify({ allow }) }
+  );

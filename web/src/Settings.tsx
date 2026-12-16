@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
-import { getSettings } from "./api";
+import { getMobileSetup, getSettings, rotateMobileToken } from "./api";
 import { CalendarPanel } from "./CalendarPanel";
 import { MentionsPanel } from "./MentionsPanel";
 import { AUTO } from "./useTheme";
-import type { FleetResponse, Settings as AppSettings, Theme } from "./types";
+import type { FleetResponse, MobileSetupInfo, Settings as AppSettings, Theme } from "./types";
 
 const SHORTCUTS: [string, string][] = [
   ["Cambiar de vista (Sesiones / Bandeja / Tiempos)", "t"],
@@ -29,10 +29,34 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
   const dark = themes.find((t) => t.id === "grafito");
   const light = themes.find((t) => t.id === "papel");
   const [cfg, setCfg] = useState<AppSettings | null>(null);
+  const [mobile, setMobile] = useState<MobileSetupInfo | null>(null);
+  const [copiedKey, setCopiedKey] = useState("");
+  const [rotating, setRotating] = useState(false);
 
   useEffect(() => {
     getSettings().then(setCfg).catch(() => setCfg(null));
+    getMobileSetup().then(setMobile).catch(() => setMobile(null));
   }, []);
+
+  const copyText = async (key: string, value: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopiedKey(key);
+      setTimeout(() => setCopiedKey((cur) => (cur === key ? "" : cur)), 1800);
+    } catch {
+      /* ignore */
+    }
+  };
+
+  const rotate = async () => {
+    if (rotating) return;
+    setRotating(true);
+    try {
+      setMobile(await rotateMobileToken());
+    } finally {
+      setRotating(false);
+    }
+  };
 
   const found = new Map((fleet?.paths ?? []).map((p) => [p.path, p.found]));
   const paths: [string, string][] = cfg === null
@@ -142,6 +166,76 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
             ))}
           </div>
         </div>
+
+        {mobile !== null && (
+          <div>
+            <h2>Acceso mobile (PWA + Tailscale)</h2>
+            <div className="sub">
+              Delegá sesiones desde Android compartiendo un mensaje o link a la PWA. El servidor sigue
+              escuchando sólo en loopback y se expone por Tailscale con Bearer token.
+            </div>
+            <div className="rows">
+              <div className="r2">
+                <span>Tailscale serve</span>
+                <span className="p" title={mobile.serveCommand}>
+                  {mobile.serveActive ? mobile.shareUrl : mobile.serveCommand}
+                </span>
+                <span className="n">
+                  {mobile.serveActive ? (
+                    "Activo"
+                  ) : (
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => copyText("cmd", mobile.serveCommand)}
+                    >
+                      {copiedKey === "cmd" ? "Copiado" : "Copiar comando"}
+                    </button>
+                  )}
+                </span>
+              </div>
+              {mobile.pairUrl && (
+                <div className="r2">
+                  <span>Link de vinculación</span>
+                  <span className="p">{mobile.shareUrl}</span>
+                  <span className="n">
+                    <button
+                      type="button"
+                      className="mini-btn"
+                      onClick={() => copyText("pair", mobile.pairUrl)}
+                    >
+                      {copiedKey === "pair" ? "Copiado" : "Copiar link"}
+                    </button>
+                  </span>
+                </div>
+              )}
+              <div className="r2">
+                <span>Bearer token</span>
+                <span className="p mono">
+                  {mobile.token.slice(0, 8)}••••••••{mobile.token.slice(-4)}
+                </span>
+                <span className="n" style={{ display: "flex", gap: 6 }}>
+                  <button
+                    type="button"
+                    className="mini-btn"
+                    onClick={() => copyText("tok", mobile.token)}
+                  >
+                    {copiedKey === "tok" ? "Copiado" : "Copiar"}
+                  </button>
+                  <button type="button" className="mini-btn" onClick={rotate} disabled={rotating}>
+                    {rotating ? "..." : "Regenerar"}
+                  </button>
+                </span>
+              </div>
+            </div>
+            <div className="note">
+              <span style={{ flex: 1 }}>
+                Abrí el link de vinculación una vez en Chrome de Android y tocá{" "}
+                <strong>Instalar app</strong> para habilitarla en el menú Compartir.
+              </span>
+            </div>
+          </div>
+        )}
 
         <div style={{ borderTop: "1px solid var(--line)", paddingTop: 18 }}>
           <h2 style={{ display: "flex", alignItems: "center", gap: 8, color: "var(--dim)" }}>

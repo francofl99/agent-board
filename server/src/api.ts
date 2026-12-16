@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -10,7 +11,19 @@ import {
   parseGoogleCredentialsJson,
   syncCalendar,
 } from "./calendar.js";
-import { loadAppConfig, saveAppConfig } from "./config.js";
+import { loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig } from "./config.js";
+import {
+  attachTmuxDispatch,
+  killTmuxDispatch,
+  launchDispatch,
+  listDispatchOptions,
+  listLiveDispatches,
+  matchSessionsToTmux,
+  readTailscaleSetup,
+  replyToTmuxDispatch,
+  respondToTmuxTrust,
+  type DispatchProvider,
+} from "./dispatch.js";
 import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
@@ -59,8 +72,11 @@ const MIME: Record<string, string> = {
   ".js": "text/javascript; charset=utf-8",
   ".css": "text/css; charset=utf-8",
   ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".ico": "image/x-icon",
   ".woff2": "font/woff2",
   ".json": "application/json; charset=utf-8",
+  ".webmanifest": "application/manifest+json; charset=utf-8",
 };
 
 // The Fleet poll and a detail request that follows it would otherwise scan the same
@@ -111,9 +127,10 @@ async function serveStatic(url: string, res: http.ServerResponse): Promise<void>
     res.end("UI not built — run `npm run build` in web/, or use the Vite dev server.");
     return;
   }
-  // The entry document must never come from cache, or a rebuilt UI keeps serving the
-  // previous bundle; the hashed assets it points at are safe to cache.
-  const cache = rel === "index.html" ? "no-store" : "public, max-age=31536000, immutable";
+  // The entry document, manifest, and service worker must never come from cache, or a rebuilt
+  // UI / PWA keeps serving the previous bundle; the hashed assets it points at are safe to cache.
+  const noStore = rel === "index.html" || rel === "sw.js" || rel === "manifest.webmanifest";
+  const cache = noStore ? "no-store" : "public, max-age=31536000, immutable";
   res.writeHead(200, {
     "content-type": MIME[path.extname(file)] ?? "application/octet-stream",
     "cache-control": cache,
@@ -121,14 +138,42 @@ async function serveStatic(url: string, res: http.ServerResponse): Promise<void>
   createReadStream(file).pipe(res);
 }
 
+// Local loopback requests (the board itself, Vite dev proxy, Tauri rail, or local tools).
+// Requests forwarded by `tailscale serve` carry a non-loopback Host and Tailscale/X-Forwarded headers.
+function isLocalRequest(req: http.IncomingMessage, port: number): boolean {
+  if (
+    req.headers["tailscale-user-login"] !== undefined ||
+    req.headers["x-forwarded-for"] !== undefined ||
+    req.headers["x-forwarded-host"] !== undefined
+  ) {
+    return false;
+  }
+  const local = [`127.0.0.1:${port}`, `localhost:${port}`, "127.0.0.1:4320", "localhost:4320"];
+  return local.includes(req.headers.host ?? "");
+}
+
+function isLocalOrigin(origin: string | undefined, port: number): boolean {
+  if (!origin) return true;
+  const pages = [`127.0.0.1:${port}`, `localhost:${port}`, "127.0.0.1:4320", "localhost:4320"].map(
+    (h) => `http://${h}`
+  );
+  return pages.includes(origin) || origin === "tauri://localhost";
+}
+
 // A browser always names the page behind a cross-site POST, so a request with no Origin
 // comes from a local process (personal-console's proxy), which could read the token anyway.
 function fromBoard(req: http.IncomingMessage, port: number): boolean {
-  const local = [`127.0.0.1:${port}`, `localhost:${port}`];
-  const pages = [...local, "127.0.0.1:4320", "localhost:4320"].map((h) => `http://${h}`);
-  const origins = new Set([...pages, "tauri://localhost"]);
-  const origin = req.headers.origin;
-  return local.includes(req.headers.host ?? "") && (origin === undefined || origins.has(origin));
+  return isLocalRequest(req, port) && isLocalOrigin(req.headers.origin, port);
+}
+
+function hasValidToken(req: http.IncomingMessage, expected: string): boolean {
+  if (!expected) return false;
+  const auth = req.headers.authorization ?? "";
+  if (!auth.startsWith("Bearer ")) return false;
+  const provided = auth.slice("Bearer ".length).trim();
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expected, "utf8");
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
 let cfgPort = 4319;
@@ -137,9 +182,12 @@ let cfgPort = 4319;
 async function handle(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
   const url = new URL(req.url ?? "/", "http://localhost");
   const p = url.pathname;
-  res.setHeader("access-control-allow-origin", "*"); // the Vite dev server is another origin
+  const origin = req.headers.origin;
+  if (origin && isLocalOrigin(origin, cfgPort)) {
+    res.setHeader("access-control-allow-origin", origin);
+  }
   res.setHeader("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
-  res.setHeader("access-control-allow-headers", "content-type");
+  res.setHeader("access-control-allow-headers", "content-type, authorization");
   if (req.method === "OPTIONS") {
     res.writeHead(204).end();
     return;
@@ -150,9 +198,33 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  const localReq = isLocalRequest(req, cfgPort);
+  let authedRemote = false;
+  if (!localReq) {
+    const expectedToken = await resolveMobileToken();
+    if (!hasValidToken(req, expectedToken)) {
+      json(res, 401, { error: "unauthorized" });
+      return;
+    }
+    authedRemote = true;
+  }
+
   if (p === "/api/fleet" && req.method === "GET") {
-    const [result, groups, cfg] = await Promise.all([scan(), knownGroups(), loadAppConfig()]);
-    json(res, 200, { ...result, groups, refreshMs: cfg.refreshMs });
+    const cfg = await loadAppConfig();
+    const [result, groups, dispatches] = await Promise.all([
+      scan(),
+      knownGroups(),
+      listLiveDispatches(cfg),
+    ]);
+    const tmuxMap = await matchSessionsToTmux(cfg, result.sessions, dispatches);
+    const dispatchByTmux = new Map(dispatches.map((d) => [d.tmuxSession, d]));
+    const sessions = result.sessions.map((s) => {
+      const tmuxSession = tmuxMap.get(s.id);
+      if (!tmuxSession) return s;
+      const customName = dispatchByTmux.get(tmuxSession)?.name?.trim();
+      return { ...s, tmuxSession, ...(customName ? { name: customName } : {}) };
+    });
+    json(res, 200, { ...result, sessions, groups, dispatches, refreshMs: cfg.refreshMs });
     return;
   }
 
@@ -247,6 +319,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (p === "/api/calendar/callback" && req.method === "GET") {
+    if (!localReq) {
+      json(res, 403, { error: "local only" });
+      return;
+    }
     const esc = (s: string) =>
       s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
     const renderHtml = (ok: boolean, title: string, detail: string) => `<!doctype html>
@@ -375,20 +451,150 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const appCfg = await loadAppConfig();
       json(res, 200, {
         ...appCfg,
+        dispatch: { ...appCfg.dispatch, mobileToken: appCfg.dispatch.mobileToken ? "••••••••" : "" },
         calendar: { ...appCfg.calendar, clientSecret: appCfg.calendar.clientSecret ? "••••••••" : "" },
       });
       return;
     }
     if (req.method === "PATCH") {
+      if (!fromBoard(req, cfgPort)) {
+        json(res, 403, { error: "only local board can change settings" });
+        return;
+      }
       const patch = await readBody(req);
-      if (patch && typeof patch === "object") delete patch.calendar;
+      if (patch && typeof patch === "object") {
+        delete patch.dispatch;
+        delete patch.calendar;
+      }
       const saved = await saveAppConfig(patch);
       json(res, 200, {
         ...saved,
+        dispatch: { ...saved.dispatch, mobileToken: saved.dispatch.mobileToken ? "••••••••" : "" },
         calendar: { ...saved.calendar, clientSecret: saved.calendar.clientSecret ? "••••••••" : "" },
       });
       return;
     }
+  }
+
+  if (p === "/api/dispatch/options" && req.method === "GET") {
+    json(res, 200, await listDispatchOptions(await loadAppConfig()));
+    return;
+  }
+
+  if (p === "/api/dispatch" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const provider = body?.provider as DispatchProvider;
+    const environmentId = typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
+    const name = typeof body?.name === "string" ? body.name : "";
+    const prompt = typeof body?.prompt === "string" ? body.prompt : "";
+    const link = typeof body?.url === "string" ? body.url : "";
+    const links = Array.isArray(body?.links)
+      ? body.links.filter((l: unknown): l is string => typeof l === "string")
+      : undefined;
+    const attachments = Array.isArray(body?.attachments) ? body.attachments : undefined;
+    if (!["antigravity", "claude", "codex"].includes(provider) || !environmentId) {
+      json(res, 400, { error: "provider and environmentId are required" });
+      return;
+    }
+    try {
+      const dispatch = await launchDispatch(await loadAppConfig(), {
+        provider,
+        environmentId,
+        name,
+        prompt,
+        url: link,
+        links,
+        attachments,
+      });
+      json(res, 201, { ok: true, dispatch });
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const dispatchAction = p.match(/^\/api\/dispatches\/([^/]+)\/(attach|kill|reply|trust)$/);
+  if (dispatchAction !== null && req.method === "POST") {
+    const tmuxSession = decodeURIComponent(dispatchAction[1]);
+    const action = dispatchAction[2];
+    const appCfg = await loadAppConfig();
+    if (action === "reply") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      const body = await readBody(req);
+      const text = typeof body?.text === "string" ? body.text : "";
+      try {
+        const sent = await replyToTmuxDispatch(appCfg, tmuxSession, text);
+        last = null;
+        json(res, 200, { ok: true, ...sent });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
+    if (action === "trust") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      const body = await readBody(req);
+      const allow = body?.allow === true;
+      try {
+        const resTrust = await respondToTmuxTrust(appCfg, tmuxSession, allow);
+        last = null;
+        json(res, 200, { ok: true, ...resTrust });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "local only" });
+      return;
+    }
+    try {
+      if (action === "attach") {
+        const resAttach = await attachTmuxDispatch(appCfg, tmuxSession);
+        json(res, 200, { ok: true, ...resAttach });
+      } else {
+        await killTmuxDispatch(appCfg, tmuxSession);
+        json(res, 200, { ok: true, tmuxSession });
+      }
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/mobile/setup" && req.method === "GET") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "local only" });
+      return;
+    }
+    const [appCfg, token] = await Promise.all([loadAppConfig(), resolveMobileToken()]);
+    const ts = await readTailscaleSetup(appCfg);
+    const pairUrl = ts.shareUrl ? `${ts.shareUrl}#token=${encodeURIComponent(token)}` : "";
+    json(res, 200, { token, ...ts, pairUrl });
+    return;
+  }
+
+  if (p === "/api/mobile/rotate-token" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "local only" });
+      return;
+    }
+    const token = await rotateMobileToken();
+    const appCfg = await loadAppConfig();
+    const ts = await readTailscaleSetup(appCfg);
+    const pairUrl = ts.shareUrl ? `${ts.shareUrl}#token=${encodeURIComponent(token)}` : "";
+    json(res, 200, { token, ...ts, pairUrl });
+    return;
   }
 
   if (p === "/api/notes") {
@@ -661,11 +867,9 @@ const server = http.createServer((req, res) => {
 });
 
 const cfg = await loadAppConfig();
-cfgPort = cfg.port;
+cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
 // Loopback only: the board reads every local transcript, it must not be reachable
 // from the network.
-// AGENT_BOARD_PORT runs a second board (a branch under test) next to the installed one.
-cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
 server.listen(cfgPort, "127.0.0.1", () => {
   console.log(`Agent Board → http://127.0.0.1:${cfgPort}`);
   warmTimeCache(cfg);

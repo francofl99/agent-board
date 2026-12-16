@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -16,6 +17,7 @@ export interface AppConfig {
   theme: string; // a theme id, or "auto" to follow the system appearance
   linkBrowser: LinkBrowser;
   autopilot: Autopilot;
+  dispatch: DispatchConfig;
   mentions: MentionsConfig;
   calendar: CalendarConfig;
 }
@@ -27,6 +29,19 @@ export interface CalendarConfig {
   defaultProject: string; // default "Reuniones"
   historyDays: number; // default 180 (~6 months)
   autoSyncMinutes: number; // default 10
+}
+
+// Remote mobile dispatch (PWA over Tailscale) + provider CLI binaries & project catalogs.
+export interface DispatchConfig {
+  mobileToken: string; // Bearer token for remote Tailscale requests; AGENT_BOARD_TOKEN env overrides
+  tailscalePort: number; // HTTPS port exposed via `tailscale serve --bg --https=<port>`
+  tmuxBin: string;
+  claudeBin: string;
+  codexBin: string;
+  antigravityBin: string;
+  claudePresetsFile: string;
+  antigravityProjectsDir: string;
+  codexGlobalStateFile: string;
 }
 
 // Slack mention watcher: each mention of userId starts a read-only `claude -p` analysis in cwd.
@@ -83,6 +98,21 @@ export interface LinkBrowser {
 // AGENT_BOARD_DIR gives a board under test its own state, next to the installed one.
 export const CONFIG_DIR = process.env.AGENT_BOARD_DIR?.trim() || path.join(os.homedir(), ".agent-board");
 const CONFIG_FILE = path.join(CONFIG_DIR, "app.json");
+
+export function defaultDispatchConfig(): DispatchConfig {
+  const home = os.homedir();
+  return {
+    mobileToken: "",
+    tailscalePort: 8443,
+    tmuxBin: "/opt/homebrew/bin/tmux",
+    claudeBin: path.join(home, ".local", "bin", "claude"),
+    codexBin: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    antigravityBin: "/Applications/Gemini.app/Contents/Helpers/agy",
+    claudePresetsFile: path.join(home, "Library", "Application Support", "Claude", "ccd-session-presets.json"),
+    antigravityProjectsDir: path.join(home, ".gemini", "config", "projects"),
+    codexGlobalStateFile: path.join(home, ".codex", ".codex-global-state.json"),
+  };
+}
 
 const SLACK_MCP = "mcp__claude_ai_Slack__";
 
@@ -184,25 +214,27 @@ export function defaultConfig(): AppConfig {
     theme: "auto",
     linkBrowser: { app: "Brave Browser", profileDirectory: "" },
     autopilot: { cwd: path.join(home, "Projects", "Picallex", "picallex"), command: "claude '/jira-autopilot'" },
+    dispatch: defaultDispatchConfig(),
     mentions: defaultMentionsConfig(),
     calendar: defaultCalendarConfig(),
   };
 }
 
 export async function loadAppConfig(): Promise<AppConfig> {
+  const defaults = defaultConfig();
   const raw = await fs.readFile(CONFIG_FILE, "utf8").catch(() => "");
-  if (raw === "") return defaultConfig();
+  if (raw === "") return defaults;
   try {
     const parsed = JSON.parse(raw) as Partial<AppConfig>;
-    const defaults = defaultConfig();
     return {
       ...defaults,
       ...parsed,
+      dispatch: { ...defaults.dispatch, ...(parsed.dispatch ?? {}) },
       mentions: { ...defaults.mentions, ...(parsed.mentions ?? {}) },
       calendar: { ...defaults.calendar, ...(parsed.calendar ?? {}) },
     };
   } catch {
-    return defaultConfig();
+    return defaults;
   }
 }
 
@@ -211,10 +243,32 @@ export async function saveAppConfig(patch: Partial<AppConfig>): Promise<AppConfi
   const next: AppConfig = {
     ...cur,
     ...patch,
+    dispatch: patch.dispatch ? { ...cur.dispatch, ...patch.dispatch } : cur.dispatch,
     mentions: { ...cur.mentions, ...(patch.mentions ?? {}) },
     calendar: patch.calendar ? { ...cur.calendar, ...patch.calendar } : cur.calendar,
   };
   await fs.mkdir(CONFIG_DIR, { recursive: true });
   await fs.writeFile(CONFIG_FILE, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });
   return next;
+}
+
+export function generateMobileToken(): string {
+  return crypto.randomBytes(24).toString("base64url");
+}
+
+export async function resolveMobileToken(): Promise<string> {
+  const fromEnv = process.env.AGENT_BOARD_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+  const cfg = await loadAppConfig();
+  if (cfg.dispatch.mobileToken.trim() !== "") return cfg.dispatch.mobileToken.trim();
+  const token = generateMobileToken();
+  await saveAppConfig({ dispatch: { ...cfg.dispatch, mobileToken: token } });
+  return token;
+}
+
+export async function rotateMobileToken(): Promise<string> {
+  const cfg = await loadAppConfig();
+  const token = generateMobileToken();
+  await saveAppConfig({ dispatch: { ...cfg.dispatch, mobileToken: token } });
+  return token;
 }

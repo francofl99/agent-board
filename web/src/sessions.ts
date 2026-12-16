@@ -84,3 +84,17 @@ export function plain(text: string): string {
     .replace(/\s+/g, " ")
     .trim();
 }
+
+// Multi-line readable agent message: strips markdown formatting noise while preserving
+// line breaks and bullet structure so questions / status updates read naturally.
+export function readable(text: string): string {
+  return text
+    .replace(/```[^\n]*\n?([\s\S]*?)```/g, "$1")
+    .replace(/`([^`]+)`/g, "$1")
+    .replace(/\*\*([^*]+)\*\*/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/^#{1,6}\s+/gm, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
