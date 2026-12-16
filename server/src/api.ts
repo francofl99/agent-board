@@ -15,6 +15,7 @@ import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
 import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import {
+  recordLaunch,
   postCandidates,
   postThread,
   approveThread,
@@ -445,6 +446,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const { cwd, command } = (await loadAppConfig()).autopilot;
     try {
       const app = await openTerminalTab(cwd, command);
+      await recordLaunch();
       json(res, 200, { app, cwd, command });
     } catch (e) {
       json(res, 502, { error: (e as Error).message });

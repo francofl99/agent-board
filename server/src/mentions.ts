@@ -6,6 +6,9 @@ import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
   hasAutopilotLabel,
   ISSUE_REVIEW_SCHEMA,
+  issueStatus,
+  launchedTasks,
+  type Launched,
   issuePrompt,
   issueText,
   issueUrl,
@@ -85,6 +88,7 @@ export interface IssueThread extends IssueInfo {
   posted: { at: string; did: string[] } | null;
   postError: string;
   gone: boolean; // no longer in the query: started, done or out of the sprint
+  launched?: Launched; // the autopilot dispatched it (its state.json)
 }
 
 export interface PrThread extends PrRef {
@@ -102,6 +106,8 @@ interface MentionsState {
   // until someone else writes there again. Covers the routine's Slack items too.
   handled: Record<string, Handled>;
   lastIssueScanAt: string;
+  // When you last pressed Lanzar autopilot: what was analysed before it and not posted leaves the list.
+  lastLaunchAt?: string;
 }
 
 export interface Handled {
@@ -232,8 +238,14 @@ function hhmm(iso: string): string {
 
 // Every client shows the summary; only the board renders the hint and the tag, so the analysis
 // state has to be in the summary too while there is no result.
+// Set on every view: a queued analysis waiting for tomorrow should say so instead of "en cola".
+let dailyCapHit: number | null = null;
+
 export function statusLine(t: MentionThread, what: string): string {
   if (t.status === "running") return `_Claude está ${what} desde las ${hhmm(t.startedAt)}._`;
+  if (t.status === "queued" && dailyCapHit !== null) {
+    return `_En cola: se llegó al tope diario de US$${dailyCapHit} (Ajustes → Menciones de Slack). Sigue mañana o al subir el tope._`;
+  }
   if (t.status === "queued") return `_En cola: Claude lo va a ${what === "revisando el PR" ? "revisar" : "analizar"} en cuanto se libere una sesión._`;
   if (t.status === "failed") return `_Falló el análisis${t.error !== "" ? `: ${t.error}` : ""}. Reanalizalo desde Ajustes → Menciones de Slack._`;
   return "";
@@ -334,15 +346,43 @@ function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
 const CONFIDENCE: Record<IssueReview["confidence"], string> = { low: "baja", medium: "media", high: "alta" };
 
 // Same id as the routine's autopilot items (jira:<KEY>), so this one replaces it.
+const LAUNCHED_STATUS: Record<string, string> = {
+  dispatched: "trabajando",
+  running: "trabajando",
+  pr_ready: "PR listo",
+  pr_draft: "PR en draft",
+  closed_no_change: "cerrada sin cambios",
+  failed: "falló",
+  skipped: "descartada en el triage",
+};
+const launchedLabel = (l: Launched) => LAUNCHED_STATUS[l.status] ?? (l.status || "despachada");
+
+// Launched tasks stay until they are done in Mirror; the rest that the last launch left behind
+// go away until the task changes (an edit re-runs the analysis, which brings it back).
+export function issueShown(t: MentionThread, lastLaunchAt: string): boolean {
+  const issue = t.issue;
+  if (issue === undefined) return false;
+  if (issue.launched !== undefined) return issue.statusCategory !== "done";
+  if (issue.gone) return false;
+  if (lastLaunchAt === "" || isPosted(issue) || issue.review === null) return true;
+  const analysedAt = Date.parse(t.finishedAt || t.queuedAt);
+  return !(analysedAt < Date.parse(lastLaunchAt));
+}
+
 export function issueItemOf(t: MentionThread, issue: IssueThread, label: string): InboxItem {
   const r = issue.review;
   const posted = isPosted(issue);
-  const reason = posted
+  const launched = issue.launched;
+  const reason = launched !== undefined
+    ? `lanzada · ${launchedLabel(launched)}`
+    : posted
     ? "postulada"
     : r === null
       ? t.status === "failed"
         ? "falló el análisis"
-        : "analizando"
+        : t.status === "queued" && dailyCapHit !== null
+          ? "en cola (tope diario)"
+          : "analizando"
       : r.recommend
         ? `candidata · confianza ${CONFIDENCE[r.confidence]}`
         : "no recomendada";
@@ -360,30 +400,32 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
     id: `jira:${issue.key}`,
     label,
     source: "jira",
-    priority: posted ? "green" : r?.recommend === true ? "orange" : "info",
+    priority: launched !== undefined ? "info" : posted ? "green" : r?.recommend === true ? "orange" : "info",
     now: false,
     title: `${issue.key} · ${r?.title ?? issue.title}`,
-    hint: posted ? `Postulada: la toma el próximo /jira-autopilot` : issue.postError !== "" ? issue.postError : r?.reason ?? STATUS_HINT[t.status],
+    hint: launched !== undefined
+      ? `Lanzada: ${launchedLabel(launched)}${launched.branch !== "" ? ` · branch ${launched.branch}` : ""}${launched.pr !== "" ? ` · PR ${launched.pr}` : ""}`
+      : posted ? `Postulada: la toma el próximo /jira-autopilot` : issue.postError !== "" ? issue.postError : r?.reason ?? STATUS_HINT[t.status],
     where: `${issue.status} · ${issue.sprint}`,
     who: r?.repo ?? "",
     since: issue.updatedAt !== "" ? issue.updatedAt : t.queuedAt,
     url: issueUrl(issue.key),
     fingerprint: issue.updatedAt,
     summary: [body, issue.postError !== "" ? `**No se pudo postular:** ${issue.postError}` : ""].filter((l) => l !== "").join("\n\n"),
-    suggestion: posted ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
+    suggestion: posted || launched !== undefined ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
     findings: [],
     action: null,
     // Posting is not done: the task stays listed (and counted by Lanzar) until the autopilot starts it.
     executed: null,
     group: "autopilot",
-    autopilot: { ready: posted, reason },
+    autopilot: { ready: posted && launched === undefined, reason },
     mention: {
       status: t.status,
       sessionId: t.sessionId,
       startedAt: t.startedAt,
       finishedAt: t.finishedAt,
       error: t.error,
-      canPost: r !== null && !posted,
+      canPost: r !== null && !posted && launched === undefined,
     },
   };
 }
@@ -446,15 +488,25 @@ function prSettled(t: MentionThread): boolean {
   return g !== null && g !== undefined && (g.state === "MERGED" || g.state === "CLOSED" || g.reasons.includes("ya lo aprobaste"));
 }
 
+// What the autopilot dispatched, read on every view (a local file) so a paused watcher still shows it.
+function withLaunched(s: MentionsState, launched: Record<string, Launched>): MentionsState {
+  for (const t of Object.values(s.threads)) {
+    if (t.issue !== undefined && launched[t.issue.key] !== undefined) t.issue.launched = launched[t.issue.key];
+  }
+  return s;
+}
+
 export async function mentionItems(): Promise<InboxItem[]> {
-  const [s, cfg] = await Promise.all([loadState(), loadAppConfig().then((c) => c.mentions)]);
+  const cfg = (await loadAppConfig()).mentions;
+  const s = withLaunched(await loadState(), await launchedTasks(cfg.autopilotStateFiles).catch(() => ({})));
+  dailyCapHit = spentToday(s) >= cfg.maxDailyUsd ? cfg.maxDailyUsd : null;
   const ignored = new Set(cfg.ignoredUsers.map((u) => u.toLowerCase()));
   quoteMe = cfg.userId;
   return Object.values(s.threads)
     // Threads queued before an app was added to ignoredUsers drop out too.
     .filter((t) => !ignored.has(t.who.toLowerCase()))
     .filter((t) =>
-      t.issue !== undefined ? !t.issue.gone : t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined
+      t.issue !== undefined ? issueShown(t, s.lastLaunchAt ?? "") : t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined
     )
     .sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs))
     .map((t, n) => itemOf(t, `C${n + 1}`));
@@ -967,6 +1019,40 @@ async function scanIssues(cfg: MentionsConfig, run: RunLog, force: boolean): Pro
       }
     }
   });
+  await refreshLaunched(cfg, true);
+}
+
+// Marks what the autopilot dispatched, and follows those tasks out of "not started" until done.
+// The state file is read every tick (it is local); Mirror is asked for the status only with a scan.
+async function refreshLaunched(cfg: MentionsConfig, withStatus: boolean): Promise<void> {
+  const launched = await launchedTasks(cfg.autopilotStateFiles);
+  const s = await loadState();
+  const updates: [string, Launched | undefined, { status: string; category: string } | null][] = [];
+  for (const t of Object.values(s.threads)) {
+    if (t.issue === undefined) continue;
+    const l = launched[t.issue.key];
+    if (l === undefined && t.issue.launched === undefined) continue;
+    const live = withStatus && l !== undefined && t.issue.gone ? await issueStatus(cfg, t.issue.key).catch(() => null) : null;
+    updates.push([t.key, l, live]);
+  }
+  if (updates.length === 0) return;
+  await withState((st) => {
+    for (const [key, l, live] of updates) {
+      const issue = st.threads[key]?.issue;
+      if (issue === undefined) continue;
+      issue.launched = l;
+      if (live !== null) {
+        issue.status = live.status;
+        issue.statusCategory = live.category;
+      }
+    }
+  });
+}
+
+export async function recordLaunch(): Promise<void> {
+  await withState((s) => {
+    s.lastLaunchAt = new Date().toISOString();
+  });
 }
 
 export async function postThread(itemId: string): Promise<{ ok: boolean; did?: string[]; error?: string }> {
@@ -1017,9 +1103,16 @@ export async function postCandidates(): Promise<{ posted: string[]; failed: { id
 export async function autopilotNote(): Promise<string | null> {
   const cfg = (await loadAppConfig()).mentions;
   if (!cfg.issueReviewEnabled) return null;
-  const s = await loadState();
-  const issues = Object.values(s.threads).filter((t) => t.issue !== undefined && !t.issue.gone);
-  if (issues.length === 0) return s.lastIssueScanAt === "" ? "Todavía no se analizó el sprint" : "Sin tareas sin iniciar en el sprint activo";
+  const s = withLaunched(await loadState(), await launchedTasks(cfg.autopilotStateFiles).catch(() => ({})));
+  const shown = Object.values(s.threads).filter((t) => issueShown(t, s.lastLaunchAt ?? ""));
+  const launchedCount = shown.filter((t) => t.issue?.launched !== undefined).length;
+  const hidden = Object.values(s.threads).filter((t) => t.issue !== undefined && !t.issue.gone && !issueShown(t, s.lastLaunchAt ?? "")).length;
+  const issues = shown.filter((t) => t.issue?.launched === undefined);
+  const extra = [launchedCount > 0 ? `${launchedCount} lanzadas` : "", hidden > 0 ? `${hidden} sin lanzar ocultas hasta que cambien` : ""].filter((p) => p !== "");
+  if (issues.length === 0) {
+    if (extra.length > 0) return extra.join(" · ");
+    return s.lastIssueScanAt === "" ? "Todavía no se analizó el sprint" : "Sin tareas sin iniciar en el sprint activo";
+  }
   const posted = issues.filter((t) => isPosted(t.issue as IssueThread)).length;
   const candidates = issues.filter((t) => !isPosted(t.issue as IssueThread) && t.issue?.review?.recommend === true).length;
   const pending = issues.filter((t) => t.issue?.review === null).length;
@@ -1028,7 +1121,8 @@ export async function autopilotNote(): Promise<string | null> {
     `${posted} postuladas`,
     `${candidates} candidatas`,
     rest > 0 ? `${rest} no recomendadas` : "",
-    pending > 0 ? `${pending} analizándose` : "",
+    pending > 0 ? `${pending} ${spentToday(s) >= cfg.maxDailyUsd ? "en cola (tope diario)" : "analizándose"}` : "",
+    ...extra,
   ]
     .filter((p) => p !== "")
     .join(" · ");
@@ -1190,9 +1284,12 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       s.lastTickAt = run.at;
     });
     await markHandled(cfg, mine, run);
-    if (cfg.issueReviewEnabled) await scanIssues(cfg, run, trigger === "manual").catch((e: Error) => {
-      run.skipped.push({ key: "mirror", reason: `no se pudo leer el sprint: ${e.message}` });
-    });
+    if (cfg.issueReviewEnabled) {
+      await scanIssues(cfg, run, trigger === "manual").catch((e: Error) => {
+        run.skipped.push({ key: "mirror", reason: `no se pudo leer el sprint: ${e.message}` });
+      });
+      await refreshLaunched(cfg, false).catch(() => undefined);
+    }
     if (cfg.prReviewEnabled) await refreshPrGates(run);
     run.launched = await pump();
   } catch (e) {

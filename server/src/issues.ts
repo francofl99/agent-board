@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MentionsConfig } from "./config.js";
@@ -82,6 +83,40 @@ export async function sprintIssues(cfg: MentionsConfig): Promise<IssueInfo[]> {
     });
   }
   return out;
+}
+
+export interface Launched {
+  status: string; // as the autopilot writes it: dispatched, pr_ready, closed_no_change…
+  branch: string;
+  pr: string;
+}
+
+// The autopilot records every task it dispatched in its state.json, under .processed[KEY].
+export async function launchedTasks(files: string[]): Promise<Record<string, Launched>> {
+  const out: Record<string, Launched> = {};
+  for (const file of files) {
+    const raw = await fs.readFile(file, "utf8").catch(() => "");
+    if (raw === "") continue;
+    let processed: Record<string, { status?: unknown; branch?: unknown; pr?: unknown }> = {};
+    try {
+      processed = (JSON.parse(raw) as { processed?: typeof processed }).processed ?? {};
+    } catch {
+      continue;
+    }
+    for (const [key, v] of Object.entries(processed)) {
+      out[key] = {
+        status: typeof v?.status === "string" ? v.status : "",
+        branch: typeof v?.branch === "string" ? v.branch : "",
+        pr: typeof v?.pr === "string" || typeof v?.pr === "number" ? String(v.pr) : "",
+      };
+    }
+  }
+  return out;
+}
+
+export async function issueStatus(cfg: MentionsConfig, key: string): Promise<{ status: string; category: string }> {
+  const issue = await mirrorJson<RawIssue>(cfg, ["call", "work.get_issue", JSON.stringify({ key })]);
+  return { status: issue.status?.name ?? "", category: issue.status?.category ?? "" };
 }
 
 export async function issueText(cfg: MentionsConfig, key: string): Promise<string> {
