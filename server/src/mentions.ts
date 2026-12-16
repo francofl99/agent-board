@@ -373,7 +373,8 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
     suggestion: posted ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
     findings: [],
     action: null,
-    executed: issue.posted !== null && posted ? { at: issue.posted.at, result: `Postulada (${issue.posted.did.join(", ") || "ya estaba lista"})` } : null,
+    // Posting is not done: the task stays listed (and counted by Lanzar) until the autopilot starts it.
+    executed: null,
     group: "autopilot",
     autopilot: { ready: posted, reason },
     mention: {
