@@ -194,6 +194,7 @@ export function MentionsPanel() {
         <NumberField label="Cada (seg)" value={cfg.intervalSec} min={15} onSave={(v) => save({ intervalSec: v })} />
         <NumberField label="Sesiones a la vez" value={cfg.maxConcurrent} min={1} onSave={(v) => save({ maxConcurrent: v })} />
         <NumberField label="Tope por sesión (USD)" value={cfg.maxBudgetUsd} min={0.1} onSave={(v) => save({ maxBudgetUsd: v })} />
+        <NumberField label="Timeout por sesión (min)" value={cfg.sessionTimeoutMin} min={1} onSave={(v) => save({ sessionTimeoutMin: v })} />
         <NumberField label="Tope diario (USD)" value={cfg.maxDailyUsd} min={0} onSave={(v) => save({ maxDailyUsd: v })} />
         <NumberField label="Desde (hora)" value={cfg.fromHour} min={0} onSave={(v) => save({ fromHour: v })} />
         <NumberField label="Hasta (hora)" value={cfg.toHour} min={1} onSave={(v) => save({ toHour: v })} />

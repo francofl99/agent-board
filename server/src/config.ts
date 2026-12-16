@@ -47,6 +47,7 @@ export interface MentionsConfig {
   // Slack search does not flag app messages: apps that post as users are ignored by id or name.
   ignoredUsers: string[];
   maxDailyUsd: number; // no new session starts once today's analyses cost this much
+  sessionTimeoutMin: number;
   allowedTools: string[];
   disallowedTools: string[];
   extraInstructions: string;
@@ -100,6 +101,7 @@ export function defaultMentionsConfig(): MentionsConfig {
     ],
     ignoredUsers: ["U04HWVD9UQ6", "github", "rocky console"],
     maxDailyUsd: 10,
+    sessionTimeoutMin: 20,
     allowedTools: [
       "Read",
       "Grep",

@@ -1,7 +1,7 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { CONFIG_DIR } from "./config.js";
-import { mentionItems, type ThreadStatus } from "./mentions.js";
+import { handledKeys, mentionItems, slackKeyOf, type ThreadStatus } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { type Sent, targetOf } from "./slack.js";
 
@@ -115,10 +115,20 @@ function threadOf(item: InboxItem): string {
 }
 
 export async function loadItems(): Promise<InboxItem[]> {
-  const [report, mentions] = await Promise.all([loadReport(), mentionItems().catch(() => [])]);
+  const [report, mentions, handled] = await Promise.all([
+    loadReport(),
+    mentionItems().catch(() => []),
+    handledKeys().catch(() => new Set<string>()),
+  ]);
   const covered = new Set(mentions.map(threadOf).filter((k) => k !== ""));
   const ids = new Set(mentions.map((m) => m.id));
-  const rest = report.items.filter((i) => i.id.startsWith("note:") || (!ids.has(i.id) && !covered.has(threadOf(i))));
+  const answered = (i: InboxItem) => {
+    const k = i.source === "slack" ? slackKeyOf(i.url) : null;
+    return k !== null && handled.has(k.key);
+  };
+  const rest = report.items.filter(
+    (i) => i.id.startsWith("note:") || (!ids.has(i.id) && !covered.has(threadOf(i)) && !answered(i))
+  );
   return [...rest, ...mentions];
 }
 

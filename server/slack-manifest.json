@@ -5,7 +5,7 @@
   },
   "oauth_config": {
     "scopes": {
-      "user": ["chat:write", "search:read"]
+      "user": ["chat:write", "search:read", "reactions:read"]
     }
   },
   "settings": {

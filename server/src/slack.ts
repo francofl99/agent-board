@@ -76,6 +76,29 @@ export async function sendReply(target: SlackTarget, text: string): Promise<Sent
   };
 }
 
+// reactions.get needs reactions:read; without it Slack answers missing_scope and the caller
+// falls back to replies only.
+export async function myReaction(channel: string, ts: string, userId: string): Promise<boolean> {
+  const token = await userToken();
+  if (token === "") throw new Error("Falta el token de Slack (SLACK_USER_TOKEN o el Llavero)");
+  const qs = new URLSearchParams({ channel, timestamp: ts, full: "true" });
+  const r = await fetch(`https://slack.com/api/reactions.get?${qs}`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(10_000),
+  });
+  const body = (await r.json()) as {
+    ok: boolean;
+    error?: string;
+    needed?: string;
+    message?: { reactions?: { users?: string[] }[] };
+  };
+  if (!body.ok) {
+    if (body.error === "message_not_found") return false;
+    throw new Error(`Slack: ${body.error ?? r.status}${body.needed ? ` (falta ${body.needed})` : ""}`);
+  }
+  return (body.message?.reactions ?? []).some((x) => (x.users ?? []).includes(userId));
+}
+
 export interface SlackMatch {
   ts: string;
   text: string;

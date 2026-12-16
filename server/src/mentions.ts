@@ -19,7 +19,7 @@ import {
   type PrRef,
   type PrReview,
 } from "./pr-review.js";
-import { searchMessages, slackConfigured, targetOf, type SlackMatch } from "./slack.js";
+import { myReaction, searchMessages, slackConfigured, targetOf, type SlackMatch } from "./slack.js";
 
 // The watcher owns mentions.json and the mentions/ folder; inbox-triage owns inbox.json.
 // Each file has one writer, so a tick never races the hourly routine.
@@ -27,7 +27,6 @@ const STATE_FILE = path.join(CONFIG_DIR, "mentions.json");
 const MENTIONS_DIR = path.join(CONFIG_DIR, "mentions");
 const RUNS_FILE = path.join(MENTIONS_DIR, "runs.jsonl");
 const MAX_RUNS_RETURNED = 50;
-const SESSION_TIMEOUT_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
 // Slack's search index can lag a message by a few minutes: re-read that window every tick and
 // let the per-thread mentionTs drop what was already handled.
@@ -78,6 +77,15 @@ interface MentionsState {
   cursorTs: string;
   lastTickAt: string;
   threads: Record<string, MentionThread>;
+  // Slack conversations you already answered or reacted to, by thread key: hidden from Bandeja
+  // until someone else writes there again. Covers the routine's Slack items too.
+  handled: Record<string, Handled>;
+}
+
+export interface Handled {
+  at: string;
+  how: "reply" | "reaction";
+  ts: string; // the message it answers: a newer one brings the item back
 }
 
 export interface RunLog {
@@ -107,14 +115,14 @@ export interface MentionsStatus {
   threads: MentionThread[];
 }
 
-const EMPTY_STATE: MentionsState = { cursorTs: "", lastTickAt: "", threads: {} };
+const EMPTY_STATE: MentionsState = { cursorTs: "", lastTickAt: "", threads: {}, handled: {} };
 
 async function loadState(): Promise<MentionsState> {
   const raw = await fs.readFile(STATE_FILE, "utf8").catch(() => "");
   if (raw === "") return structuredClone(EMPTY_STATE);
   try {
     const parsed = JSON.parse(raw) as Partial<MentionsState>;
-    return { ...structuredClone(EMPTY_STATE), ...parsed, threads: parsed.threads ?? {} };
+    return { ...structuredClone(EMPTY_STATE), ...parsed, threads: parsed.threads ?? {}, handled: parsed.handled ?? {} };
   } catch {
     return structuredClone(EMPTY_STATE);
   }
@@ -195,6 +203,38 @@ export function itemIdOf(t: MentionThread): string {
   return `slack:${u.origin}/archives/${t.channel}/p${t.threadTs.replace(".", "")}`;
 }
 
+function hhmm(iso: string): string {
+  return iso === "" ? "" : new Date(iso).toLocaleTimeString("es-AR", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+// Every client shows the summary; only the board renders the hint and the tag, so the analysis
+// state has to be in the summary too while there is no result.
+export function statusLine(t: MentionThread, what: string): string {
+  if (t.status === "running") return `_Claude está ${what} desde las ${hhmm(t.startedAt)}._`;
+  if (t.status === "queued") return `_En cola: Claude lo va a ${what === "revisando el PR" ? "revisar" : "analizar"} en cuanto se libere una sesión._`;
+  if (t.status === "failed") return `_Falló el análisis${t.error !== "" ? `: ${t.error}` : ""}. Reanalizalo desde Ajustes → Menciones de Slack._`;
+  return "";
+}
+
+// The message as Slack sent it: mentions and links reduced to plain text.
+export function plainSlack(text: string, me = ""): string {
+  return (me !== "" ? text.replaceAll(`<@${me}>`, "@Franco") : text)
+    .replace(/<@[A-Z0-9]+\|([^>]+)>/g, "@$1")
+    .replace(/<@[A-Z0-9]+>/g, "@")
+    .replace(/<(https?:[^|>]+)\|([^>]+)>/g, "$2 ($1)")
+    .replace(/<(https?:[^>]+)>/g, "$1")
+    .trim();
+}
+
+// Search results carry bare <@ID> mentions; yours is the one that matters, so it gets your name.
+let quoteMe = "";
+function quote(text: string): string {
+  return clip(plainSlack(text, quoteMe), 600)
+    .split("\n")
+    .map((l) => `> ${l}`)
+    .join("\n");
+}
+
 const STATUS_HINT: Record<ThreadStatus, string> = {
   queued: "En cola para analizar",
   running: "Claude lo está analizando",
@@ -236,7 +276,11 @@ function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
     since: new Date(Number(t.mentionTs) * 1000).toISOString(),
     url: prUrlOf(pr),
     fingerprint: pr.headSha !== "" ? pr.headSha : t.mentionTs,
-    summary: [r?.summary ?? "", blocked !== "" && r !== null ? `**${blocked}**` : "", `Pedido por DM: ${t.permalink}`]
+    summary: [
+      r !== null ? r.summary : statusLine(t, "revisando el PR"),
+      blocked !== "" && r !== null ? `**${blocked}**` : "",
+      `**${t.who}** por DM (${t.permalink}):\n${quote(t.text)}`,
+    ]
       .filter((l) => l !== "")
       .join("\n\n"),
     suggestion: approvable ? "- Aprobar" : r !== null && r.verdict !== "approve" ? "- Publicar el comentario o pedir cambios en GitHub" : "",
@@ -281,7 +325,9 @@ export function itemOf(t: MentionThread, label: string): InboxItem {
     since: new Date(Number(t.mentionTs) * 1000).toISOString(),
     url: t.permalink,
     fingerprint: t.mentionTs,
-    summary: r?.summary ?? `> ${clip(t.text, 400)}`,
+    summary: [r !== null ? r.summary : statusLine(t, "analizando el hilo"), `**${t.who}**:\n${quote(t.text)}`]
+      .filter((l) => l !== "")
+      .join("\n\n"),
     suggestion: r?.suggestion ?? "",
     findings: r?.findings ?? [],
     action:
@@ -299,9 +345,34 @@ export function itemOf(t: MentionThread, label: string): InboxItem {
   };
 }
 
+// A Slack permalink to the key its conversation is tracked by, and the message's own ts.
+export function slackKeyOf(url: string): { key: string; ts: string } | null {
+  const t = targetOf(url);
+  const m = url.match(/\/p(\d{10})(\d{6})/);
+  if (t === null || m === null) return null;
+  const ts = `${m[1]}.${m[2]}`;
+  if (t.threadTs === "") return { key: t.channel, ts };
+  return { key: `${t.channel}:${t.threadTs}`, ts };
+}
+
+export async function handledKeys(): Promise<Set<string>> {
+  return new Set(Object.keys((await loadState()).handled));
+}
+
+// PRs drop out once merged or closed, or once you reviewed the head that was analysed.
+function prSettled(t: MentionThread): boolean {
+  const g = t.pr?.gate;
+  return g !== null && g !== undefined && (g.state === "MERGED" || g.state === "CLOSED" || g.reasons.includes("ya lo aprobaste"));
+}
+
 export async function mentionItems(): Promise<InboxItem[]> {
-  const s = await loadState();
+  const [s, cfg] = await Promise.all([loadState(), loadAppConfig().then((c) => c.mentions)]);
+  const ignored = new Set(cfg.ignoredUsers.map((u) => u.toLowerCase()));
+  quoteMe = cfg.userId;
   return Object.values(s.threads)
+    // Threads queued before an app was added to ignoredUsers drop out too.
+    .filter((t) => !ignored.has(t.who.toLowerCase()))
+    .filter((t) => (t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined))
     .sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs))
     .map((t, n) => itemOf(t, `C${n + 1}`));
 }
@@ -395,7 +466,8 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
     "-p",
     pr !== undefined ? prPrompt(pr, pr.headSha, t.who, cfg) : promptOf(t, cfg),
     "--output-format",
-    "json",
+    "stream-json",
+    "--verbose",
     "--json-schema",
     JSON.stringify(pr !== undefined ? PR_REVIEW_SCHEMA : ANALYSIS_SCHEMA),
     "--allowedTools",
@@ -410,6 +482,35 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
   if (pr !== undefined) for (const dir of cfg.prReviewAddDirs) args.push("--add-dir", dir);
   if (cfg.model !== "") args.push("--model", cfg.model);
   return args;
+}
+
+interface StreamEvent {
+  type?: string;
+  subtype?: string;
+  message?: { content?: { type?: string; name?: string; input?: Record<string, unknown>; text?: string }[] };
+  is_error?: boolean;
+  num_turns?: number;
+  duration_ms?: number;
+}
+
+const STEP_INPUT_KEYS = ["command", "file_path", "pattern", "path", "channel_id", "query", "keywords"];
+
+// One short log line per tool call or final result, never the tool output itself.
+export function describeEvent(ev: StreamEvent): string[] {
+  if (ev.type === "system" && ev.subtype === "init") return ["sesión iniciada"];
+  if (ev.type === "result") {
+    const secs = ev.duration_ms !== undefined ? ` en ${Math.round(ev.duration_ms / 1000)}s` : "";
+    return [`resultado${ev.is_error ? " con error" : ""} · ${ev.num_turns ?? "?"} turnos${secs}`];
+  }
+  if (ev.type !== "assistant") return [];
+  return (ev.message?.content ?? [])
+    .filter((c) => c.type === "tool_use" && typeof c.name === "string")
+    .map((c) => {
+      const input = c.input ?? {};
+      const key = STEP_INPUT_KEYS.find((k) => input[k] !== undefined);
+      const arg = key === undefined ? "" : ` ${clip(String(Array.isArray(input[key]) ? (input[key] as unknown[]).join(" ") : input[key]), 100)}`;
+      return `→ ${String(c.name).replace(/^mcp__[^_]+(_[^_]+)*__/, "")}${arg}`;
+    });
 }
 
 interface ClaudeResult {
@@ -475,12 +576,34 @@ async function runSession(key: string): Promise<void> {
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.set(key, child);
-  let stdout = "";
+  // stream-json: one event per line, so the log shows each tool call while it runs and a cut-off
+  // session still says where it stopped. The last "result" event carries the analysis.
+  let pending = "";
+  let parsed: ClaudeResult = {};
+  let lastStep = "";
+  const onLine = (line: string) => {
+    if (line.trim() === "") return;
+    let ev: StreamEvent;
+    try {
+      ev = JSON.parse(line) as StreamEvent;
+    } catch {
+      log.write(line + "\n");
+      return;
+    }
+    if (ev.type === "result") parsed = ev as ClaudeResult;
+    for (const step of describeEvent(ev)) {
+      lastStep = step;
+      log.write(`${new Date().toISOString().slice(11, 19)} ${step}\n`);
+    }
+  };
   child.stdout?.on("data", (c: Buffer) => {
-    stdout += c.toString("utf8");
+    pending += c.toString("utf8");
+    const lines = pending.split("\n");
+    pending = lines.pop() ?? "";
+    lines.forEach(onLine);
   });
   child.stderr?.on("data", (c: Buffer) => log.write(c));
-  const timer = setTimeout(() => child.kill("SIGTERM"), SESSION_TIMEOUT_MS);
+  const timer = setTimeout(() => child.kill("SIGTERM"), Math.max(1, cfg.sessionTimeoutMin) * 60_000);
 
   const code = await new Promise<number | null>((resolve) => {
     child.on("error", (e) => {
@@ -491,15 +614,10 @@ async function runSession(key: string): Promise<void> {
   });
   clearTimeout(timer);
   live.delete(key);
-  log.write(stdout + `\n=== salida ${code}\n`);
+  onLine(pending);
+  log.write(`=== salida ${code}\n`);
   log.end();
 
-  let parsed: ClaudeResult = {};
-  try {
-    parsed = JSON.parse(stdout.trim()) as ClaudeResult;
-  } catch {
-    // Not JSON: the error below says so.
-  }
   const review = t.pr !== undefined ? parsePrReview(parsed.structured_output) : null;
   const analysis = t.pr !== undefined ? (review !== null ? asAnalysis(review) : null) : parseAnalysis(parsed);
   const gate = t.pr !== undefined && review !== null ? await gateFor(t.pr, review).catch(() => null) : null;
@@ -507,7 +625,7 @@ async function runSession(key: string): Promise<void> {
     analysis !== null
       ? ""
       : code === null
-        ? "cortada por timeout"
+        ? `cortada a los ${cfg.sessionTimeoutMin} min${lastStep !== "" ? `; lo último: ${clip(lastStep, 120)}` : ""}`
         : parsed.is_error === true
           ? clip(parsed.result ?? "error de Claude", 200)
           : `sin resultado (salida ${code})`;
@@ -582,6 +700,80 @@ async function pump(): Promise<string[]> {
     .map((t) => t.key);
   for (const key of next) void runSession(key).catch(() => undefined);
   return next;
+}
+
+const REPORT_FILE = path.join(CONFIG_DIR, "inbox.json");
+const HANDLED_CHECK_LIMIT = 30;
+let reactionsWarned = false;
+
+interface Pending {
+  key: string;
+  channel: string;
+  ts: string;
+}
+
+async function pendingSlack(s: MentionsState): Promise<Pending[]> {
+  const out = new Map<string, Pending>();
+  for (const t of Object.values(s.threads)) {
+    if (t.pr !== undefined || s.handled[t.key] !== undefined) continue;
+    out.set(t.key, { key: t.key, channel: t.channel, ts: t.mentionTs });
+  }
+  const raw = await fs.readFile(REPORT_FILE, "utf8").catch(() => "");
+  let items: { id?: string; source?: string; url?: string }[] = [];
+  try {
+    items = (JSON.parse(raw || "{}") as { items?: typeof items }).items ?? [];
+  } catch {
+    items = [];
+  }
+  for (const i of items) {
+    // Notes belong to the board: you close them yourself.
+    if (i.source !== "slack" || typeof i.url !== "string" || (i.id ?? "").startsWith("note:")) continue;
+    const k = slackKeyOf(i.url);
+    if (k === null || s.handled[k.key] !== undefined || out.has(k.key)) continue;
+    out.set(k.key, { key: k.key, channel: k.key.split(":")[0], ts: k.ts });
+  }
+  return [...out.values()].slice(0, HANDLED_CHECK_LIMIT);
+}
+
+// Your reply after the message, in its thread or DM, or a reaction of yours on it, closes it.
+async function markHandled(cfg: MentionsConfig, mine: SlackMatch[], run: RunLog): Promise<void> {
+  const s = await loadState();
+  const pending = await pendingSlack(s);
+  if (pending.length === 0) return;
+  const oldest = Math.min(...pending.map((p) => Number(p.ts) * 1000));
+  const replies =
+    oldest < Date.now() - DAY_MS
+      ? await searchMessages(`from:<@${cfg.userId}> after:${slackDate(oldest - DAY_MS)}`).catch(() => mine)
+      : mine;
+  const found: [string, Handled][] = [];
+  let reactionsOff = false;
+  for (const p of pending) {
+    if (answeredByMe(replies, p.key, p.ts, cfg)) {
+      found.push([p.key, { at: new Date().toISOString(), how: "reply", ts: p.ts }]);
+      continue;
+    }
+    if (reactionsOff) continue;
+    try {
+      if (await myReaction(p.channel, p.ts, cfg.userId)) {
+        found.push([p.key, { at: new Date().toISOString(), how: "reaction", ts: p.ts }]);
+      }
+    } catch (e) {
+      if (!reactionsWarned) {
+        run.skipped.push({ key: "reacciones", reason: (e as Error).message });
+        reactionsWarned = true;
+      }
+      reactionsOff = true;
+    }
+  }
+  if (found.length === 0) return;
+  await withState((st) => {
+    for (const [key, h] of found) {
+      st.handled[key] = h;
+      const th = st.threads[key];
+      if (th !== undefined && (th.status === "queued" || th.status === "failed")) th.status = "done";
+      run.skipped.push({ key, reason: h.how === "reply" ? "ya respondiste" : "ya reaccionaste" });
+    }
+  });
 }
 
 function prThreadOf(m: SlackMatch, ref: PrRef): MentionThread {
@@ -704,6 +896,8 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
         }
         const prev = s.threads[key];
         if (prev !== undefined && Number(prev.mentionTs) >= Number(m.ts)) continue;
+        const done = s.handled[key];
+        if (done !== undefined && Number(done.ts) < Number(m.ts)) delete s.handled[key];
         const base: MentionThread = prev ?? {
           key,
           channel: m.channel.id,
@@ -763,6 +957,7 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       s.cursorTs = cursor !== "" ? cursor : String(Math.floor(sinceMs / 1000));
       s.lastTickAt = run.at;
     });
+    await markHandled(cfg, mine, run);
     if (cfg.prReviewEnabled) await refreshPrGates(run);
     run.launched = await pump();
   } catch (e) {

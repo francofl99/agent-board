@@ -1,7 +1,19 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { inHours, itemOf, parseAnalysis, skipReason, spentToday, threadKeyOf, type MentionThread } from "./mentions.js";
+import {
+  describeEvent,
+  inHours,
+  itemOf,
+  parseAnalysis,
+  plainSlack,
+  skipReason,
+  slackKeyOf,
+  spentToday,
+  statusLine,
+  threadKeyOf,
+  type MentionThread,
+} from "./mentions.js";
 import type { SlackMatch } from "./slack.js";
 
 const cfg = defaultMentionsConfig();
@@ -131,4 +143,47 @@ test("today's spend only counts analyses finished today", () => {
     },
   };
   assert.equal(spentToday(s, today), 1.5);
+});
+
+test("the log gets one line per tool call and one for the result", () => {
+  assert.deepEqual(
+    describeEvent({
+      type: "assistant",
+      message: {
+        content: [
+          { type: "text", text: "pienso" },
+          { type: "tool_use", name: "Bash", input: { command: "gh pr diff 286 -R picallex/external-weflow" } },
+          { type: "tool_use", name: "mcp__claude_ai_Slack__slack_read_thread", input: { channel_id: "D01" } },
+        ],
+      },
+    }),
+    ["→ Bash gh pr diff 286 -R picallex/external-weflow", "→ slack_read_thread D01"]
+  );
+  assert.deepEqual(describeEvent({ type: "result", num_turns: 7, duration_ms: 64_000 }), ["resultado · 7 turnos en 64s"]);
+  assert.deepEqual(describeEvent({ type: "user" }), []);
+});
+
+test("Slack markup reads as plain text", () => {
+  assert.equal(
+    plainSlack("<@U01JLASEE07|Franco> mirá <https://github.com/picallex/x/pull/1|este PR> y <https://a.b/c>"),
+    "@Franco mirá este PR (https://github.com/picallex/x/pull/1) y https://a.b/c"
+  );
+  assert.equal(plainSlack("<@U01JLASEE07> mirá", "U01JLASEE07"), "@Franco mirá");
+});
+
+test("a permalink maps to the same key as the thread it lives in", () => {
+  assert.deepEqual(
+    slackKeyOf("https://picallex.slack.com/archives/GT2RLRKLZ/p1797340083344589?thread_ts=1797338630.817429&cid=GT2RLRKLZ"),
+    { key: "GT2RLRKLZ:1797338630.817429", ts: "1797340083.344589" }
+  );
+  assert.deepEqual(slackKeyOf("https://picallex.slack.com/archives/D030YM6ANQ6/p1797340083344589"), {
+    key: "D030YM6ANQ6",
+    ts: "1797340083.344589",
+  });
+});
+
+test("a running analysis says so in the summary", () => {
+  const t = { status: "running", startedAt: "2026-12-16T13:30:07.073Z", error: "" } as MentionThread;
+  assert.match(statusLine(t, "revisando el PR"), /^_Claude está revisando el PR desde las \d\d:\d\d\._$/);
+  assert.equal(statusLine({ ...t, status: "done" }, "x"), "");
 });
