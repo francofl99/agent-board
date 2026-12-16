@@ -147,7 +147,7 @@ export interface InboxResponse {
   items: InboxItem[];
 }
 
-export type TimeProvider = Provider | "manual";
+export type TimeProvider = Provider | "manual" | "calendar";
 
 export interface TimeEntry {
   id: string;
@@ -176,7 +176,7 @@ export interface TimeEntry {
 
 export interface TimeSessionSummary {
   sessionId: string;
-  provider: Provider;
+  provider: TimeProvider;
   title: string;
   originalTitle: string;
   project: string;
@@ -227,6 +227,38 @@ export interface TagBreakdown {
   entryCount: number;
 }
 
+export interface CalendarTimeSummary {
+  configured: boolean;
+  connected: boolean;
+  accountEmail: string;
+  eventCount: number;
+  lastSyncAt: string | null;
+  syncing: boolean;
+  error: string;
+}
+
+export interface CalendarStatus extends CalendarTimeSummary {
+  clientId: string;
+  hasClientSecret: boolean;
+  calendarId: string;
+  defaultProject: string;
+  historyDays: number;
+  autoSyncMinutes: number;
+  redirectUri: string;
+  connectedAt: string;
+}
+
+export interface CalendarConfigPatch {
+  credentialsJson?: string;
+  clientId?: string;
+  clientSecret?: string;
+  clearClientSecret?: boolean;
+  calendarId?: string;
+  defaultProject?: string;
+  historyDays?: number;
+  autoSyncMinutes?: number;
+}
+
 export interface TimeReport {
   range: { from: string; to: string; fromMs: number; toMs: number };
   summary: {
@@ -255,9 +287,11 @@ export interface TimeReport {
   };
   meta: {
     windowDays: number;
+    maxRangeDays: number;
     gapMinutes: number;
     cachedFiles: number;
     scannedAt: string;
+    calendar: CalendarTimeSummary;
   };
 }
 

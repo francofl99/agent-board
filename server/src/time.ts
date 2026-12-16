@@ -2,6 +2,7 @@ import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
+import { getCalendarTimeData, warmCalendarCache, type CalendarTimeSummary } from "./calendar.js";
 import { readCodexState } from "./codex.js";
 import { CONFIG_DIR, type AppConfig } from "./config.js";
 import { readCodexIndex, scanLiveClaude } from "./live.js";
@@ -24,7 +25,7 @@ const MAX_TITLE_LEN = 140;
 const FAST_LINE_LIMIT = 32_768; // lines larger than 32KB use fast regex extraction
 const SCAN_CONCURRENCY = 8;
 
-export type TimeProvider = Provider | "manual";
+export type TimeProvider = Provider | "manual" | "calendar";
 
 // Cached per-file transcript summary with compressed 1-minute micro-spans.
 // Keeping micro-spans allows instant re-clustering at any idle gap (5m..60m)
@@ -90,7 +91,7 @@ export interface TimeEntry {
 
 export interface TimeSessionSummary {
   sessionId: string;
-  provider: Provider;
+  provider: TimeProvider;
   title: string;
   originalTitle: string;
   project: string;
@@ -169,9 +170,11 @@ export interface TimeReport {
   };
   meta: {
     windowDays: number;
+    maxRangeDays: number;
     gapMinutes: number;
     cachedFiles: number;
     scannedAt: string;
+    calendar: CalendarTimeSummary;
   };
 }
 
@@ -925,6 +928,7 @@ async function scanTranscripts(cfg: AppConfig, force = false): Promise<CachedTra
 
 export function warmTimeCache(cfg: AppConfig): void {
   scanTranscripts(cfg).catch(() => {});
+  warmCalendarCache(cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1052,7 +1056,7 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     toMs = parseLocalDayEnd(localDayKey(tmp))!;
   }
 
-  const [transcripts, timeData, liveClaude, codexIndex, codexState, agyState, pricing] = await Promise.all([
+  const [transcripts, timeData, liveClaude, codexIndex, codexState, agyState, pricing, calendarData] = await Promise.all([
     scanTranscripts(cfg),
     loadTimeData(),
     scanLiveClaude(cfg),
@@ -1060,6 +1064,7 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     readCodexState(),
     readAntigravityState(cfg.antigravityDir),
     loadPricing(),
+    getCalendarTimeData(cfg),
   ]);
 
   const allProjects = new Set<string>();
@@ -1171,6 +1176,60 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     allProviders.add("manual");
     const built = buildManualEntry(m, fromMs, toMs);
     if (built) candidateEntries.push(built);
+  }
+
+  // Accepted Google Calendar video meetings that have already finished ("cursadas").
+  const defaultMeetProject = cfg.calendar.defaultProject?.trim() || "Reuniones";
+  for (const ev of calendarData.events) {
+    if (ev.endMs > nowMs) continue;
+    const entryId = `gcal:${ev.id}`;
+    const sessionId = ev.recurringEventId ? `gcal-series:${ev.recurringEventId}` : null;
+    const sessionOv = sessionId ? timeData.sessionOverrides[sessionId] : undefined;
+    const entryOv = timeData.entryOverrides[entryId];
+
+    const rawStart = entryOv?.startMs ?? ev.startMs;
+    const rawEnd = entryOv?.endMs ?? ev.endMs;
+    const project = entryOv?.project ?? sessionOv?.project ?? defaultMeetProject;
+    const tags = mergeTags(sessionOv, entryOv);
+
+    allProjects.add(project);
+    for (const tg of tags) allTags.add(tg);
+    allProviders.add("calendar");
+
+    if (rawEnd <= fromMs || rawStart >= toMs) continue;
+    const startMs = Math.max(rawStart, fromMs);
+    const endMs = Math.min(rawEnd, toMs);
+    if (endMs <= startMs) continue;
+
+    const hidden = Boolean(entryOv?.hidden ?? sessionOv?.hidden ?? false);
+    const edited =
+      sessionOv !== undefined ||
+      (entryOv !== undefined && Object.keys(entryOv).some((k) => k !== "hidden"));
+
+    candidateEntries.push({
+      id: entryId,
+      sessionId,
+      kind: "auto",
+      provider: "calendar",
+      title: entryOv?.title ?? sessionOv?.title ?? ev.title,
+      originalTitle: ev.title,
+      project,
+      originalProject: defaultMeetProject,
+      gitBranch: null,
+      model: "",
+      tags,
+      notes: entryOv?.notes ?? sessionOv?.notes ?? "",
+      startMs,
+      endMs,
+      durationMs: endMs - startMs,
+      originalStartMs: ev.startMs,
+      originalEndMs: ev.endMs,
+      date: localDayKey(startMs),
+      edited,
+      hidden,
+      live: false,
+      costUsd: 0,
+    });
   }
 
   // Apply user filters (except hidden first, so we can report hiddenCount accurately).
@@ -1383,9 +1442,11 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     },
     meta: {
       windowDays,
+      maxRangeDays: Math.max(windowDays, calendarData.summary.connected ? Math.max(7, cfg.calendar.historyDays || 180) : 0),
       gapMinutes,
       cachedFiles: transcripts.length,
       scannedAt: new Date().toISOString(),
+      calendar: calendarData.summary,
     },
   };
 }
