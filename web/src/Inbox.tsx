@@ -443,8 +443,9 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
 
   const pinned = visible.filter((i) => i.pinned && !resolved(i));
   const grouped = (i: InboxItem) => i.group === "autopilot";
-  // Posted first, then the candidates, then what was not recommended.
-  const autoRank = (i: InboxItem) => (i.autopilot?.ready ? 0 : i.autopilot?.reason.startsWith("candidata") ? 1 : 2);
+  // Launched first, then posted, then the candidates, then the rest.
+  const autoRank = (i: InboxItem) =>
+    i.autopilot?.reason.startsWith("lanzada") ? 0 : i.autopilot?.ready ? 1 : i.autopilot?.reason.startsWith("candidata") ? 2 : 3;
   const auto = visible.filter((i) => grouped(i) && !i.pinned && !resolved(i)).sort((a, b) => autoRank(a) - autoRank(b));
   const now = visible.filter((i) => i.now && !i.pinned && !grouped(i) && !resolved(i));
   const sections = SECTIONS.filter((s) => filter === "all" || s.key === filter)

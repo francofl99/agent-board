@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { isPosted, parseIssueReview } from "./issues.js";
-import { candidateItemIds, issueItemOf, type IssueThread, type MentionThread } from "./mentions.js";
+import { candidateItemIds, issueItemOf, issueShown, type IssueThread, type MentionThread } from "./mentions.js";
 
 const review = {
   title: "Bots: fix en monitor",
@@ -78,4 +78,29 @@ test("posting all candidates takes only recommended tasks not posted yet and sti
   const gone = thread({ key: "DB-13", gone: true });
   const pending = thread({ key: "DB-10", review: null });
   assert.deepEqual(candidateItemIds([candidate, posted, rejected, gone, pending]), ["jira:DB-14"]);
+});
+
+test("a launched task shows as launched until it is done in Mirror, even after leaving the query", () => {
+  const t = thread({ gone: true, status: "En curso", statusCategory: "in_progress", launched: { status: "dispatched", branch: "14_DB", pr: "" } });
+  assert.equal(issueShown(t, ""), true);
+  const item = issueItemOf(t, t.issue as IssueThread, "C1");
+  assert.equal(item.autopilot?.reason, "lanzada · trabajando");
+  assert.equal(item.autopilot?.ready, false);
+  assert.equal(item.mention?.canPost, false);
+  assert.match(item.hint, /branch 14_DB/);
+  assert.equal(issueShown(thread({ gone: true, statusCategory: "done", launched: { status: "pr_ready", branch: "", pr: "" } }), ""), false);
+});
+
+test("after a launch, what was analysed before it and not posted leaves the list", () => {
+  const launchAt = "2026-12-16T17:00:00.000Z";
+  const before = thread();
+  before.finishedAt = "2026-12-16T16:00:00.000Z";
+  assert.equal(issueShown(before, launchAt), false);
+  assert.equal(issueShown(before, ""), true);
+  const reanalysed = thread();
+  reanalysed.finishedAt = "2026-12-16T18:00:00.000Z";
+  assert.equal(issueShown(reanalysed, launchAt), true);
+  const posted = thread({ labels: ["Claude"], status: "Seleccionado para desarrollo" });
+  posted.finishedAt = "2026-12-16T16:00:00.000Z";
+  assert.equal(issueShown(posted, launchAt), true);
 });

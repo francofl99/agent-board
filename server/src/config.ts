@@ -64,6 +64,7 @@ export interface MentionsConfig {
   issueQuery: string; // LQL for your not-started tasks of the active sprint
   issueAddDirs: string[];
   mirrorBin: string;
+  autopilotStateFiles: string[]; // the autopilot's state.json files: .processed[KEY] marks a launched task
 }
 
 // What the Bandeja's launch button runs, in a new terminal tab.
@@ -144,6 +145,10 @@ export function defaultMentionsConfig(): MentionsConfig {
       "assignee = me AND sprint = currentSprint() AND statusCategory = todo AND type not in (Subtask, Epic) ORDER BY priority DESC",
     issueAddDirs: [path.join(home, "Projects")],
     mirrorBin: path.join(home, ".local", "bin", "mirror"),
+    autopilotStateFiles: [
+      path.join(home, ".claude", "jira-autopilot", "state.json"),
+      path.join(home, ".claude", "scheduled-tasks", "jira-autopilot", "state.json"),
+    ],
   };
 }
 
