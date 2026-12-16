@@ -203,6 +203,16 @@ resumes that session in a terminal tab with `claude --resume`.
 
 The watcher owns `~/.agent-board/mentions.json`; inbox-triage only reads it to skip those threads.
 
+**Answered or reacted:** every tick also checks the Slack items still in Bandeja (its own and the
+routine's): a reply of yours after the message, in its thread or DM (`search:read`), or a reaction
+of yours on it (`reactions:read`), hides the item until someone writes there again. Without
+`reactions:read` only replies count and the run log says so once.
+
+While an analysis is queued or running, its summary says so (personal-console shows the summary,
+not the board's tags), and the original message is quoted under the analysis. Sessions run with
+`--output-format stream-json`, so each thread's log lists every tool call as it happens and a
+session cut by `sessionTimeoutMin` shows where it stopped.
+
 **PRs sent to you by DM** go through the same watcher: each `github.com/<prRepoOwner>/*/pull/N` link
 someone DMs you starts one review session (your `pr-review` checklist, read-only) and the PR lands
 in Bandeja under Pull requests, replacing the routine's item. **Aprobar en GitHub** shows up only

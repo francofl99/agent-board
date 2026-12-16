@@ -363,6 +363,7 @@ export interface MentionsConfig {
   ignoredChannels: string[];
   ignoredUsers: string[];
   maxDailyUsd: number;
+  sessionTimeoutMin: number;
   allowedTools: string[];
   disallowedTools: string[];
   extraInstructions: string;
