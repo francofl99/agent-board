@@ -4,6 +4,19 @@ import path from "node:path";
 import { CONFIG_DIR, loadAppConfig, type MentionsConfig } from "./config.js";
 import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
+  hasAutopilotLabel,
+  ISSUE_REVIEW_SCHEMA,
+  issuePrompt,
+  issueText,
+  issueUrl,
+  isPosted,
+  parseIssueReview,
+  postIssue,
+  sprintIssues,
+  type IssueInfo,
+  type IssueReview,
+} from "./issues.js";
+import {
   approvePr,
   blocking,
   gateOf,
@@ -62,8 +75,16 @@ export interface MentionThread {
   error: string;
   result: Analysis | null;
   // Absent on mention threads; a PR someone sent you by DM, reviewed instead of answered.
-  kind?: "mention" | "pr";
+  kind?: "mention" | "pr" | "issue";
   pr?: PrThread;
+  issue?: IssueThread;
+}
+
+export interface IssueThread extends IssueInfo {
+  review: IssueReview | null;
+  posted: { at: string; did: string[] } | null;
+  postError: string;
+  gone: boolean; // no longer in the query: started, done or out of the sprint
 }
 
 export interface PrThread extends PrRef {
@@ -80,6 +101,7 @@ interface MentionsState {
   // Slack conversations you already answered or reacted to, by thread key: hidden from Bandeja
   // until someone else writes there again. Covers the routine's Slack items too.
   handled: Record<string, Handled>;
+  lastIssueScanAt: string;
 }
 
 export interface Handled {
@@ -115,7 +137,7 @@ export interface MentionsStatus {
   threads: MentionThread[];
 }
 
-const EMPTY_STATE: MentionsState = { cursorTs: "", lastTickAt: "", threads: {}, handled: {} };
+const EMPTY_STATE: MentionsState = { cursorTs: "", lastTickAt: "", threads: {}, handled: {}, lastIssueScanAt: "" };
 
 async function loadState(): Promise<MentionsState> {
   const raw = await fs.readFile(STATE_FILE, "utf8").catch(() => "");
@@ -197,6 +219,7 @@ function permalinkOf(t: MentionThread): string {
 
 // Same id scheme as inbox-triage (slack:<permalink without query>), on the thread root.
 export function itemIdOf(t: MentionThread): string {
+  if (t.issue !== undefined) return `jira:${t.issue.key}`;
   if (t.pr !== undefined) return prKeyOf(t.pr);
   if (t.threadTs === "") return `slack:${permalinkOf(t)}`;
   const u = new URL(t.permalink);
@@ -308,7 +331,64 @@ function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
   };
 }
 
+const CONFIDENCE: Record<IssueReview["confidence"], string> = { low: "baja", medium: "media", high: "alta" };
+
+// Same id as the routine's autopilot items (jira:<KEY>), so this one replaces it.
+export function issueItemOf(t: MentionThread, issue: IssueThread, label: string): InboxItem {
+  const r = issue.review;
+  const posted = isPosted(issue);
+  const reason = posted
+    ? "postulada"
+    : r === null
+      ? t.status === "failed"
+        ? "falló el análisis"
+        : "analizando"
+      : r.recommend
+        ? `candidata · confianza ${CONFIDENCE[r.confidence]}`
+        : "no recomendada";
+  const body = r === null
+    ? statusLine(t, "analizando la tarea")
+    : [
+        r.summary,
+        `**${r.recommend ? "Candidata" : "No recomendada"}** (confianza ${CONFIDENCE[r.confidence]}${r.repo !== "" ? `, repo \`${r.repo}\`` : ""}): ${r.reason}`,
+        r.missing.length > 0 ? `**Le falta**\n${r.missing.map((m) => `- ${m}`).join("\n")}` : "",
+        r.plan.trim() !== "" ? `**Plan del autopilot**\n${r.plan}` : "",
+      ]
+        .filter((l) => l !== "")
+        .join("\n\n");
+  return {
+    id: `jira:${issue.key}`,
+    label,
+    source: "jira",
+    priority: posted ? "green" : r?.recommend === true ? "orange" : "info",
+    now: false,
+    title: `${issue.key} · ${r?.title ?? issue.title}`,
+    hint: posted ? `Postulada: la toma el próximo /jira-autopilot` : issue.postError !== "" ? issue.postError : r?.reason ?? STATUS_HINT[t.status],
+    where: `${issue.status} · ${issue.sprint}`,
+    who: r?.repo ?? "",
+    since: issue.updatedAt !== "" ? issue.updatedAt : t.queuedAt,
+    url: issueUrl(issue.key),
+    fingerprint: issue.updatedAt,
+    summary: [body, issue.postError !== "" ? `**No se pudo postular:** ${issue.postError}` : ""].filter((l) => l !== "").join("\n\n"),
+    suggestion: posted ? "" : r?.recommend === true ? "- Mandar al autopilot" : "",
+    findings: [],
+    action: null,
+    executed: issue.posted !== null && posted ? { at: issue.posted.at, result: `Postulada (${issue.posted.did.join(", ") || "ya estaba lista"})` } : null,
+    group: "autopilot",
+    autopilot: { ready: posted, reason },
+    mention: {
+      status: t.status,
+      sessionId: t.sessionId,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      error: t.error,
+      canPost: r !== null && !posted,
+    },
+  };
+}
+
 export function itemOf(t: MentionThread, label: string): InboxItem {
+  if (t.issue !== undefined) return issueItemOf(t, t.issue, label);
   if (t.pr !== undefined) return prItemOf(t, t.pr, label);
   const r = t.result;
   const where = t.channelName === "" ? t.channel : t.channel.startsWith("D") ? `DM ${t.who}` : `#${t.channelName}`;
@@ -372,7 +452,9 @@ export async function mentionItems(): Promise<InboxItem[]> {
   return Object.values(s.threads)
     // Threads queued before an app was added to ignoredUsers drop out too.
     .filter((t) => !ignored.has(t.who.toLowerCase()))
-    .filter((t) => (t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined))
+    .filter((t) =>
+      t.issue !== undefined ? !t.issue.gone : t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined
+    )
     .sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs))
     .map((t, n) => itemOf(t, `C${n + 1}`));
 }
@@ -460,16 +542,26 @@ export function promptOf(t: MentionThread, cfg: MentionsConfig): string {
   ].join("\n");
 }
 
-function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
+function claudeArgs(t: MentionThread, cfg: MentionsConfig, issueBody = ""): string[] {
   const pr = t.pr;
+  const issue = t.issue;
+  const prompt =
+    issue !== undefined ? issuePrompt(issue, issueBody, cfg) : pr !== undefined ? prPrompt(pr, pr.headSha, t.who, cfg) : promptOf(t, cfg);
+  const schema = issue !== undefined ? ISSUE_REVIEW_SCHEMA : pr !== undefined ? PR_REVIEW_SCHEMA : ANALYSIS_SCHEMA;
+  const name =
+    issue !== undefined
+      ? `autopilot? · ${issue.key}`
+      : pr !== undefined
+        ? `review · ${pr.repo}#${pr.number}`
+        : `mención · ${t.who} · ${t.channelName || t.channel}`;
   const args = [
     "-p",
-    pr !== undefined ? prPrompt(pr, pr.headSha, t.who, cfg) : promptOf(t, cfg),
+    prompt,
     "--output-format",
     "stream-json",
     "--verbose",
     "--json-schema",
-    JSON.stringify(pr !== undefined ? PR_REVIEW_SCHEMA : ANALYSIS_SCHEMA),
+    JSON.stringify(schema),
     "--allowedTools",
     ...cfg.allowedTools,
     "--disallowedTools",
@@ -477,9 +569,10 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig): string[] {
     "--max-budget-usd",
     String(cfg.maxBudgetUsd),
     "--name",
-    (pr !== undefined ? `review · ${pr.repo}#${pr.number}` : `mención · ${t.who} · ${t.channelName || t.channel}`).slice(0, 120),
+    name.slice(0, 120),
   ];
   if (pr !== undefined) for (const dir of cfg.prReviewAddDirs) args.push("--add-dir", dir);
+  if (issue !== undefined) for (const dir of cfg.issueAddDirs) args.push("--add-dir", dir);
   if (cfg.model !== "") args.push("--model", cfg.model);
   return args;
 }
@@ -567,10 +660,11 @@ async function runSession(key: string): Promise<void> {
       if (th?.pr !== undefined) th.pr.headSha = head;
     });
   }
+  const issueBody = t.issue !== undefined ? await issueText(cfg, t.issue.key).catch((e: Error) => `(no se pudo leer: ${e.message})`) : "";
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
   log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
-  const child = spawn(cfg.claudeBin, claudeArgs(t, cfg), {
+  const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, issueBody), {
     cwd: cfg.cwd,
     env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}` },
     stdio: ["ignore", "pipe", "pipe"],
@@ -619,7 +713,17 @@ async function runSession(key: string): Promise<void> {
   log.end();
 
   const review = t.pr !== undefined ? parsePrReview(parsed.structured_output) : null;
-  const analysis = t.pr !== undefined ? (review !== null ? asAnalysis(review) : null) : parseAnalysis(parsed);
+  const issueReview = t.issue !== undefined ? parseIssueReview(parsed.structured_output) : null;
+  const analysis =
+    t.issue !== undefined
+      ? issueReview !== null
+        ? { title: issueReview.title, priority: "info" as const, summary: issueReview.summary, suggestion: "", codeIssue: false, findings: [], reply: "" }
+        : null
+      : t.pr !== undefined
+        ? review !== null
+          ? asAnalysis(review)
+          : null
+        : parseAnalysis(parsed);
   const gate = t.pr !== undefined && review !== null ? await gateFor(t.pr, review).catch(() => null) : null;
   const error =
     analysis !== null
@@ -633,13 +737,14 @@ async function runSession(key: string): Promise<void> {
   await withState((s) => {
     const th = s.threads[key];
     if (th === undefined) return;
-    const newer = th.pr === undefined && th.mentionTs !== t.mentionTs;
+    const newer = th.pr === undefined && th.issue === undefined && th.mentionTs !== t.mentionTs;
     th.status = newer ? "queued" : analysis !== null ? "done" : "failed";
     th.finishedAt = new Date().toISOString();
     th.sessionId = parsed.session_id ?? th.sessionId;
     th.costUsd = (th.costUsd ?? 0) + (parsed.total_cost_usd ?? 0);
     th.error = error;
     if (analysis !== null) th.result = analysis;
+    if (th.issue !== undefined && issueReview !== null) th.issue.review = issueReview;
     if (th.pr !== undefined && review !== null) {
       th.pr.review = review;
       th.pr.gate = gate;
@@ -802,6 +907,112 @@ function prThreadOf(m: SlackMatch, ref: PrRef): MentionThread {
 const GATE_REFRESH_LIMIT = 10;
 
 // CI turning green or a new push changes what the Approve button may do, without any new DM.
+function issueThreadOf(info: IssueInfo): MentionThread {
+  return {
+    key: `issue:${info.key}`,
+    channel: "",
+    channelName: "",
+    threadTs: "",
+    mentionTs: String(Math.floor((Date.parse(info.updatedAt) || Date.now()) / 1000)),
+    permalink: issueUrl(info.key),
+    who: "",
+    text: info.title,
+    status: "queued",
+    queuedAt: new Date().toISOString(),
+    startedAt: "",
+    finishedAt: "",
+    sessionId: "",
+    costUsd: 0,
+    error: "",
+    result: null,
+    kind: "issue",
+    issue: { ...info, review: null, posted: null, postError: "", gone: false },
+  };
+}
+
+// New or edited tasks get (re)analysed; the ones that left the query stop showing.
+async function scanIssues(cfg: MentionsConfig, run: RunLog, force: boolean): Promise<void> {
+  const s = await loadState();
+  const due =
+    force || s.lastIssueScanAt === "" || Date.now() - Date.parse(s.lastIssueScanAt) >= cfg.issueIntervalMin * 60_000;
+  if (!due) return;
+  const found = await sprintIssues(cfg);
+  await withState((st) => {
+    st.lastIssueScanAt = new Date().toISOString();
+    const keys = new Set(found.map((i) => `issue:${i.key}`));
+    for (const info of found) {
+      const key = `issue:${info.key}`;
+      const prev = st.threads[key];
+      if (prev?.issue === undefined) {
+        st.threads[key] = issueThreadOf(info);
+        run.queued.push(key);
+        continue;
+      }
+      const edited = prev.issue.updatedAt !== info.updatedAt;
+      prev.issue = { ...prev.issue, ...info, gone: false };
+      // Posting it changes labels and status, not what the task asks: no new analysis for that.
+      const onlyPosted = prev.issue.posted !== null && hasAutopilotLabel(info.labels);
+      if (edited && !onlyPosted && prev.status !== "running" && prev.status !== "queued") {
+        prev.status = "queued";
+        prev.queuedAt = new Date().toISOString();
+        run.updated.push(key);
+      }
+    }
+    for (const t of Object.values(st.threads)) {
+      if (t.issue !== undefined && !keys.has(t.key) && !t.issue.gone) {
+        t.issue.gone = true;
+        if (t.status === "queued") t.status = "done";
+        run.skipped.push({ key: t.key, reason: "ya no está sin iniciar en el sprint" });
+      }
+    }
+  });
+}
+
+export async function postThread(itemId: string): Promise<{ ok: boolean; did?: string[]; error?: string }> {
+  const t = await findThreadByItemId(itemId);
+  if (t?.issue === undefined) return { ok: false, error: "no es una tarea analizada por el board" };
+  const cfg = (await loadAppConfig()).mentions;
+  try {
+    const did = await postIssue(cfg, t.issue);
+    await withState((s) => {
+      const th = s.threads[t.key];
+      if (th?.issue === undefined) return;
+      th.issue.posted = { at: new Date().toISOString(), did };
+      th.issue.postError = "";
+      if (did.includes("label Claude")) th.issue.labels = [...th.issue.labels, "Claude"];
+      if (did.length > 0) th.issue.status = "Seleccionado para desarrollo";
+    });
+    return { ok: true, did };
+  } catch (e) {
+    const error = (e as Error).message;
+    await withState((s) => {
+      const th = s.threads[t.key];
+      if (th?.issue !== undefined) th.issue.postError = error;
+    });
+    return { ok: false, error };
+  }
+}
+
+export async function autopilotNote(): Promise<string | null> {
+  const cfg = (await loadAppConfig()).mentions;
+  if (!cfg.issueReviewEnabled) return null;
+  const s = await loadState();
+  const issues = Object.values(s.threads).filter((t) => t.issue !== undefined && !t.issue.gone);
+  if (issues.length === 0) return s.lastIssueScanAt === "" ? "Todavía no se analizó el sprint" : "Sin tareas sin iniciar en el sprint activo";
+  const posted = issues.filter((t) => isPosted(t.issue as IssueThread)).length;
+  const candidates = issues.filter((t) => !isPosted(t.issue as IssueThread) && t.issue?.review?.recommend === true).length;
+  const pending = issues.filter((t) => t.issue?.review === null).length;
+  const rest = issues.length - posted - candidates - pending;
+  return [
+    `${posted} postuladas`,
+    `${candidates} candidatas`,
+    rest > 0 ? `${rest} no recomendadas` : "",
+    pending > 0 ? `${pending} analizándose` : "",
+  ]
+    .filter((p) => p !== "")
+    .join(" · ");
+}
+
 async function refreshPrGates(run: RunLog): Promise<void> {
   const s = await loadState();
   const open = Object.values(s.threads)
@@ -958,6 +1169,9 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       s.lastTickAt = run.at;
     });
     await markHandled(cfg, mine, run);
+    if (cfg.issueReviewEnabled) await scanIssues(cfg, run, trigger === "manual").catch((e: Error) => {
+      run.skipped.push({ key: "mirror", reason: `no se pudo leer el sprint: ${e.message}` });
+    });
     if (cfg.prReviewEnabled) await refreshPrGates(run);
     run.launched = await pump();
   } catch (e) {

@@ -203,6 +203,17 @@ resumes that session in a terminal tab with `claude --resume`.
 
 The watcher owns `~/.agent-board/mentions.json`; inbox-triage only reads it to skip those threads.
 
+**Autopilot · Mirror.** Every `issueIntervalMin` (30 by default; *Correr ahora* forces it) the
+watcher reads your not-started tasks of the active sprint (`issueQuery`, no subtasks or epics) and
+analyses each new or edited one in a read-only session: it reads the task through `mirror issue`,
+the Slack thread it links and the code in `~/Projects`, and answers whether the unsupervised
+autopilot could solve it, with confidence, repo, reason, what is missing and a plan. Bandeja shows
+them under *Autopilot · Mirror* (posted, candidates, then not recommended), replacing the routine's
+label-based list. **Mandar al autopilot** is the only Mirror write and it is your click: it adds the
+project's `Claude` label and moves the task to *Seleccionado para desarrollo*, which is exactly what
+`/jira-autopilot` picks up. A project without a `Claude` label says so instead (the CLI cannot create
+labels). Tasks that get started, finished or leave the sprint drop out.
+
 **Answered or reacted:** every tick also checks the Slack items still in Bandeja (its own and the
 routine's): a reply of yours after the message, in its thread or DM (`search:read`), or a reaction
 of yours on it (`reactions:read`), hides the item until someone writes there again. Without

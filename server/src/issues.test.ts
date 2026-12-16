@@ -1,0 +1,70 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { isPosted, parseIssueReview } from "./issues.js";
+import { issueItemOf, type IssueThread, type MentionThread } from "./mentions.js";
+
+const review = {
+  title: "Bots: fix en monitor",
+  recommend: true,
+  confidence: "high",
+  repo: "tiledesk-main",
+  reason: "Acotado y con tests",
+  missing: [],
+  plan: "- Tocar monitor.ts",
+  summary: "Arreglar el monitor",
+};
+
+function thread(over: Partial<IssueThread> = {}): MentionThread {
+  const issue: IssueThread = {
+    key: "DB-14",
+    title: "Bots: fix en monitor",
+    type: "Story",
+    status: "Backlog",
+    statusCategory: "todo",
+    labels: [],
+    updatedAt: "2026-12-11T19:42:59.302Z",
+    sprint: "Sprint 07 / 18 Dic 2026",
+    review: parseIssueReview(review),
+    posted: null,
+    postError: "",
+    gone: false,
+    ...over,
+  };
+  return { key: "issue:DB-14", status: "done", startedAt: "", finishedAt: "", sessionId: "s", error: "", queuedAt: "", issue } as MentionThread;
+}
+
+test("a task is posted only with the Claude label and in Seleccionado para desarrollo", () => {
+  assert.equal(isPosted({ labels: ["Claude"], status: "Seleccionado para desarrollo" }), true);
+  assert.equal(isPosted({ labels: ["claude"], status: "Backlog" }), false);
+  assert.equal(isPosted({ labels: [], status: "Seleccionado para desarrollo" }), false);
+});
+
+test("a recommended task is a candidate that can be posted, under the routine's id", () => {
+  const t = thread();
+  const item = issueItemOf(t, t.issue as IssueThread, "C1");
+  assert.equal(item.id, "jira:DB-14");
+  assert.equal(item.group, "autopilot");
+  assert.deepEqual(item.autopilot, { ready: false, reason: "candidata · confianza alta" });
+  assert.equal(item.mention?.canPost, true);
+});
+
+test("a posted task is ready and no longer offers the button", () => {
+  const t = thread({ labels: ["Claude"], status: "Seleccionado para desarrollo" });
+  const item = issueItemOf(t, t.issue as IssueThread, "C1");
+  assert.equal(item.autopilot?.ready, true);
+  assert.equal(item.mention?.canPost, false);
+});
+
+test("a task without analysis says it is being analysed and cannot be posted yet", () => {
+  const t = thread({ review: null });
+  t.status = "running";
+  const item = issueItemOf(t, t.issue as IssueThread, "C1");
+  assert.equal(item.autopilot?.reason, "analizando");
+  assert.equal(item.mention?.canPost, false);
+  assert.match(item.summary, /Claude está analizando la tarea/);
+});
+
+test("a review without the required fields is discarded", () => {
+  assert.equal(parseIssueReview({ title: "x" }), null);
+  assert.equal(parseIssueReview({ ...review, confidence: "total" })?.confidence, "low");
+});

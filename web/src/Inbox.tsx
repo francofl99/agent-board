@@ -1,5 +1,5 @@
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
-import { approvePrFromInbox, getSlack, launchAutopilot, openLink, openMentionSession } from "./api";
+import { approvePrFromInbox, getSlack, launchAutopilot, openLink, openMentionSession, postToAutopilot } from "./api";
 import { ago, clock } from "./format";
 import { RichText } from "./RichText";
 import { SOURCE_NAME, SourceIcon } from "./SourceIcon";
@@ -71,11 +71,13 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
   const [sendError, setSendError] = useState("");
   const [approving, setApproving] = useState<"idle" | "busy" | "done">("idle");
+  const [posting, setPosting] = useState<"idle" | "busy" | "done">("idle");
 
   useEffect(() => {
     setSending("idle");
     setSendError("");
     setApproving("idle");
+    setPosting("idle");
   }, [item.id]);
 
   const done = item.status === "done";
@@ -83,6 +85,27 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
   const sendable = item.canSend && slackReady && item.sent === null && item.status === "pending";
   const canApprovePr = item.mention?.canApprove === true && item.executed === null && approving !== "done";
   const reviewedPr = item.source === "pr" && item.mention !== undefined;
+
+  const canPost = item.mention?.canPost === true && posting !== "done";
+  const post = async () => {
+    if (!canPost || posting === "busy") return;
+    setPosting("busy");
+    try {
+      await postToAutopilot(item.id);
+      setPosting("done");
+    } catch (e) {
+      const raw = (e as Error).message.replace(/^\d+ /, "");
+      let reason = raw;
+      try {
+        reason = (JSON.parse(raw) as { error?: string }).error ?? raw;
+      } catch {
+        // Not the API's JSON: show as-is.
+      }
+      setSendError(reason);
+      setSending("error");
+      setPosting("idle");
+    }
+  };
 
   const approvePr = async () => {
     if (!canApprovePr || approving === "busy") return;
@@ -138,7 +161,18 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           </button>
         )}
         {approving === "done" && <span className="itag ok">aprobado en GitHub</span>}
-        {!reviewedPr && !sendable && item.sent === null && item.action !== null && item.executed === null && (
+        {canPost && (
+          <button
+            className={item.autopilot?.reason.startsWith("candidata") ? "primary" : ""}
+            disabled={posting === "busy"}
+            onClick={post}
+            title="Le pone el label Claude en Mirror y, si está en Backlog, la pasa a Seleccionado para desarrollo"
+          >
+            {posting === "busy" ? "Postulando…" : "Mandar al autopilot"}
+          </button>
+        )}
+        {posting === "done" && <span className="itag ok">postulada</span>}
+        {!reviewedPr && item.group !== "autopilot" && !sendable && item.sent === null && item.action !== null && item.executed === null && (
           <button
             className={`primary${item.approved ? " on" : ""}`}
             onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
@@ -169,7 +203,11 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           </a>
         )}
       </div>
-      {sending === "error" && <p className="ierr">{approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}</p>}
+      {sending === "error" && (
+        <p className="ierr">
+          {canPost ? "No se postuló" : approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}
+        </p>
+      )}
       {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
         <section className="isub">
           <h4>Tu nota</h4>
@@ -383,7 +421,9 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
 
   const pinned = visible.filter((i) => i.pinned && !resolved(i));
   const grouped = (i: InboxItem) => i.group === "autopilot";
-  const auto = visible.filter((i) => grouped(i) && !i.pinned && !resolved(i));
+  // Posted first, then the candidates, then what was not recommended.
+  const autoRank = (i: InboxItem) => (i.autopilot?.ready ? 0 : i.autopilot?.reason.startsWith("candidata") ? 1 : 2);
+  const auto = visible.filter((i) => grouped(i) && !i.pinned && !resolved(i)).sort((a, b) => autoRank(a) - autoRank(b));
   const now = visible.filter((i) => i.now && !i.pinned && !grouped(i) && !resolved(i));
   const sections = SECTIONS.filter((s) => filter === "all" || s.key === filter)
     .map((s) => ({
@@ -531,7 +571,7 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
             <section className="lgroup">
               <div className="igrouphead jira">
                 <SourceIcon source="jira" />
-                <span className="nm">Autopilot · label Claude</span>
+                <span className="nm">Autopilot · Mirror</span>
                 <span className="n">{auto.length}</span>
                 <span className="rule" />
                 <span className="iacts">
@@ -543,7 +583,7 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
                   >
                     {launch.state === "busy"
                       ? "Abriendo…"
-                      : `Lanzar jira-autopilot · ${auto.filter((i) => i.autopilot?.ready === true).length} listas`}
+                      : `Lanzar autopilot · ${auto.filter((i) => i.autopilot?.ready === true).length} postuladas`}
                   </button>
                 </span>
               </div>

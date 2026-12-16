@@ -264,6 +264,25 @@ export function MentionsPanel() {
         />
       </label>
 
+      <h3>Autopilot · tareas del sprint en Mirror</h3>
+      <div className="sub">
+        Cada tarea tuya sin iniciar del sprint activo se analiza para ver si el autopilot la puede resolver solo. En la
+        Bandeja, <b>Mandar al autopilot</b> le pone el label Claude y la pasa a Seleccionado para desarrollo: es la única
+        escritura en Mirror y es tu click.
+      </div>
+      <div className="mn-grid">
+        <label className="mn-field check">
+          <input
+            type="checkbox"
+            checked={cfg.issueReviewEnabled}
+            onChange={(e) => save({ issueReviewEnabled: e.target.checked })}
+          />
+          <span>Analizar las tareas del sprint</span>
+        </label>
+        <NumberField label="Cada (min)" value={cfg.issueIntervalMin} min={5} onSave={(v) => save({ issueIntervalMin: v })} />
+      </div>
+      <div className="sub mono">{cfg.issueQuery}</div>
+
       <h3>Hilos</h3>
       {data.threads.length === 0 && <div className="sub">Todavía no hay menciones analizadas.</div>}
       <div className="rows">
