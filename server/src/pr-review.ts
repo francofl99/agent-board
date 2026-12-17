@@ -125,17 +125,57 @@ export function parsePrReview(raw: unknown): PrReview | null {
 
 export const blocking = (f: { severity: string }) => /^P[01]$/i.test(f.severity.trim());
 
+export interface StatusCheck {
+  __typename?: string;
+  name?: string;
+  workflowName?: string;
+  context?: string;
+  status?: string;
+  conclusion?: string;
+  state?: string;
+  startedAt?: string;
+  completedAt?: string;
+}
+
 interface LivePr {
   state: string;
   isDraft: boolean;
   mergeable: string;
   headRefOid: string;
   author: { login: string };
-  statusCheckRollup: { status?: string; conclusion?: string; state?: string }[];
+  statusCheckRollup: StatusCheck[];
   reviews: { author: { login: string }; state: string; commit?: { oid: string } }[];
 }
 
 const GOOD_CHECKS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+
+function checkTime(c: StatusCheck): number {
+  const s = Date.parse(c.startedAt ?? "");
+  if (Number.isFinite(s)) return s;
+  const e = Date.parse(c.completedAt ?? "");
+  return Number.isFinite(e) ? e : 0;
+}
+
+// GitHub keeps every historical CheckRun on the commit in statusCheckRollup (e.g. a PR
+// conventions check that failed before a title edit and later passed). Keep only the
+// latest run per check key so superseded failures do not block approval.
+export function latestChecks(rollup: StatusCheck[]): StatusCheck[] {
+  const latest = new Map<string, { check: StatusCheck; ts: number }>();
+  rollup.forEach((c, idx) => {
+    const key =
+      c.__typename === "StatusContext" || c.context
+        ? `ctx:${c.context ?? idx}`
+        : c.name
+          ? `run:${c.workflowName ?? ""}\0${c.name}`
+          : `idx:${idx}`;
+    const ts = checkTime(c);
+    const prev = latest.get(key);
+    if (prev === undefined || ts >= prev.ts) {
+      latest.set(key, { check: c, ts });
+    }
+  });
+  return [...latest.values()].map((e) => e.check);
+}
 
 function ghEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}` };
@@ -192,7 +232,7 @@ function liveGateReasons(
   if (pr.state === "OPEN" && pr.mergeable !== "MERGEABLE") {
     reasons.push(pr.mergeable === "CONFLICTING" ? "tiene conflictos" : "GitHub no confirmó que sea mergeable");
   }
-  const checks = pr.statusCheckRollup.map((c) => (c.conclusion || c.state || c.status || "").toUpperCase());
+  const checks = latestChecks(pr.statusCheckRollup).map((c) => (c.conclusion || c.state || c.status || "").toUpperCase());
   if (checks.some((c) => c === "" || c === "PENDING" || c === "IN_PROGRESS" || c === "QUEUED" || c === "EXPECTED")) {
     reasons.push("CI en curso");
   } else if (checks.some((c) => !GOOD_CHECKS.has(c))) {

@@ -30,6 +30,7 @@ import {
   livePr,
   parsePrReview,
   PR_REVIEW_SCHEMA,
+  prGateOf,
   prKeyOf,
   prLinksIn,
   prPrompt,
@@ -1194,12 +1195,19 @@ async function refreshPrGates(run: RunLog): Promise<void> {
 export async function approveThread(itemId: string, text?: string): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
   const t = await findThreadByItemId(itemId);
   if (t?.pr === undefined) return { ok: false, reasons: ["no es un PR revisado por el board"] };
-  const gate = await gateFor(t.pr, t.pr.review);
+  const cfg = (await loadAppConfig()).mentions;
+  if (myLogin === "") myLogin = await ghLogin().catch(() => "");
+  const live = await livePr(t.pr);
+  const displayGate = gateOf(live, t.pr.review, t.pr.headSha, myLogin, cfg);
   await withState((s) => {
     const th = s.threads[t.key];
-    if (th?.pr !== undefined) th.pr.gate = gate;
+    if (th?.pr !== undefined) th.pr.gate = displayGate;
   });
-  if (!gate.ok) return { ok: false, reasons: gate.reasons };
+  const clickGate = prGateOf(live, myLogin, cfg, {
+    reviewedSha: t.pr.review !== null ? t.pr.headSha : undefined,
+    findings: t.pr.review?.findings,
+  });
+  if (!clickGate.ok) return { ok: false, reasons: clickGate.reasons };
   const body = text !== undefined ? text.trim() : (t.pr.review?.comment ?? "").trim();
   const url = await approvePr(t.pr, body);
   const at = new Date().toISOString();

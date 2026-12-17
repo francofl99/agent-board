@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { gateOf, parsePrReview, pollMergeable, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
+import { gateOf, latestChecks, parsePrReview, pollMergeable, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
 
 const cfg = defaultMentionsConfig();
 const HEAD = "189a3b8662aa";
@@ -138,4 +138,52 @@ test("pollMergeable retries while GitHub returns UNKNOWN on an open PR", async (
   );
   assert.equal(closed.state, "MERGED");
   assert.equal(closedCalls, 1);
+});
+
+test("latestChecks ignores superseded failed runs when a later run of the same check succeeded", () => {
+  const rollup = [
+    {
+      __typename: "CheckRun",
+      workflowName: "Check pull request conventions",
+      name: "build",
+      status: "COMPLETED",
+      conclusion: "FAILURE",
+      startedAt: "2026-12-17T16:03:02Z",
+      completedAt: "2026-12-17T16:03:18Z",
+    },
+    {
+      __typename: "CheckRun",
+      workflowName: "Check pull request conventions",
+      name: "build",
+      status: "COMPLETED",
+      conclusion: "SUCCESS",
+      startedAt: "2026-12-17T16:11:03Z",
+      completedAt: "2026-12-17T16:11:21Z",
+    },
+    {
+      __typename: "StatusContext",
+      context: "ci/backend",
+      state: "SUCCESS",
+      startedAt: "2026-12-17T16:08:50Z",
+    },
+  ];
+  assert.equal(latestChecks(rollup).length, 2);
+  const g = prGateOf(pr({ statusCheckRollup: rollup }), "francofl99", cfg);
+  assert.equal(g.ok, true, g.reasons.join(", "));
+
+  const regressed = [
+    ...rollup,
+    {
+      __typename: "CheckRun",
+      workflowName: "Check pull request conventions",
+      name: "build",
+      status: "IN_PROGRESS",
+      conclusion: "",
+      startedAt: "2026-12-17T16:15:00Z",
+      completedAt: "",
+    },
+  ];
+  const g2 = prGateOf(pr({ statusCheckRollup: regressed }), "francofl99", cfg);
+  assert.equal(g2.ok, false);
+  assert.ok(g2.reasons.includes("CI en curso"), g2.reasons.join(", "));
 });
