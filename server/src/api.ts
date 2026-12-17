@@ -36,10 +36,11 @@ import {
   approveThread,
   findThreadByItemId,
   mentionsStatus,
+  onMentionsConfigUpdated,
   readRuns,
   readSessionLog,
-  rescheduleMentions,
   retryThread,
+  sanitizeMentionsPatch,
   startMentionsWatcher,
   tick,
 } from "./mentions.js";
@@ -685,12 +686,13 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (p === "/api/mentions/config" && req.method === "PATCH") {
     const body = await readBody(req);
     const cur = (await loadAppConfig()).mentions;
-    const patch: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(body ?? {})) {
-      if (k in cur && typeof v === typeof (cur as unknown as Record<string, unknown>)[k]) patch[k] = v;
+    const sanitized = sanitizeMentionsPatch(cur, body);
+    if (!sanitized.ok) {
+      json(res, 400, { error: sanitized.error });
+      return;
     }
-    const saved = await saveAppConfig({ mentions: { ...cur, ...patch } });
-    rescheduleMentions(saved.mentions.intervalSec);
+    const saved = await saveAppConfig({ mentions: { ...cur, ...sanitized.patch } });
+    await onMentionsConfigUpdated(saved.mentions);
     json(res, 200, saved.mentions);
     return;
   }

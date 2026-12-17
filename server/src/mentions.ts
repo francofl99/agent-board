@@ -1412,3 +1412,110 @@ export async function mentionsStatus(): Promise<MentionsStatus> {
 export function rescheduleMentions(intervalSec: number): void {
   schedule(Math.max(15, intervalSec) * 1000);
 }
+
+export type MentionsPatchResult =
+  | { ok: true; patch: Partial<MentionsConfig> }
+  | { ok: false; error: string };
+
+const roundUsd = (n: number) => Math.round(n * 100) / 100;
+
+export function sanitizeMentionsPatch(cur: MentionsConfig, raw: unknown): MentionsPatchResult {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Configuración inválida." };
+  }
+  const patch: Record<string, unknown> = {};
+  const curRec = cur as unknown as Record<string, unknown>;
+  for (const [k, v] of Object.entries(raw as Record<string, unknown>)) {
+    if (!(k in curRec)) continue;
+    const expected = curRec[k];
+    if (Array.isArray(expected)) {
+      if (!Array.isArray(v)) return { ok: false, error: `El campo ${k} debe ser una lista.` };
+      const cleaned: string[] = [];
+      const seen = new Set<string>();
+      for (const item of v) {
+        if (typeof item !== "string") continue;
+        const trimmed = item.trim();
+        if (trimmed === "" || seen.has(trimmed.toLowerCase())) continue;
+        seen.add(trimmed.toLowerCase());
+        cleaned.push(trimmed);
+      }
+      patch[k] = cleaned;
+    } else if (typeof expected === "boolean") {
+      if (typeof v !== "boolean") return { ok: false, error: `El campo ${k} debe ser booleano.` };
+      patch[k] = v;
+    } else if (typeof expected === "number") {
+      if (typeof v !== "number" || !Number.isFinite(v)) {
+        return { ok: false, error: `El campo ${k} debe ser un número válido.` };
+      }
+      patch[k] = v;
+    } else if (typeof expected === "string") {
+      if (typeof v !== "string") return { ok: false, error: `El campo ${k} debe ser texto.` };
+      patch[k] = v;
+    }
+  }
+
+  if ("intervalSec" in patch) {
+    const n = Math.round(patch.intervalSec as number);
+    if (n < 15) return { ok: false, error: "El intervalo mínimo es de 15 segundos." };
+    patch.intervalSec = n;
+  }
+  if ("maxConcurrent" in patch) {
+    const n = Math.round(patch.maxConcurrent as number);
+    if (n < 1 || n > 20) return { ok: false, error: "Las sesiones en paralelo deben estar entre 1 y 20." };
+    patch.maxConcurrent = n;
+  }
+  if ("maxBudgetUsd" in patch) {
+    const n = roundUsd(patch.maxBudgetUsd as number);
+    if (n < 0.1) return { ok: false, error: "El tope por sesión debe ser de al menos US$ 0.10." };
+    patch.maxBudgetUsd = n;
+  }
+  if ("maxDailyUsd" in patch) {
+    const n = roundUsd(patch.maxDailyUsd as number);
+    if (n < 0) return { ok: false, error: "El tope diario no puede ser negativo." };
+    patch.maxDailyUsd = n;
+  }
+  if ("sessionTimeoutMin" in patch) {
+    const n = Math.round(patch.sessionTimeoutMin as number);
+    if (n < 1) return { ok: false, error: "El timeout por sesión debe ser de al menos 1 minuto." };
+    patch.sessionTimeoutMin = n;
+  }
+  if ("fromHour" in patch) {
+    const n = Math.round(patch.fromHour as number);
+    if (n < 0 || n > 23) return { ok: false, error: "La hora de inicio debe estar entre 0 y 23." };
+    patch.fromHour = n;
+  }
+  if ("toHour" in patch) {
+    const n = Math.round(patch.toHour as number);
+    if (n < 1 || n > 24) return { ok: false, error: "La hora de fin debe estar entre 1 y 24." };
+    patch.toHour = n;
+  }
+  if ("fromHour" in patch || "toHour" in patch) {
+    const from = (patch.fromHour as number | undefined) ?? cur.fromHour;
+    const to = (patch.toHour as number | undefined) ?? cur.toHour;
+    if (from >= to) return { ok: false, error: "La hora de inicio debe ser menor a la hora de fin." };
+  }
+  if ("issueIntervalMin" in patch) {
+    const n = Math.round(patch.issueIntervalMin as number);
+    if (n < 5) return { ok: false, error: "El intervalo del sprint debe ser de al menos 5 minutos." };
+    patch.issueIntervalMin = n;
+  }
+  if ("lookbackHours" in patch) {
+    const n = Math.round(patch.lookbackHours as number);
+    if (n < 1) return { ok: false, error: "El lookback debe ser de al menos 1 hora." };
+    patch.lookbackHours = n;
+  }
+  if ("prMaxLinksPerMessage" in patch) {
+    const n = Math.round(patch.prMaxLinksPerMessage as number);
+    if (n < 1) return { ok: false, error: "El máximo de PRs por mensaje debe ser al menos 1." };
+    patch.prMaxLinksPerMessage = n;
+  }
+
+  return { ok: true, patch: patch as Partial<MentionsConfig> };
+}
+
+export async function onMentionsConfigUpdated(cfg: MentionsConfig): Promise<void> {
+  rescheduleMentions(cfg.intervalSec);
+  if (cfg.enabled && inHours(cfg) && (await slackConfigured())) {
+    void pump().catch(() => undefined);
+  }
+}

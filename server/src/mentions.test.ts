@@ -7,6 +7,7 @@ import {
   itemOf,
   parseAnalysis,
   plainSlack,
+  sanitizeMentionsPatch,
   skipReason,
   slackKeyOf,
   spentToday,
@@ -186,4 +187,28 @@ test("a running analysis says so in the summary", () => {
   const t = { status: "running", startedAt: "2026-12-16T13:30:07.073Z", error: "" } as MentionThread;
   assert.match(statusLine(t, "revisando el PR"), /^_Claude está revisando el PR desde las \d\d:\d\d\._$/);
   assert.equal(statusLine({ ...t, status: "done" }, "x"), "");
+});
+
+test("sanitizeMentionsPatch accepts decimal and integer USD caps and cleans lists", () => {
+  const res = sanitizeMentionsPatch(cfg, {
+    maxBudgetUsd: 2.5,
+    maxDailyUsd: 30,
+    intervalSec: 45,
+    ignoredChannels: [" notifications ", "notifications", "", "dev"],
+  });
+  assert.equal(res.ok, true);
+  if (res.ok) {
+    assert.equal(res.patch.maxBudgetUsd, 2.5);
+    assert.equal(res.patch.maxDailyUsd, 30);
+    assert.equal(res.patch.intervalSec, 45);
+    assert.deepEqual(res.patch.ignoredChannels, ["notifications", "dev"]);
+  }
+});
+
+test("sanitizeMentionsPatch rejects out-of-range budgets, hours and invalid types", () => {
+  assert.equal(sanitizeMentionsPatch(cfg, { maxBudgetUsd: 0.05 }).ok, false);
+  assert.equal(sanitizeMentionsPatch(cfg, { maxBudgetUsd: Number.NaN }).ok, false);
+  assert.equal(sanitizeMentionsPatch(cfg, { maxDailyUsd: -1 }).ok, false);
+  assert.equal(sanitizeMentionsPatch(cfg, { fromHour: 19, toHour: 9 }).ok, false);
+  assert.equal(sanitizeMentionsPatch(cfg, { ignoredChannels: "not-an-array" }).ok, false);
 });

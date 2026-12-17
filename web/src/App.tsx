@@ -153,12 +153,15 @@ export function App() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const tag = target?.tagName ?? "";
+      const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
       if (view === "settings" && e.key === "Escape") {
-        setView(prevView);
+        if (typing) target?.blur();
+        else setView(prevView);
         return;
       }
-      const tag = (e.target as HTMLElement).tagName;
-      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || e.metaKey || e.ctrlKey || e.altKey) return;
+      if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === "[") {
         e.preventDefault();
         toggleRail();
