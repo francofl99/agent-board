@@ -76,7 +76,6 @@ export function MentionsPanel() {
   const [log, setLog] = useState<{ key: string; text: string } | null>(null);
   const [ignored, setIgnored] = useState("");
   const [extra, setExtra] = useState("");
-  const [authors, setAuthors] = useState("");
   const [users, setUsers] = useState("");
 
   const load = useCallback(() => {
@@ -98,7 +97,6 @@ export function MentionsPanel() {
     if (data === null) return;
     setIgnored(data.config.ignoredChannels.join(", "));
     setExtra(data.config.extraInstructions);
-    setAuthors(data.config.prApproveAuthors.join(", "));
     setUsers(data.config.ignoredUsers.join(", "));
     // Only on first load: later polls must not overwrite what is being typed.
   }, [data === null]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -240,28 +238,13 @@ export function MentionsPanel() {
 
       <h3>PRs que te pasan por DM</h3>
       <div className="sub">
-        Cada PR de <span className="mono">{cfg.prRepoOwner}</span> que te mandan por privado se revisa con tu checklist. El
-        botón <b>Aprobar en GitHub</b> aparece solo si el server confirma CI verde, sin conflictos, sin hallazgos P0/P1,
-        el head que se revisó y un autor de la lista; lo vuelve a confirmar al apretarlo.
+        Cada PR de <span className="mono">{cfg.prRepoOwner}</span> que te mandan por privado se revisa con tu checklist. Al
+        apretar <b>Aprobar en GitHub</b>, el server confirma CI verde, sin conflictos, sin hallazgos P0/P1 y el head que se
+        revisó.
       </div>
       <label className="mn-field check">
         <input type="checkbox" checked={cfg.prReviewEnabled} onChange={(e) => save({ prReviewEnabled: e.target.checked })} />
         <span>Revisar los PRs que me pasan por DM</span>
-      </label>
-      <label className="mn-field wide">
-        <span>Autores que pueden recibir el botón Aprobar (logins de GitHub, separados por coma)</span>
-        <input
-          value={authors}
-          onChange={(e) => setAuthors(e.target.value)}
-          onBlur={() =>
-            save({
-              prApproveAuthors: authors
-                .split(",")
-                .map((a) => a.trim())
-                .filter(Boolean),
-            })
-          }
-        />
       </label>
 
       <h3>Autopilot · tareas del sprint en Mirror</h3>

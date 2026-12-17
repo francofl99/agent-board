@@ -130,6 +130,7 @@ export interface InboxItem {
   remindAt: string;
   noteText: string;
   canSend: boolean;
+  canApprove: boolean;
   sent: SentReply | null;
 }
 

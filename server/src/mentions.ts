@@ -1191,7 +1191,7 @@ async function refreshPrGates(run: RunLog): Promise<void> {
   }
 }
 
-export async function approveThread(itemId: string, text: string): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
+export async function approveThread(itemId: string, text?: string): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
   const t = await findThreadByItemId(itemId);
   if (t?.pr === undefined) return { ok: false, reasons: ["no es un PR revisado por el board"] };
   const gate = await gateFor(t.pr, t.pr.review);
@@ -1200,7 +1200,7 @@ export async function approveThread(itemId: string, text: string): Promise<{ ok:
     if (th?.pr !== undefined) th.pr.gate = gate;
   });
   if (!gate.ok) return { ok: false, reasons: gate.reasons };
-  const body = text.trim() !== "" ? text.trim() : (t.pr.review?.comment ?? "");
+  const body = text !== undefined ? text.trim() : (t.pr.review?.comment ?? "").trim();
   const url = await approvePr(t.pr, body);
   const at = new Date().toISOString();
   await withState((s) => {

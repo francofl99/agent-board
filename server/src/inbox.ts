@@ -3,6 +3,7 @@ import path from "node:path";
 import { CONFIG_DIR } from "./config.js";
 import { autopilotNote, handledKeys, mentionItems, slackKeyOf, type ThreadStatus } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
+import { prRefOf } from "./pr-review.js";
 import { type Sent, targetOf } from "./slack.js";
 
 // The inbox-triage routine writes the report; the board only ever writes decisions.
@@ -68,6 +69,12 @@ export interface InboxReport {
   items: InboxItem[];
 }
 
+export interface PrApproved {
+  at: string;
+  url: string;
+  text: string;
+}
+
 export interface Decision {
   status: InboxStatus;
   fingerprint: string;
@@ -78,6 +85,8 @@ export interface Decision {
   approvedText: string;
   // A reply sent from the board; kept even if the item changes afterwards.
   sent?: Sent;
+  // A PR approved directly on GitHub from the board; cleared if a new commit changes the fingerprint.
+  prApproved?: PrApproved;
 }
 
 export interface InboxView extends InboxItem {
@@ -88,6 +97,7 @@ export interface InboxView extends InboxItem {
   remindAt: string;
   noteText: string;
   canSend: boolean;
+  canApprove: boolean;
   sent: Sent | null;
 }
 
@@ -163,6 +173,18 @@ function sendingOf(item: InboxItem, d: Decision | undefined) {
   return { canSend: item.source === "slack" && targetOf(item.url) !== null, sent: d?.sent ?? null };
 }
 
+function prApprovalOf(item: InboxItem, d: Decision | undefined) {
+  const executed =
+    item.executed ??
+    (d?.prApproved !== undefined && d.fingerprint === item.fingerprint
+      ? { at: d.prApproved.at, result: `Aprobado en ${d.prApproved.url}` }
+      : null);
+  return {
+    canApprove: item.source === "pr" && prRefOf(item.url) !== null,
+    executed,
+  };
+}
+
 const NOTE_STATUS: Record<Note["status"], InboxStatus> = { open: "pending", done: "done", dismissed: "dismissed" };
 
 // Until the routine picks a note up, the board shows it as you wrote it; once it does, its
@@ -193,6 +215,7 @@ function noteView(note: Note, label: string, enriched: InboxItem | undefined, d:
     label,
     ...approvalOf(base, d),
     ...sendingOf(base, d),
+    ...prApprovalOf(base, d),
     status,
     pinned: true,
     remindAt: note.remindAt,
@@ -226,6 +249,7 @@ export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">;
         ...item,
         ...approvalOf(item, d),
         ...sendingOf(item, d),
+        ...prApprovalOf(item, d),
         status: statusOf(item, d, now),
         pinned: false,
         remindAt: "",
@@ -311,5 +335,22 @@ export async function recordSent(item: InboxView, sent: Sent): Promise<void> {
     approvedText: "",
   };
   all[item.id] = { ...base, status: "done", at: sent.at, sent };
+  await writeDecisions(all);
+}
+
+// Approving a PR directly on GitHub closes it for the current fingerprint; a new commit brings it back.
+export async function recordPrApproved(item: InboxView, prApproved: PrApproved): Promise<void> {
+  await saveDecision(item.id, { status: "done" });
+  const all = await loadDecisions();
+  const prev = all[item.id];
+  const base: Decision = prev ?? {
+    status: "done",
+    fingerprint: item.fingerprint,
+    at: "",
+    snoozeUntil: "",
+    approvedFor: "",
+    approvedText: "",
+  };
+  all[item.id] = { ...base, status: "done", fingerprint: item.fingerprint, at: prApproved.at, prApproved };
   await writeDecisions(all);
 }

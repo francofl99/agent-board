@@ -26,7 +26,7 @@ import {
 } from "./dispatch.js";
 import { scanFleet } from "./fleet.js";
 import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
-import { findItem, inboxView, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
+import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
 import {
   postedCount,
@@ -44,6 +44,7 @@ import {
   tick,
 } from "./mentions.js";
 import { addNote, loadNotes } from "./notes.js";
+import { approvePr, ghLogin, livePr, prGateOf, prRefOf } from "./pr-review.js";
 import { sendReply, slackConfigured, targetOf } from "./slack.js";
 import { readTranscript } from "./timeline.js";
 import { addGroup, knownGroups, saveUserData } from "./store.js";
@@ -726,11 +727,48 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 403, { error: "only the board can approve" });
       return;
     }
+    const id = decodeURIComponent(approve[1]);
     const body = await readBody(req);
+    const hasText = typeof body.text === "string";
+    const text = hasText ? body.text : "";
     try {
-      const out = await approveThread(decodeURIComponent(approve[1]), typeof body.text === "string" ? body.text : "");
-      if (out.ok) json(res, 200, out);
-      else json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+      const thread = await findThreadByItemId(id);
+      if (thread?.pr !== undefined) {
+        const out = await approveThread(id, hasText ? text : undefined);
+        if (out.ok) {
+          await saveDecision(id, { status: "done" }).catch(() => undefined);
+          json(res, 200, out);
+        } else {
+          json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+        }
+        return;
+      }
+      const item = await findItem(id);
+      if (item === undefined) {
+        json(res, 404, { error: "item not found" });
+        return;
+      }
+      const ref = item.source === "pr" ? prRefOf(item.url) : null;
+      if (ref === null) {
+        json(res, 409, { error: "No se puede aprobar: el item no es un PR de GitHub", reasons: ["no es un PR de GitHub"] });
+        return;
+      }
+      if (item.executed !== null) {
+        json(res, 409, { error: "No se puede aprobar: ya fue aprobado", reasons: ["ya fue aprobado"] });
+        return;
+      }
+      const cfg = (await loadAppConfig()).mentions;
+      const [pr, me] = await Promise.all([livePr(ref), ghLogin()]);
+      const reviewedSha = /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
+      const gate = prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
+      if (!gate.ok) {
+        json(res, 409, { error: `No se puede aprobar: ${gate.reasons.join(", ")}`, reasons: gate.reasons });
+        return;
+      }
+      const comment = hasText ? text.trim() : (item.action?.text ?? "").trim();
+      const url = await approvePr(ref, comment);
+      await recordPrApproved(item, { at: new Date().toISOString(), url, text: comment });
+      json(res, 200, { ok: true, url });
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
     }

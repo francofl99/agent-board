@@ -166,7 +166,7 @@ export function defaultMentionsConfig(): MentionsConfig {
     extraInstructions: "",
     prReviewEnabled: true,
     prRepoOwner: "picallex",
-    prApproveAuthors: ["irastorzatobias", "ValenCardozo", "matiasg99", "federf"],
+    prApproveAuthors: [],
     prReviewSkill: path.join(home, "Projects", "franco-harness", ".agents", "skills", "pr-review", "SKILL.md"),
     prReviewAddDirs: [path.join(home, "Projects", "franco-harness")],
     prMaxLinksPerMessage: 3,
