@@ -1,0 +1,281 @@
+import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { isDismissed } from "./fleet.js";
+import { parseAntigravitySession, parseCodexSession, parseSession } from "./parser.js";
+
+async function withTempFile(name: string, lines: unknown[], fn: (filePath: string) => Promise<void>): Promise<void> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-parser-test-"));
+  const filePath = path.join(dir, name);
+  const content = lines.map((l) => (typeof l === "string" ? l : JSON.stringify(l))).join("\n") + "\n";
+  await fs.writeFile(filePath, content, "utf8");
+  try {
+    await fn(filePath);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+test("parseSession derives lastActivity from real turns and ignores file mtime touches and metadata", async () => {
+  const userTs = "2026-12-16T19:20:00.000Z";
+  const assistantTs = "2026-12-16T19:25:16.151Z";
+  await withTempFile(
+    "claude-idle-touch.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: userTs,
+        cwd: "/tmp/repo",
+        message: { role: "user", content: "Fix the bug" },
+      },
+      {
+        type: "assistant",
+        timestamp: assistantTs,
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Listo, PR abierto." }],
+        },
+      },
+      { type: "system", subtype: "turn_duration", timestamp: "2026-12-16T19:25:16.165Z", durationMs: 5000 },
+      { type: "mode", mode: "auto", sessionId: "claude-idle-touch" },
+      { type: "pr-link", timestamp: "2026-12-17T18:00:00.000Z", prNumber: 37 },
+      { type: "api-request-route", provider: "anthropic" },
+    ],
+    async (filePath) => {
+      // Simulate Claude CLI touching the file ~23h later while idle in tmux.
+      const future = new Date("2026-12-17T18:02:18.460Z");
+      await fs.utimes(filePath, future, future);
+
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s);
+      assert.equal(s.status, "waiting_user");
+      assert.equal(s.lastActivity, assistantTs);
+      assert.equal(isDismissed(s.lastActivity, assistantTs), true);
+      assert.equal(isDismissed(s.lastActivity, "2026-12-16T19:25:16.165Z"), true);
+    }
+  );
+});
+
+test("parseSession ignores idleCompaction summaries and local /compact commands", async () => {
+  const assistantTs = "2026-12-17T16:42:55.601Z";
+  await withTempFile(
+    "claude-idle-compact.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-17T16:40:00.000Z",
+        cwd: "/tmp/repo",
+        message: { role: "user", content: "Revisá los logs" },
+      },
+      {
+        type: "assistant",
+        timestamp: assistantTs,
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Abrí el PR #59." }],
+        },
+      },
+      // Automatic idleCompaction ~55m later
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        timestamp: "2026-12-17T17:37:43.490Z",
+      },
+      {
+        type: "user",
+        isCompactSummary: true,
+        timestamp: "2026-12-17T17:37:43.493Z",
+        message: { role: "user", content: "This session is being continued from a previous conversation..." },
+      },
+      // Local /compact command sequence
+      {
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-12-17T17:54:17.885Z",
+        message: {
+          role: "user",
+          content: "<local-command-caveat>The command below was run directly in Claude Code</local-command-caveat>",
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-17T17:54:17.885Z",
+        message: {
+          role: "user",
+          content: "<command-name>/compact</command-name><command-message>compact</command-message>",
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-17T17:54:55.545Z",
+        message: {
+          role: "user",
+          content: "<local-command-stdout>Compacted (ctrl+o to see full summary)</local-command-stdout>",
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s);
+      assert.equal(s.status, "waiting_user");
+      assert.equal(s.lastActivity, assistantTs);
+      assert.equal(s.lastMessage, "Abrí el PR #59.");
+      assert.equal(isDismissed(s.lastActivity, assistantTs), true);
+    }
+  );
+});
+
+test("parseSession advances lastActivity on real user reply or skill slash command and reopens dismissed session", async () => {
+  const firstDoneTs = "2026-12-17T16:42:55.601Z";
+  const replyTs = "2026-12-17T18:10:00.000Z";
+  await withTempFile(
+    "claude-real-reply.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-17T16:40:00.000Z",
+        message: { role: "user", content: "Hola" },
+      },
+      {
+        type: "assistant",
+        timestamp: firstDoneTs,
+        message: {
+          role: "assistant",
+          stop_reason: "end_turn",
+          content: [{ type: "text", text: "Listo" }],
+        },
+      },
+      {
+        type: "user",
+        timestamp: replyTs,
+        message: {
+          role: "user",
+          content: "<command-message>fix-jira-task</command-message><command-name>/fix-jira-task</command-name>",
+        },
+      },
+      {
+        type: "user",
+        isMeta: true,
+        timestamp: "2026-12-17T18:10:00.050Z",
+        message: { role: "user", content: "Expanded skill prompt body" },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s);
+      assert.equal(s.status, "working");
+      assert.equal(s.lastActivity, replyTs);
+      assert.equal(isDismissed(s.lastActivity, firstDoneTs), false);
+    }
+  );
+});
+
+test("parseSession keeps working status and updates lastActivity on tool_result", async () => {
+  const toolResultTs = "2026-12-17T16:42:50.573Z";
+  await withTempFile(
+    "claude-tool-result.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-17T16:40:00.000Z",
+        message: { role: "user", content: "Run tests" },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-17T16:42:40.831Z",
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [{ type: "tool_use", id: "t1", name: "Bash", input: { command: "npm test" } }],
+        },
+      },
+      {
+        type: "user",
+        timestamp: toolResultTs,
+        toolUseResult: { stdout: "ok" },
+        message: { role: "user", content: [{ type: "tool_result", tool_use_id: "t1", content: "ok" }] },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s);
+      assert.equal(s.status, "working");
+      assert.equal(s.lastActivity, toolResultTs);
+    }
+  );
+});
+
+test("parseCodexSession derives lastActivity from real turns, ignoring later file mtime", async () => {
+  const doneTs = "2026-12-06T15:33:16.350Z";
+  await withTempFile(
+    "codex-session.jsonl",
+    [
+      {
+        type: "session_meta",
+        timestamp: "2026-12-06T15:30:00.000Z",
+        payload: { id: "codex-1", cwd: "/tmp/repo", originator: "codex_cli_rs" },
+      },
+      { type: "event_msg", timestamp: "2026-12-06T15:30:01.000Z", payload: { type: "task_started" } },
+      {
+        type: "response_item",
+        timestamp: "2026-12-06T15:30:01.100Z",
+        payload: { type: "message", role: "user", content: "Fix bug" },
+      },
+      {
+        type: "response_item",
+        timestamp: "2026-12-06T15:33:16.329Z",
+        payload: { type: "message", role: "assistant", content: "Fixed!" },
+      },
+      { type: "event_msg", timestamp: doneTs, payload: { type: "task_complete" } },
+      { type: "event_msg", timestamp: "2026-12-06T18:29:33.856Z", payload: { type: "token_count" } },
+    ],
+    async (filePath) => {
+      const later = new Date("2026-12-06T18:29:33.856Z");
+      await fs.utimes(filePath, later, later);
+
+      const s = await parseCodexSession(filePath);
+      assert.ok(s);
+      assert.equal(s.status, "waiting_user");
+      assert.equal(s.lastActivity, doneTs);
+      assert.equal(isDismissed(s.lastActivity, doneTs), true);
+    }
+  );
+});
+
+test("parseAntigravitySession normalizes created_at and ignores later file mtime", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-agy-test-"));
+  const logsDir = path.join(dir, "conv-123", ".system_generated", "logs");
+  await fs.mkdir(logsDir, { recursive: true });
+  const filePath = path.join(logsDir, "transcript.jsonl");
+  const lines = [
+    {
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      created_at: "2026-12-17T16:40:00Z",
+      content: "<USER_REQUEST>Check this</USER_REQUEST>",
+    },
+    {
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-17T16:43:56Z",
+      content: "Done!",
+    },
+  ];
+  await fs.writeFile(filePath, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+  const later = new Date("2026-12-17T19:00:00.000Z");
+  await fs.utimes(filePath, later, later);
+
+  try {
+    const s = await parseAntigravitySession(filePath);
+    assert.ok(s);
+    assert.equal(s.status, "waiting_user");
+    assert.equal(s.lastActivity, "2026-12-17T16:43:56.000Z");
+    assert.equal(isDismissed(s.lastActivity, "2026-12-17T16:43:56Z"), true);
+    assert.equal(isDismissed("2026-12-17T16:43:56Z", "2026-12-17T16:43:56.500Z"), true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
+});

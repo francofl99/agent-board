@@ -68,6 +68,14 @@ function truncate(s: string, max: number = MAX_LEN): string {
   return clean.length > max ? clean.slice(0, max) + "…" : clean;
 }
 
+function parseIsoMs(raw: unknown): number {
+  if (typeof raw !== "string" || raw === "") return 0;
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+const LOCAL_COMMAND_OUTPUT_RE = /^<local-command-(?:stdout|stderr)>/;
+
 // content can be a string or an array of blocks ({ type, text, ... })
 // "<command-name>/jira-autopilot</command-name><command-args>x</command-args>" -> "/jira-autopilot x".
 export function slashCommandOf(text: string): string {
@@ -112,6 +120,8 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   let cacheWrite = 0;
   let entrypoint = "";
   let startedAt = "";
+  let lastActivityMs = 0;
+  let pendingLocalCommand = false;
   const prs = new Set<string>();
   const pending = new Map<string, PendingWork>();
   const recent: { role: string; text: string }[] = [];
@@ -172,17 +182,34 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
         if (id !== undefined) pending.delete(id);
       }
     } else if (type === "user" || type === "assistant") {
-      const injected = type === "user" && (o.isMeta === true || o.toolUseResult !== undefined);
+      if (o.cwd) cwd = o.cwd;
+      if (o.gitBranch) gitBranch = o.gitBranch;
       for (const b of type === "user" && Array.isArray(o.message?.content) ? o.message.content : []) {
         if (b?.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
         if (pending.get(b.tool_use_id)?.endsWithNotification === false) pending.delete(b.tool_use_id);
       }
+      const text = extractText(o.message?.content);
+      if (type === "user") {
+        // Idle compaction (`isCompactSummary`) and local CLI commands (`/compact`,
+        // `/autocompact`, etc., always preceded by `<local-command-caveat>`) write
+        // synthetic user records without starting a real turn.
+        const trimmed = text.trimStart();
+        const isLocalCaveat = o.isMeta === true && trimmed.startsWith("<local-command-caveat>");
+        const isLocalCommand = pendingLocalCommand && slashCommandOf(text) !== "";
+        const isLocalOutput = LOCAL_COMMAND_OUTPUT_RE.test(trimmed);
+        pendingLocalCommand = isLocalCaveat;
+        if (o.isCompactSummary === true || o.isMeta === true || isLocalCommand || isLocalOutput) {
+          continue;
+        }
+      } else {
+        pendingLocalCommand = false;
+      }
+      const injected = type === "user" && o.toolUseResult !== undefined;
       messageCount++;
-      if (o.cwd) cwd = o.cwd;
-      if (o.gitBranch) gitBranch = o.gitBranch;
       lastRole = type;
       lastStop = type === "assistant" ? o.message?.stop_reason ?? null : null;
-      const text = extractText(o.message?.content);
+      const tsMs = parseIsoMs(o.timestamp);
+      if (tsMs > lastActivityMs) lastActivityMs = tsMs;
       if (type === "user" && firstUserText === "" && text !== "" && !injected && !text.trimStart().startsWith("<")) {
         firstUserText = text;
       }
@@ -202,8 +229,11 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   // A session opened with a bare slash command (/jira-autopilot) has no prompt to name it.
   const title = truncate(customTitle || firstUserText || firstCommand || id);
   const preview = truncate(lastPrompt || lastAssistantText || firstUserText || "");
-  const lastActivity = stat.mtime.toISOString();
-  const active = Date.now() - stat.mtimeMs < ACTIVE_WINDOW_MS;
+  // Derive lastActivity from real conversation turns, not file mtime: idle Claude CLI
+  // processes periodically touch or append metadata to the transcript without new turns.
+  const effectiveActivityMs = lastActivityMs > 0 ? lastActivityMs : stat.mtimeMs;
+  const lastActivity = new Date(effectiveActivityMs).toISOString();
+  const active = Date.now() - effectiveActivityMs < ACTIVE_WINDOW_MS;
 
   return {
     id,
@@ -275,11 +305,16 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
   let originator = "";
   let threadSource = "";
   let startedAt = "";
+  let lastActivityMs = 0;
   let turnsStarted = 0;
   let turnsDone = 0;
   const pending = new Map<string, PendingWork>();
   const prs = new Set<string>();
   const recent: { role: string; text: string }[] = [];
+  const touchActivity = (ts: unknown) => {
+    const ms = parseIsoMs(ts);
+    if (ms > lastActivityMs) lastActivityMs = ms;
+  };
 
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
@@ -306,9 +341,12 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       if (typeof p.thread_source === "string") threadSource = p.thread_source;
     } else if (p.type === "task_started") {
       turnsStarted++;
+      touchActivity(o.timestamp);
     } else if (p.type === "task_complete" || p.type === "turn_aborted") {
       turnsDone++;
+      touchActivity(o.timestamp);
     } else if (p.type === "custom_tool_call" || p.type === "function_call") {
+      touchActivity(o.timestamp);
       // `wait` blocks on a command Codex left running; an `exec` with no output yet is
       // still executing. Both are work the session is waiting on right now.
       const callId = String(p.call_id ?? p.id ?? "");
@@ -322,6 +360,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
         });
       }
     } else if (p.type === "custom_tool_call_output" || p.type === "function_call_output") {
+      touchActivity(o.timestamp);
       pending.delete(String(p.call_id ?? ""));
     } else if (o.type === "response_item" && o.payload?.type === "message") {
       const role = o.payload.role;
@@ -333,6 +372,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       lastRole = role;
       if (role === "user") {
         if (!isNoise(text)) {
+          touchActivity(o.timestamp);
           // A title has to come from a real prompt, not from a wrapper block.
           if (firstUserText === "" && !text.trimStart().startsWith("<")) firstUserText = text;
           lastUserText = text;
@@ -342,6 +382,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
           if (recent.length > 8) recent.shift();
         }
       } else {
+        touchActivity(o.timestamp);
         lastAssistantText = text;
         lastMsgText = text;
         lastMsgRole = role;
@@ -353,6 +394,8 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
 
   const title = truncate(firstUserText || id);
   const preview = truncate(lastUserText || lastAssistantText || firstUserText || "");
+  const effectiveActivityMs = lastActivityMs > 0 ? lastActivityMs : stat.mtimeMs;
+  const lastActivity = new Date(effectiveActivityMs).toISOString();
 
   return {
     id,
@@ -373,14 +416,14 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
     tokensIn,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
-    startedAt: startedAt || stat.mtime.toISOString(),
+    startedAt: startedAt || lastActivity,
     recentMessages: recent,
     scheduledTask: threadSource === "automation" ? "codex-automation" : "",
     syncKey: id,
     messageCount,
-    lastActivity: stat.mtime.toISOString(),
+    lastActivity,
     sizeBytes: stat.size,
-    active: Date.now() - stat.mtimeMs < ACTIVE_WINDOW_MS,
+    active: Date.now() - effectiveActivityMs < ACTIVE_WINDOW_MS,
     filePath,
   };
 }
@@ -435,8 +478,13 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
   let tokensIn = 0;
   let cacheRead = 0;
   let startedAt = "";
+  let lastActivityMs = 0;
   const prs = new Set<string>();
   const recent: { role: string; text: string }[] = [];
+  const touchActivity = (ts: unknown) => {
+    const ms = parseIsoMs(ts);
+    if (ms > lastActivityMs) lastActivityMs = ms;
+  };
 
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
@@ -451,6 +499,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
     const type = o.type;
 
     if (type === "USER_INPUT") {
+      touchActivity(o.created_at);
       const rawContent = typeof o.content === "string" ? o.content : "";
       const modelMatch = rawContent.match(AGY_MODEL_RE);
       if (modelMatch) model = modelMatch[1].trim();
@@ -468,6 +517,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
         if (recent.length > 8) recent.shift();
       }
     } else if (type === "PLANNER_RESPONSE") {
+      touchActivity(o.created_at);
       tokensIn += Number(o.input_tokens ?? 0) || 0;
       cacheRead += Number(o.cache_read_tokens ?? 0) || 0;
       tokensOut += Number(o.output_tokens ?? 0) || 0;
@@ -489,6 +539,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
         if (recent.length > 8) recent.shift();
       }
     } else if (type === "GENERIC") {
+      touchActivity(o.created_at);
       lastStepKind = "tool_result";
     }
   }
@@ -506,7 +557,8 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
   const scheduledTask = firstUserText.match(/<scheduled-task name="([^"]+)"/)?.[1] ?? "";
   const title = truncate(firstUserText || id);
   const preview = truncate(lastAssistantText || lastUserText || firstUserText || "");
-  const lastActivity = stat.mtime.toISOString();
+  const effectiveActivityMs = lastActivityMs > 0 ? lastActivityMs : stat.mtimeMs;
+  const lastActivity = new Date(effectiveActivityMs).toISOString();
 
   return {
     id,
@@ -534,7 +586,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
     messageCount,
     lastActivity,
     sizeBytes: stat.size,
-    active: Date.now() - stat.mtimeMs < ACTIVE_WINDOW_MS,
+    active: Date.now() - effectiveActivityMs < ACTIVE_WINDOW_MS,
     filePath,
   };
 }
