@@ -4,15 +4,13 @@ import readline from "node:readline";
 import os from "node:os";
 import type { Client, RawSession, SessionStatus } from "./types.js";
 import { deriveAntigravityStatus, primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
+import { collectPrUrls } from "./timeline.js";
 
 export const PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
 export const CODEX_DIR = path.join(os.homedir(), ".codex", "sessions");
 export const ANTIGRAVITY_DIR = path.join(os.homedir(), ".gemini", "antigravity");
 const ACTIVE_WINDOW_MS = 10 * 60 * 1000; // session touched < 10 min ago => "active now"
 const MAX_LEN = 140;
-// GitHub PR URLs anywhere in the transcript (tool output, assistant text). The \d+
-// requirement naturally skips the "/pull/new/<branch>" create links.
-const PR_RE = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
 
 // Wrapper blocks Codex injects into the first user turn; not real prompts.
 const NOISE_PREFIXES = ["<environment_context>", "<user_instructions>"];
@@ -121,7 +119,6 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
     if (line.trim() === "") continue;
-    for (const m of line.matchAll(PR_RE)) prs.add(m[0]);
     let o: any;
     try {
       o = JSON.parse(line);
@@ -192,6 +189,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
       if (type === "user" && firstCommand === "" && !injected) firstCommand = slashCommandOf(text);
       if (type === "assistant" && text !== "") lastAssistantText = text;
       if (text !== "") {
+        if (!injected) collectPrUrls(text, prs);
         lastMsgText = text;
         lastMsgRole = type;
         recent.push({ role: type, text: truncate(text, 500) });
@@ -286,7 +284,6 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
     if (line.trim() === "") continue;
-    for (const m of line.matchAll(PR_RE)) prs.add(m[0]);
     let o: any;
     try {
       o = JSON.parse(line);
@@ -331,6 +328,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       if (role !== "user" && role !== "assistant") continue;
       const text = extractText(o.payload.content);
       if (text === "") continue;
+      if (!isNoise(text)) collectPrUrls(text, prs);
       messageCount++;
       lastRole = role;
       if (role === "user") {
@@ -443,7 +441,6 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
     if (line.trim() === "") continue;
-    for (const m of line.matchAll(PR_RE)) prs.add(m[0]);
     let o: any;
     try {
       o = JSON.parse(line);
@@ -462,6 +459,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
       messageCount++;
       lastStepKind = "user";
       if (text !== "") {
+        collectPrUrls(text, prs);
         if (firstUserText === "") firstUserText = text;
         lastUserText = text;
         lastMsgText = text;
@@ -483,6 +481,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
         lastStepKind = "assistant";
       }
       if (text !== "") {
+        collectPrUrls(text, prs);
         lastAssistantText = text;
         lastMsgText = text;
         lastMsgRole = "assistant";

@@ -18,7 +18,23 @@ export interface Transcript {
   prs: string[];
 }
 
-const PR_RE = /https?:\/\/github\.com\/[\w.-]+\/[\w.-]+\/pull\/\d+/g;
+const PR_RE = /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g;
+const DUMMY_OWNERS = new Set(["owner", "org", "user", "example", "foo", "acme", "your-org", "test"]);
+const DUMMY_REPOS = new Set(["repo", "bar", "my-repo", "project", "example"]);
+
+// Extracts real GitHub PR URLs from user/assistant prose, ignoring fenced/inline code
+// snippets and obvious placeholder URLs (e.g. github.com/a/b/pull/1 or owner/repo).
+export function collectPrUrls(text: string, prs: Set<string>): void {
+  if (!text || !text.includes("github.com/")) return;
+  const prose = text.replace(/```[\s\S]*?```/g, " ").replace(/`[^`\n]+`/g, " ");
+  for (const m of prose.matchAll(PR_RE)) {
+    const owner = m[1].toLowerCase();
+    const repo = m[2].toLowerCase();
+    if (owner.length < 2 || repo.length < 2) continue;
+    if (DUMMY_OWNERS.has(owner) || DUMMY_REPOS.has(repo)) continue;
+    prs.add(m[0]);
+  }
+}
 const MAX_EVENTS = 400; // detail panel only ever renders a tail
 // Everything the harness injects into the user turn: skill bodies, hook output,
 // slash-command wrappers, compaction summaries. None of it was typed by anyone.
@@ -154,7 +170,6 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
     if (line.trim() === "") continue;
-    for (const m of line.matchAll(PR_RE)) prs.add(m[0]);
     let o: any;
     try {
       o = JSON.parse(line);
@@ -173,12 +188,17 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
       if (o.type === "user") {
         if (o.isMeta === true || o.isCompactSummary === true || o.toolUseResult !== undefined) continue;
         const t = unwrap(textOf(o.message?.content));
-        if (!isNoise(t)) add("prompt", clean(t, 260), "");
+        if (!isNoise(t)) {
+          collectPrUrls(t, prs);
+          add("prompt", clean(t, 260), "");
+        }
       } else if (o.type === "assistant") {
         const blocks = Array.isArray(o.message?.content) ? o.message.content : [];
         for (const b of blocks) {
           if (b?.type === "text" && !isNoise(unwrap(String(b.text ?? "")))) {
-            add("assistant", cleanMessage(unwrap(String(b.text))), "");
+            const cleaned = cleanMessage(unwrap(String(b.text)));
+            collectPrUrls(cleaned, prs);
+            add("assistant", cleaned, "");
           } else if (b?.type === "tool_use") {
             pushFile(files, b.input);
             const toolName = String(b.name ?? "tool");
@@ -193,7 +213,10 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
         const raw = typeof o.content === "string" ? o.content : "";
         const m = raw.match(AGY_REQUEST_RE);
         const t = (m ? m[1] : raw.replace(AGY_META_BLOCKS_RE, " ")).trim();
-        if (t !== "") add("prompt", clean(t, 260), "");
+        if (t !== "") {
+          collectPrUrls(t, prs);
+          add("prompt", clean(t, 260), "");
+        }
       } else if (o.type === "PLANNER_RESPONSE") {
         const calls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
         for (const tc of calls) {
@@ -204,7 +227,9 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
           add("tool", toolName, antigravityToolMeta(tc.args, files));
         }
         if (typeof o.content === "string" && o.content.trim() !== "") {
-          add("assistant", cleanMessage(o.content), "");
+          const cleaned = cleanMessage(o.content);
+          collectPrUrls(cleaned, prs);
+          add("assistant", cleaned, "");
         }
       }
     } else {
@@ -212,6 +237,7 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
       if (p.type === "message" && (p.role === "user" || p.role === "assistant")) {
         const t = unwrap(textOf(p.content));
         if (!isNoise(t)) {
+          collectPrUrls(t, prs);
           add(
             p.role === "user" ? "prompt" : "assistant",
             p.role === "user" ? clean(t, 260) : cleanMessage(t),
