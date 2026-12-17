@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { gateOf, parsePrReview, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
+import { gateOf, parsePrReview, pollMergeable, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
 
 const cfg = defaultMentionsConfig();
 const HEAD = "189a3b8662aa";
@@ -108,4 +108,34 @@ test("prGateOf applies the strict GitHub gate for routine and note PRs", () => {
     assert.equal(g.ok, false, reason);
     assert.ok(g.reasons.includes(reason), `${reason} not in ${g.reasons.join(", ")}`);
   }
+});
+
+test("pollMergeable retries while GitHub returns UNKNOWN on an open PR", async () => {
+  const replies = [pr({ mergeable: "UNKNOWN" }), pr({ mergeable: "UNKNOWN" }), pr({ mergeable: "MERGEABLE" })];
+  const slept: number[] = [];
+  let calls = 0;
+  const settled = await pollMergeable(
+    async () => replies[calls++],
+    [100, 200, 300],
+    async (ms) => {
+      slept.push(ms);
+    }
+  );
+  assert.equal(settled.mergeable, "MERGEABLE");
+  assert.equal(calls, 3);
+  assert.deepEqual(slept, [100, 200]);
+
+  let closedCalls = 0;
+  const closed = await pollMergeable(
+    async () => {
+      closedCalls++;
+      return pr({ state: "MERGED", mergeable: "UNKNOWN" });
+    },
+    [100, 200],
+    async () => {
+      assert.fail("should not retry merged PRs");
+    }
+  );
+  assert.equal(closed.state, "MERGED");
+  assert.equal(closedCalls, 1);
 });

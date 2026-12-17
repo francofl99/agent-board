@@ -141,7 +141,10 @@ function ghEnv(): NodeJS.ProcessEnv {
   return { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}` };
 }
 
-export async function livePr(ref: PrRef): Promise<LivePr> {
+const MERGEABLE_RETRY_DELAYS_MS = [1000, 1500, 2000];
+const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+async function fetchLivePr(ref: PrRef): Promise<LivePr> {
   const { stdout } = await run(
     "gh",
     [
@@ -158,6 +161,26 @@ export async function livePr(ref: PrRef): Promise<LivePr> {
   return JSON.parse(stdout) as LivePr;
 }
 
+// GitHub computes PullRequest.mergeable lazily: the first query after base/head moves often
+// returns UNKNOWN while GitHub calculates it in the background. Retry briefly so it settles.
+export async function pollMergeable(
+  fetchPr: () => Promise<LivePr>,
+  delaysMs: readonly number[] = MERGEABLE_RETRY_DELAYS_MS,
+  sleep: (ms: number) => Promise<void> = wait
+): Promise<LivePr> {
+  let pr = await fetchPr();
+  for (const ms of delaysMs) {
+    if (pr.state !== "OPEN" || pr.mergeable !== "UNKNOWN") break;
+    await sleep(ms);
+    pr = await fetchPr();
+  }
+  return pr;
+}
+
+export async function livePr(ref: PrRef): Promise<LivePr> {
+  return pollMergeable(() => fetchLivePr(ref));
+}
+
 function liveGateReasons(
   pr: LivePr,
   me: string,
@@ -166,7 +189,9 @@ function liveGateReasons(
   const reasons: string[] = [];
   if (pr.state !== "OPEN") reasons.push(pr.state === "MERGED" ? "ya está mergeado" : "está cerrado");
   if (pr.isDraft) reasons.push("es draft");
-  if (pr.mergeable !== "MERGEABLE") reasons.push(pr.mergeable === "CONFLICTING" ? "tiene conflictos" : "GitHub no confirmó que sea mergeable");
+  if (pr.state === "OPEN" && pr.mergeable !== "MERGEABLE") {
+    reasons.push(pr.mergeable === "CONFLICTING" ? "tiene conflictos" : "GitHub no confirmó que sea mergeable");
+  }
   const checks = pr.statusCheckRollup.map((c) => (c.conclusion || c.state || c.status || "").toUpperCase());
   if (checks.some((c) => c === "" || c === "PENDING" || c === "IN_PROGRESS" || c === "QUEUED" || c === "EXPECTED")) {
     reasons.push("CI en curso");
