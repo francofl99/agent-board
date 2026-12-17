@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { gateOf, parsePrReview, prLinksIn, type PrReview } from "./pr-review.js";
+import { gateOf, parsePrReview, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
 
 const cfg = defaultMentionsConfig();
 const HEAD = "189a3b8662aa";
@@ -39,8 +39,8 @@ test("only PR links of the configured owner count, once each", () => {
   ]);
 });
 
-test("a clean review of an allowed author with green CI can be approved", () => {
-  const g = gateOf(pr(), okReview, HEAD, "francofl99", cfg);
+test("a clean review of any external author with green CI can be approved", () => {
+  const g = gateOf(pr({ author: { login: "monomono2" } }), okReview, HEAD, "francofl99", cfg);
   assert.equal(g.ok, true, g.reasons.join(", "));
 });
 
@@ -50,7 +50,7 @@ test("each failing condition blocks the button with its reason", () => {
     [{ mergeable: "CONFLICTING" }, "tiene conflictos"],
     [{ statusCheckRollup: [{ status: "IN_PROGRESS" }] }, "CI en curso"],
     [{ statusCheckRollup: [{ conclusion: "FAILURE" }] }, "CI en rojo"],
-    [{ author: { login: "someone" } }, "someone no está en la lista de autores"],
+    [{ author: { login: "francofl99" } }, "es tu propio PR"],
     [{ headRefOid: "newsha" }, "hay commits nuevos desde el análisis"],
     [{ state: "MERGED" }, "ya está mergeado"],
     [{ reviews: [{ author: { login: "francofl99" }, state: "APPROVED", commit: { oid: HEAD } }] }, "ya lo aprobaste"],
@@ -73,4 +73,39 @@ test("the model's verdict alone never approves: P0/P1 findings block too", () =>
 test("an unknown verdict is read as not approvable", () => {
   const r = parsePrReview({ ...okReview, verdict: "lgtm" });
   assert.equal(r?.verdict, "comment");
+});
+
+test("prRefOf parses GitHub pull request URLs with or without suffixes", () => {
+  assert.deepEqual(prRefOf("https://github.com/picallex/picallex/pull/32066"), {
+    repo: "picallex/picallex",
+    number: 32066,
+  });
+  assert.deepEqual(prRefOf("https://github.com/picallex/api-picallex/pull/42/files?w=1#diff-1"), {
+    repo: "picallex/api-picallex",
+    number: 42,
+  });
+  assert.equal(prRefOf("https://github.com/picallex/picallex/issues/12"), null);
+  assert.equal(prRefOf("https://slack.com/archives/C1/p1"), null);
+});
+
+test("prGateOf applies the strict GitHub gate for routine and note PRs", () => {
+  const ok = prGateOf(pr({ author: { login: "monomono2" } }), "francofl99", cfg, { reviewedSha: HEAD.slice(0, 8), findings: [] });
+  assert.equal(ok.ok, true, ok.reasons.join(", "));
+
+  const cases: [Record<string, unknown>, { reviewedSha?: string; findings?: { severity: string }[] }, string][] = [
+    [{ isDraft: true }, {}, "es draft"],
+    [{ mergeable: "CONFLICTING" }, {}, "tiene conflictos"],
+    [{ statusCheckRollup: [{ status: "IN_PROGRESS" }] }, {}, "CI en curso"],
+    [{ statusCheckRollup: [{ conclusion: "FAILURE" }] }, {}, "CI en rojo"],
+    [{ author: { login: "francofl99" } }, {}, "es tu propio PR"],
+    [{ state: "CLOSED" }, {}, "está cerrado"],
+    [{ reviews: [{ author: { login: "francofl99" }, state: "APPROVED", commit: { oid: HEAD } }] }, {}, "ya lo aprobaste"],
+    [{ headRefOid: "deadbeef1234" }, { reviewedSha: HEAD.slice(0, 8) }, "hay commits nuevos desde el análisis"],
+    [{}, { findings: [{ severity: "P0", location: "a.ts:1", text: "crit" } as { severity: string }] }, "hay hallazgos P0/P1"],
+  ];
+  for (const [over, opts, reason] of cases) {
+    const g = prGateOf(pr(over), "francofl99", cfg, opts);
+    assert.equal(g.ok, false, reason);
+    assert.ok(g.reasons.includes(reason), `${reason} not in ${g.reasons.join(", ")}`);
+  }
 });

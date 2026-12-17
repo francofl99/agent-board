@@ -91,8 +91,16 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
   const done = item.status === "done";
   const text = draft ?? (item.approved ? item.approvedText : item.action?.text ?? "");
   const sendable = item.canSend && slackReady && item.sent === null && item.status === "pending";
-  const canApprovePr = item.mention?.canApprove === true && item.executed === null && approving !== "done";
-  const reviewedPr = item.source === "pr" && item.mention !== undefined;
+  const canApprovePr =
+    (item.canApprove || item.mention?.canApprove === true) &&
+    item.executed === null &&
+    item.status === "pending" &&
+    approving !== "done";
+  const approvePrimary = item.mention !== undefined ? item.mention.canApprove === true : true;
+  const approveTitle =
+    item.mention !== undefined && item.mention.canApprove !== true && (item.mention.gateReasons?.length ?? 0) > 0
+      ? `Último chequeo: ${item.mention.gateReasons!.join(", ")} (al hacer click vuelve a chequear)`
+      : "Aprueba el PR en GitHub como vos";
 
   const canPost = item.mention?.canPost === true && posting !== "done";
   const post = async () => {
@@ -164,7 +172,12 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           </button>
         )}
         {canApprovePr && (
-          <button className="primary" disabled={approving === "busy"} onClick={approvePr}>
+          <button
+            className={approvePrimary ? "primary" : ""}
+            disabled={approving === "busy"}
+            onClick={approvePr}
+            title={approveTitle}
+          >
             {approving === "busy" ? "Aprobando…" : "Aprobar en GitHub"}
           </button>
         )}
@@ -180,7 +193,7 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           </button>
         )}
         {posting === "done" && <span className="itag ok">postulada</span>}
-        {!reviewedPr && item.group !== "autopilot" && !sendable && item.sent === null && item.action !== null && item.executed === null && (
+        {item.source !== "pr" && item.group !== "autopilot" && !sendable && item.sent === null && item.action !== null && item.executed === null && (
           <button
             className={`primary${item.approved ? " on" : ""}`}
             onClick={() => onDecide(item.approved ? { approve: false } : { approve: true, text })}
@@ -281,7 +294,22 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           <p>{item.sent.text}</p>
         </section>
       )}
-      {!sendable && item.sent === null && item.action !== null && item.executed === null && (
+      {canApprovePr && (
+        <label className="isub iprop">
+          <span className="ilabel">
+            <span>{item.action?.label ?? "Aprobar"}</span>
+            <span className="dim">{item.action?.target ?? "GitHub · review APPROVE"}</span>
+          </span>
+          <textarea
+            rows={3}
+            value={text}
+            placeholder="Comentario opcional de la review (vacío aprueba sin comentario)…"
+            disabled={approving === "busy"}
+            onChange={(e) => onDraft(e.target.value)}
+          />
+        </label>
+      )}
+      {!sendable && !canApprovePr && item.sent === null && item.action !== null && item.executed === null && (
         <label className="isub iprop">
           <span className="ilabel">
             <span>{item.action.label}</span>
@@ -292,6 +320,10 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
       )}
       {sendable ? (
         <p className="inote">Se envía como vos, al confirmar, y el item queda como tratado.</p>
+      ) : canApprovePr ? (
+        <p className="inote">
+          Aprueba en GitHub como vos. Antes valida contra GitHub que esté abierto, sin conflictos y con CI verde.
+        </p>
       ) : item.canSend && !slackReady && item.sent === null ? (
         <p className="inote">Para responder desde acá, configurá el token de Slack (ver README).</p>
       ) : (
@@ -470,7 +502,7 @@ export function Inbox({ data, error, onDecide, onSend, active = true, compact = 
   };
 
   const approve = (item: InboxItem) => {
-    if (item.action === null || item.executed !== null) return;
+    if (item.source === "pr" || item.action === null || item.executed !== null) return;
     decide(item, item.approved ? { approve: false } : { approve: true, text: drafts[item.id] ?? item.action.text });
   };
 

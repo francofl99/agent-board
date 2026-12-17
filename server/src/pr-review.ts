@@ -32,6 +32,13 @@ export interface PrGate {
 }
 
 const PR_LINK = /https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
+const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/i;
+
+export function prRefOf(url: string): PrRef | null {
+  const m = url.trim().match(PR_URL);
+  if (m === null) return null;
+  return { repo: `${m[1]}/${m[2]}`, number: Number(m[3]) };
+}
 
 export function prLinksIn(text: string, owner: string): PrRef[] {
   const out = new Map<string, PrRef>();
@@ -151,15 +158,12 @@ export async function livePr(ref: PrRef): Promise<LivePr> {
   return JSON.parse(stdout) as LivePr;
 }
 
-export function gateOf(
+function liveGateReasons(
   pr: LivePr,
-  review: PrReview | null,
-  reviewedSha: string,
   me: string,
-  cfg: MentionsConfig
-): PrGate {
+  opts: { reviewedSha?: string; findings?: { severity: string }[] } = {}
+): string[] {
   const reasons: string[] = [];
-  const authors = cfg.prApproveAuthors.map((a) => a.toLowerCase());
   if (pr.state !== "OPEN") reasons.push(pr.state === "MERGED" ? "ya está mergeado" : "está cerrado");
   if (pr.isDraft) reasons.push("es draft");
   if (pr.mergeable !== "MERGEABLE") reasons.push(pr.mergeable === "CONFLICTING" ? "tiene conflictos" : "GitHub no confirmó que sea mergeable");
@@ -169,15 +173,46 @@ export function gateOf(
   } else if (checks.some((c) => !GOOD_CHECKS.has(c))) {
     reasons.push("CI en rojo");
   }
-  if (!authors.includes(pr.author.login.toLowerCase())) reasons.push(`${pr.author.login} no está en la lista de autores`);
-  if (review === null) reasons.push("sin análisis");
-  else {
-    if (review.verdict !== "approve") reasons.push(review.verdict === "request_changes" ? "la review pide cambios" : "la review deja comentarios");
-    if (review.findings.some(blocking)) reasons.push("hay hallazgos P0/P1");
+  if (me !== "" && pr.author.login.toLowerCase() === me.toLowerCase()) reasons.push("es tu propio PR");
+  if (opts.findings?.some(blocking)) reasons.push("hay hallazgos P0/P1");
+  const sha = opts.reviewedSha?.trim() ?? "";
+  if (sha !== "" && !pr.headRefOid.toLowerCase().startsWith(sha.toLowerCase())) {
+    reasons.push("hay commits nuevos desde el análisis");
   }
-  if (reviewedSha !== "" && pr.headRefOid !== reviewedSha) reasons.push("hay commits nuevos desde el análisis");
   const mine = pr.reviews.filter((r) => r.author.login.toLowerCase() === me.toLowerCase());
   if (mine.some((r) => r.state === "APPROVED" && r.commit?.oid === pr.headRefOid)) reasons.push("ya lo aprobaste");
+  return reasons;
+}
+
+export function prGateOf(
+  pr: LivePr,
+  me: string,
+  _cfg: MentionsConfig,
+  opts: { reviewedSha?: string; findings?: { severity: string }[] } = {}
+): PrGate {
+  const reasons = liveGateReasons(pr, me, opts);
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    checkedAt: new Date().toISOString(),
+    headSha: pr.headRefOid,
+    author: pr.author.login,
+    state: pr.state,
+  };
+}
+
+export function gateOf(
+  pr: LivePr,
+  review: PrReview | null,
+  reviewedSha: string,
+  me: string,
+  _cfg: MentionsConfig
+): PrGate {
+  const reasons = liveGateReasons(pr, me, { reviewedSha, findings: review?.findings });
+  if (review === null) reasons.push("sin análisis");
+  else if (review.verdict !== "approve") {
+    reasons.push(review.verdict === "request_changes" ? "la review pide cambios" : "la review deja comentarios");
+  }
   return {
     ok: reasons.length === 0,
     reasons,
@@ -194,7 +229,10 @@ export async function ghLogin(): Promise<string> {
 }
 
 export async function approvePr(ref: PrRef, body: string): Promise<string> {
-  await run("gh", ["pr", "review", String(ref.number), "-R", ref.repo, "--approve", "--body", body], {
+  const trimmed = body.trim();
+  const args = ["pr", "review", String(ref.number), "-R", ref.repo, "--approve"];
+  if (trimmed !== "") args.push("--body", trimmed);
+  await run("gh", args, {
     env: ghEnv(),
     timeout: 30_000,
   });
