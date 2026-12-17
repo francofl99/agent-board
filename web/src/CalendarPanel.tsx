@@ -199,16 +199,18 @@ export function CalendarPanel() {
   if (status === null) return null;
 
   return (
-    <div>
-      <h2 className="gcal-title">
-        <span>Google Calendar (Meets)</span>
-        <span className={`gcal-badge${status.connected ? " ok" : ""}`}>
-          {status.syncing ? "Sincronizando…" : status.connected ? "Conectado" : "Sin conectar"}
-        </span>
-      </h2>
-      <div className="sub">
-        Suma automáticamente al tracker de Tiempos las reuniones aceptadas con link de videollamada ya cursadas
-        (excluye recordatorios, bloques sin invitados y eventos de todo el día). Acceso de sólo lectura.
+    <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
+      <div className="set-card-head">
+        <h3 className="gcal-title">
+          <span>Google Calendar (Meets)</span>
+          <span className={`gcal-badge${status.connected ? " ok" : ""}`}>
+            {status.syncing ? "Sincronizando…" : status.connected ? "Conectado" : "Sin conectar"}
+          </span>
+        </h3>
+        <p>
+          Suma automáticamente al tracker de Tiempos las reuniones aceptadas con link de videollamada ya cursadas
+          (excluye recordatorios, bloques sin invitados y eventos de todo el día). Acceso de sólo lectura.
+        </p>
       </div>
 
       {status.connected && (
