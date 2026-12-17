@@ -123,7 +123,7 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
     const proc = live.get(raw.id) ?? null;
     const idx = codexIndex.get(raw.id);
     const ud = userDataFor(userData, raw.id);
-    const dismissed = ud.dismissedAt !== "" && raw.lastActivity <= ud.dismissedAt;
+    const dismissed = isDismissed(raw.lastActivity, ud.dismissedAt);
 
     let title = raw.title;
     let status = raw.status;
@@ -220,6 +220,14 @@ function antigravityAlive(id: string, state: AntigravityState): boolean {
   const summary = state.summaries.get(id);
   if (summary && (summary.killed || summary.archived)) return false;
   return true;
+}
+
+export function isDismissed(lastActivity: string, dismissedAt: string): boolean {
+  if (dismissedAt === "") return false;
+  const lastMs = Date.parse(lastActivity);
+  const disMs = Date.parse(dismissedAt);
+  if (Number.isFinite(lastMs) && Number.isFinite(disMs)) return lastMs <= disMs;
+  return lastActivity <= dismissedAt;
 }
 
 // A session nobody is running is "ended", whatever its last turn looked like.
