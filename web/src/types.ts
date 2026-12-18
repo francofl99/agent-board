@@ -55,6 +55,32 @@ export interface Session {
   dismissed: boolean;
   dismissedAt: string;
   tmuxSession?: string;
+  hostId?: string;
+  hostName?: string;
+  sshHost?: string;
+}
+
+export interface RemoteHostStatus {
+  id: string;
+  name: string;
+  url: string;
+  sshHost: string;
+  enabled: boolean;
+  online: boolean;
+  sessionCount: number;
+  error?: string;
+  lastOkAt?: string;
+}
+
+export interface RemoteHostItem {
+  id: string;
+  name: string;
+  url: string;
+  token: string;
+  hasToken: boolean;
+  sshHost: string;
+  enabled: boolean;
+  status: RemoteHostStatus;
 }
 
 export interface FleetResponse {
@@ -63,6 +89,7 @@ export interface FleetResponse {
   paths: { path: string; found: number }[];
   groups: string[];
   dispatches?: DispatchRecord[];
+  remotes?: RemoteHostStatus[];
   refreshMs: number;
 }
 
@@ -198,6 +225,8 @@ export interface TimeEntry {
   hidden: boolean;
   live: boolean;
   costUsd: number;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface TimeSessionSummary {
@@ -220,6 +249,8 @@ export interface TimeSessionSummary {
   hidden: boolean;
   live: boolean;
   entries: TimeEntry[];
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface DailyBucket {
@@ -318,6 +349,7 @@ export interface TimeReport {
     cachedFiles: number;
     scannedAt: string;
     calendar: CalendarTimeSummary;
+    remotes?: RemoteHostStatus[];
   };
 }
 
@@ -504,12 +536,26 @@ export interface DispatchRecord {
   alive?: boolean;
   tmuxState?: TmuxDispatchState;
   paneSnippet?: string;
+  hostId?: string;
+  hostName?: string;
+}
+
+export interface DispatchHostOptions {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  error?: string;
+  tmuxAvailable: boolean;
+  providers: DispatchProviderInfo[];
+  recent: DispatchRecord[];
 }
 
 export interface DispatchOptionsResponse {
   providers: DispatchProviderInfo[];
   tmuxAvailable: boolean;
   recent: DispatchRecord[];
+  hosts?: DispatchHostOptions[];
 }
 
 export interface MobileSetupInfo {

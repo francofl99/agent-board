@@ -45,6 +45,14 @@ export interface ProjectGroup {
 
 export const projectOf = (s: Session) => projectName(s.projectPath, s.projectSlug);
 
+// Encoded remote tmux ids look like "remote:<hostId>:<tmuxName>". Strip the prefix for display.
+export function displayTmuxName(tmuxSession: string): string {
+  if (!tmuxSession.startsWith("remote:")) return tmuxSession;
+  const rest = tmuxSession.slice("remote:".length);
+  const idx = rest.indexOf(":");
+  return idx > 0 ? rest.slice(idx + 1) : tmuxSession;
+}
+
 // Projects with someone waiting lead, longest wait first; the rest follow by size.
 export function groupByProject({ waiting, working }: Groups): ProjectGroup[] {
   const byName = new Map<string, ProjectGroup>();

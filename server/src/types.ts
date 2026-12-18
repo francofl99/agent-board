@@ -74,4 +74,8 @@ export interface FleetSession extends RawSession {
   notes: string;
   dismissed: boolean; // you closed it while it was waiting; cleared by new activity
   dismissedAt: string;
+  tmuxSession?: string;
+  hostId?: string; // omitted for local sessions; set to remote.id for federated sessions
+  hostName?: string; // display label of the remote host (e.g. "pop-os")
+  sshHost?: string; // SSH target if configured on the remote (e.g. "user@pop-os")
 }

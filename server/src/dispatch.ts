@@ -83,12 +83,26 @@ export interface DispatchRecord {
   tmuxState?: TmuxDispatchState;
   paneSnippet?: string;
   interactivePrompt?: TmuxInteractivePrompt | null;
+  hostId?: string;
+  hostName?: string;
+}
+
+export interface DispatchHostOptions {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  error?: string;
+  tmuxAvailable: boolean;
+  providers: DispatchProviderInfo[];
+  recent: DispatchRecord[];
 }
 
 export interface DispatchOptionsResponse {
   providers: DispatchProviderInfo[];
   tmuxAvailable: boolean;
   recent: DispatchRecord[];
+  hosts?: DispatchHostOptions[];
 }
 
 export interface DispatchAttachmentInput {
@@ -400,10 +414,36 @@ async function activeTmuxSessions(tmuxBin: string | null): Promise<Set<string>> 
   );
 }
 
+async function activeTmuxPanes(tmuxBin: string | null): Promise<Set<string>> {
+  if (!tmuxBin) return new Set();
+  const { stdout } = await run(tmuxBin, [
+    "list-panes",
+    "-a",
+    "-F",
+    "#{session_name}:#{window_index}.#{pane_index}",
+  ]).catch(() => ({ stdout: "" }));
+  return new Set(
+    stdout
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean)
+  );
+}
+
+async function tmuxTargetExists(tmuxBin: string | null, target: string): Promise<boolean> {
+  if (!tmuxBin) return false;
+  if (target.includes(":")) {
+    return (await activeTmuxPanes(tmuxBin)).has(target);
+  }
+  return (await activeTmuxSessions(tmuxBin)).has(target);
+}
+
 const TRUST_PROMPT_RE =
   /Quick safety check|Yes, I trust this folder|Yes, add it|No, start without it|Do you trust the contents of this directory|trust this directory/i;
 const FINISHED_RE = /\[agent-board\] Sesión finalizada/;
 const SAFE_TMUX_NAME_RE = /^ab-[a-z0-9-]+$/;
+// Accepts either a dispatch session name ("ab-...") or any tmux pane target ("3:0.0", "work:1.2").
+export const SAFE_TMUX_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::\d+\.\d+)?$/;
 const DIVIDER_RE = /^\s*[─━═]{20,}\s*$/;
 const PROMPT_FOOTER_RE =
   /to navigate|enter to select|enter to confirm|esc to cancel|space to toggle|tab to|to submit/i;
@@ -662,11 +702,22 @@ export async function listLiveDispatches(cfg: AppConfig): Promise<DispatchRecord
   return recent.filter((r) => r.alive);
 }
 
+export function buildTmuxAttachCommand(tmuxBin: string, target: string): string {
+  const colon = target.indexOf(":");
+  if (colon === -1) {
+    return `${shQuote(tmuxBin)} attach -t ${shQuote(target)}`;
+  }
+  const sess = target.slice(0, colon);
+  const dot = target.indexOf(".", colon);
+  const win = dot === -1 ? target : target.slice(0, dot);
+  return `${shQuote(tmuxBin)} select-window -t ${shQuote(win)} \\; select-pane -t ${shQuote(target)} \\; attach -t ${shQuote(sess)}`;
+}
+
 export async function attachTmuxDispatch(
   cfg: AppConfig,
   tmuxSession: string
 ): Promise<{ app: "iTerm" | "Terminal"; tmuxSession: string }> {
-  if (!SAFE_TMUX_NAME_RE.test(tmuxSession)) {
+  if (!SAFE_TMUX_TARGET_RE.test(tmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
@@ -675,9 +726,10 @@ export async function attachTmuxDispatch(
     "/usr/bin/tmux",
   ]);
   if (!tmuxBin) throw new Error("tmux no disponible");
-  const alive = await activeTmuxSessions(tmuxBin);
-  if (!alive.has(tmuxSession)) throw new Error(`La sesión ${tmuxSession} ya no está activa`);
-  const app = await openTerminalTab(os.homedir(), `${shQuote(tmuxBin)} attach -t ${shQuote(tmuxSession)}`);
+  if (!(await tmuxTargetExists(tmuxBin, tmuxSession))) {
+    throw new Error(`La sesión ${tmuxSession} ya no está activa`);
+  }
+  const app = await openTerminalTab(os.homedir(), buildTmuxAttachCommand(tmuxBin, tmuxSession));
   return { app, tmuxSession };
 }
 
@@ -694,66 +746,155 @@ export async function killTmuxDispatch(cfg: AppConfig, tmuxSession: string): Pro
   await run(tmuxBin, ["kill-session", "-t", tmuxSession]);
 }
 
-async function tmuxDescendantPids(tmuxBin: string): Promise<Map<string, Set<number>>> {
+interface DiscoveredTmuxPane {
+  target: string; // "session:window.pane"
+  session: string;
+  provider: DispatchProvider;
+  cwd: string;
+  pids: Set<number>;
+}
+
+const AGY_CMD_RE = /(?:^|\/)agy(?:\s|$)/;
+const AGY_BG_RE = /(?:^|\/)agy\s+(?:server|mic-serve|--hub)\b/;
+const CLAUDE_CMD_RE = /(?:^|\/)claude(?:\s|$)/;
+const CODEX_CMD_RE = /(?:^|\/)codex(?:\s|$)/;
+
+function detectProviderFromCmd(cmd: string): DispatchProvider | null {
+  const clean = cmd.trim();
+  if (!clean) return null;
+  if (AGY_CMD_RE.test(clean) && !AGY_BG_RE.test(clean)) return "antigravity";
+  if (CLAUDE_CMD_RE.test(clean)) return "claude";
+  if (CODEX_CMD_RE.test(clean)) return "codex";
+  return null;
+}
+
+async function scanTmuxPanesAndProcesses(tmuxBin: string): Promise<{
+  dispatchPids: Map<string, Set<number>>;
+  agentPanes: DiscoveredTmuxPane[];
+}> {
   const [panesOut, psOut] = await Promise.all([
-    run(tmuxBin, ["list-panes", "-a", "-F", "#{session_name}|#{pane_pid}"]).then(
+    run(tmuxBin, [
+      "list-panes",
+      "-a",
+      "-F",
+      "#{session_name}|#{window_index}|#{pane_index}|#{pane_pid}|#{pane_current_path}|#{pane_current_command}",
+    ]).then(
       (r) => r.stdout,
       () => ""
     ),
-    run("ps", ["-eo", "pid=,ppid="]).then(
+    run("ps", ["-eo", "pid=,ppid=,args="]).then(
       (r) => r.stdout,
       () => ""
     ),
   ]);
 
-  const roots = new Map<string, number[]>();
-  for (const line of panesOut.split("\n")) {
-    const [sess, pidStr] = line.trim().split("|");
-    if (!sess || !SAFE_TMUX_NAME_RE.test(sess)) continue;
-    const pid = Number(pidStr);
-    if (!Number.isInteger(pid) || pid <= 0) continue;
-    const list = roots.get(sess) ?? [];
-    list.push(pid);
-    roots.set(sess, list);
+  interface RawPane {
+    session: string;
+    target: string;
+    panePid: number;
+    cwd: string;
+    currentCmd: string;
   }
-  if (roots.size === 0) return new Map();
+
+  const rawPanes: RawPane[] = [];
+  for (const line of panesOut.split("\n")) {
+    const parts = line.trim().split("|");
+    if (parts.length < 6) continue;
+    const [session, win, pane, pidStr, cwd, ...cmdParts] = parts;
+    const panePid = Number(pidStr);
+    if (!session || !Number.isInteger(panePid) || panePid <= 0) continue;
+    const target = `${session}:${win}.${pane}`;
+    rawPanes.push({
+      session,
+      target,
+      panePid,
+      cwd: cwd.replace(/\/+$/, "") || "/",
+      currentCmd: cmdParts.join("|").trim(),
+    });
+  }
+  if (rawPanes.length === 0) return { dispatchPids: new Map(), agentPanes: [] };
 
   const children = new Map<number, number[]>();
+  const argsByPid = new Map<number, string>();
   for (const line of psOut.split("\n")) {
-    const parts = line.trim().split(/\s+/);
-    if (parts.length < 2) continue;
-    const pid = Number(parts[0]);
-    const ppid = Number(parts[1]);
+    const m = line.trim().match(/^(\d+)\s+(\d+)\s+(.*)$/);
+    if (!m) continue;
+    const pid = Number(m[1]);
+    const ppid = Number(m[2]);
     if (!Number.isInteger(pid) || !Number.isInteger(ppid)) continue;
+    argsByPid.set(pid, m[3].trim());
     const list = children.get(ppid) ?? [];
     list.push(pid);
     children.set(ppid, list);
   }
 
-  const out = new Map<string, Set<number>>();
-  for (const [sess, rootPids] of roots.entries()) {
+  const collectTree = (rootPid: number): Set<number> => {
     const set = new Set<number>();
-    const queue = [...rootPids];
+    const queue = [rootPid];
     while (queue.length > 0) {
       const cur = queue.pop()!;
       if (set.has(cur)) continue;
       set.add(cur);
       for (const ch of children.get(cur) ?? []) queue.push(ch);
     }
-    out.set(sess, set);
+    return set;
+  };
+
+  const dispatchPids = new Map<string, Set<number>>();
+  const agentPanes: DiscoveredTmuxPane[] = [];
+
+  for (const p of rawPanes) {
+    const tree = collectTree(p.panePid);
+    if (SAFE_TMUX_NAME_RE.test(p.session)) {
+      const existing = dispatchPids.get(p.session) ?? new Set<number>();
+      for (const pid of tree) existing.add(pid);
+      dispatchPids.set(p.session, existing);
+      continue;
+    }
+    if (!SAFE_TMUX_TARGET_RE.test(p.target)) continue;
+
+    let provider = detectProviderFromCmd(p.currentCmd);
+    if (!provider) {
+      for (const pid of tree) {
+        const detected = detectProviderFromCmd(argsByPid.get(pid) ?? "");
+        if (detected) {
+          provider = detected;
+          break;
+        }
+      }
+    }
+    if (!provider) continue;
+    agentPanes.push({
+      target: p.target,
+      session: p.session,
+      provider,
+      cwd: p.cwd,
+      pids: tree,
+    });
   }
-  return out;
+
+  return { dispatchPids, agentPanes };
+}
+
+export interface MatchedTmuxInfo {
+  tmuxSession: string;
+  interactivePrompt: TmuxInteractivePrompt | null;
 }
 
 export async function matchSessionsToTmux(
   cfg: AppConfig,
-  sessions: { id: string; provider: string; pid: number | null; projectPath: string | null; startedAt: string; liveStatus: string }[],
+  sessions: {
+    id: string;
+    provider: string;
+    pid: number | null;
+    projectPath: string | null;
+    startedAt: string;
+    lastActivity?: string;
+    liveStatus: string;
+  }[],
   liveDispatches: DispatchRecord[]
-): Promise<Map<string, string>> {
-  const result = new Map<string, string>();
-  const runningDispatches = liveDispatches.filter((d) => d.alive && d.tmuxState === "running");
-  if (runningDispatches.length === 0) return result;
-
+): Promise<Map<string, MatchedTmuxInfo>> {
+  const result = new Map<string, MatchedTmuxInfo>();
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
     "/opt/homebrew/bin/tmux",
     "/usr/local/bin/tmux",
@@ -761,50 +902,121 @@ export async function matchSessionsToTmux(
   ]);
   if (!tmuxBin) return result;
 
-  const pidsByTmux = await tmuxDescendantPids(tmuxBin);
+  const runningDispatches = liveDispatches.filter((d) => d.alive && d.tmuxState === "running");
+  const { dispatchPids, agentPanes } = await scanTmuxPanesAndProcesses(tmuxBin);
   const runningByTmux = new Map(runningDispatches.map((d) => [d.tmuxSession, d]));
   const claimedTmux = new Set<string>();
 
-  // Pass 1: exact PID match (Claude CLI registers its live PID).
-  for (const s of sessions) {
-    if (s.pid === null) continue;
-    for (const [tmuxSession, pids] of pidsByTmux.entries()) {
-      if (!runningByTmux.has(tmuxSession)) continue;
-      if (pids.has(s.pid)) {
-        result.set(s.id, tmuxSession);
-        claimedTmux.add(tmuxSession);
-        break;
+  // --- Dispatches launched by Agent Board (ab-*) ---
+  if (runningDispatches.length > 0) {
+    // Pass 1: exact PID match (Claude CLI registers its live PID).
+    for (const s of sessions) {
+      if (s.pid === null) continue;
+      for (const [tmuxSession, pids] of dispatchPids.entries()) {
+        const d = runningByTmux.get(tmuxSession);
+        if (!d) continue;
+        if (pids.has(s.pid)) {
+          result.set(s.id, { tmuxSession, interactivePrompt: d.interactivePrompt ?? null });
+          claimedTmux.add(tmuxSession);
+          break;
+        }
+      }
+    }
+
+    // Pass 2: fallback for providers without PID registry (Codex, Antigravity)
+    // matching provider + cwd (or subpath) + launch window.
+    for (const s of sessions) {
+      if (result.has(s.id)) continue;
+      if (s.liveStatus !== "working" && s.liveStatus !== "waiting_input") continue;
+      const sStart = Date.parse(s.startedAt);
+      if (!Number.isFinite(sStart)) continue;
+
+      let best: { d: DispatchRecord; delta: number } | null = null;
+      for (const d of runningDispatches) {
+        if (claimedTmux.has(d.tmuxSession)) continue;
+        if (d.provider !== s.provider) continue;
+        const pathMatches =
+          s.projectPath !== null &&
+          (s.projectPath === d.cwd || s.projectPath.startsWith(d.cwd + "/"));
+        if (!pathMatches) continue;
+        const dStart = Date.parse(d.at);
+        if (!Number.isFinite(dStart)) continue;
+        const diff = sStart - dStart;
+        if (diff < -60_000 || diff > 30 * 60_000) continue;
+        const delta = Math.abs(diff);
+        if (best === null || delta < best.delta) best = { d, delta };
+      }
+      if (best !== null) {
+        result.set(s.id, {
+          tmuxSession: best.d.tmuxSession,
+          interactivePrompt: best.d.interactivePrompt ?? null,
+        });
+        claimedTmux.add(best.d.tmuxSession);
       }
     }
   }
 
-  // Pass 2: fallback for providers without PID registry (Codex, Antigravity)
-  // matching provider + cwd (or subpath) + launch window.
-  for (const s of sessions) {
-    if (result.has(s.id)) continue;
-    if (s.liveStatus !== "working" && s.liveStatus !== "waiting_input") continue;
-    const sStart = Date.parse(s.startedAt);
-    if (!Number.isFinite(sStart)) continue;
+  // --- Manually started agent CLIs inside any user tmux pane (e.g. "3:0.0") ---
+  if (agentPanes.length > 0) {
+    const claimedPanes = new Set<string>();
+    const pendingInspect: { sessionId: string; target: string }[] = [];
 
-    let best: { tmux: string; delta: number } | null = null;
-    for (const d of runningDispatches) {
-      if (claimedTmux.has(d.tmuxSession)) continue;
-      if (d.provider !== s.provider) continue;
-      const pathMatches =
-        s.projectPath !== null &&
-        (s.projectPath === d.cwd || s.projectPath.startsWith(d.cwd + "/"));
-      if (!pathMatches) continue;
-      const dStart = Date.parse(d.at);
-      if (!Number.isFinite(dStart)) continue;
-      const diff = sStart - dStart;
-      // Session should start near dispatch time (up to 30m later if trust dialog delayed it).
-      if (diff < -60_000 || diff > 30 * 60_000) continue;
-      const delta = Math.abs(diff);
-      if (best === null || delta < best.delta) best = { tmux: d.tmuxSession, delta };
+    // Pass 1: exact PID match for providers with live PID registry (Claude).
+    for (const s of sessions) {
+      if (result.has(s.id) || s.pid === null) continue;
+      for (const pane of agentPanes) {
+        if (claimedPanes.has(pane.target)) continue;
+        if (pane.pids.has(s.pid)) {
+          claimedPanes.add(pane.target);
+          pendingInspect.push({ sessionId: s.id, target: pane.target });
+          break;
+        }
+      }
     }
-    if (best !== null) {
-      result.set(s.id, best.tmux);
-      claimedTmux.add(best.tmux);
+
+    // Pass 2: provider + cwd match for live sessions (working first, then most recent).
+    const liveCandidates = sessions
+      .filter((s) => !result.has(s.id) && (s.liveStatus === "working" || s.liveStatus === "waiting_input"))
+      .sort((a, b) => {
+        const wa = a.liveStatus === "working" ? 0 : 1;
+        const wb = b.liveStatus === "working" ? 0 : 1;
+        if (wa !== wb) return wa - wb;
+        return (b.lastActivity ?? b.startedAt).localeCompare(a.lastActivity ?? a.startedAt);
+      });
+
+    for (const s of liveCandidates) {
+      if (s.projectPath === null) continue;
+      const sPath = s.projectPath.replace(/\/+$/, "") || "/";
+      const exact = agentPanes.find(
+        (p) => !claimedPanes.has(p.target) && p.provider === s.provider && p.cwd === sPath
+      );
+      const nested =
+        exact ??
+        agentPanes.find(
+          (p) =>
+            !claimedPanes.has(p.target) &&
+            p.provider === s.provider &&
+            (sPath.startsWith(p.cwd + "/") || p.cwd.startsWith(sPath + "/"))
+        );
+      if (nested) {
+        claimedPanes.add(nested.target);
+        pendingInspect.push({ sessionId: s.id, target: nested.target });
+      }
+    }
+
+    if (pendingInspect.length > 0) {
+      const inspected = await Promise.all(
+        pendingInspect.map(async (item) => ({
+          ...item,
+          info: await inspectTmuxPane(tmuxBin, item.target),
+        }))
+      );
+      for (const item of inspected) {
+        result.set(item.sessionId, {
+          tmuxSession: item.target,
+          interactivePrompt: item.info.interactivePrompt,
+        });
+      }
     }
   }
 
@@ -818,7 +1030,7 @@ export async function replyToTmuxDispatch(
   tmuxSession: string,
   text: string
 ): Promise<{ tmuxSession: string; sentAt: string }> {
-  if (!SAFE_TMUX_NAME_RE.test(tmuxSession)) {
+  if (!SAFE_TMUX_TARGET_RE.test(tmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
   const cleanText = text.trim();
@@ -832,8 +1044,7 @@ export async function replyToTmuxDispatch(
   ]);
   if (!tmuxBin) throw new Error("tmux no disponible");
 
-  const alive = await activeTmuxSessions(tmuxBin);
-  if (!alive.has(tmuxSession)) {
+  if (!(await tmuxTargetExists(tmuxBin, tmuxSession))) {
     throw new Error(`La sesión ${tmuxSession} ya no está activa`);
   }
 
@@ -871,7 +1082,7 @@ export async function respondToTmuxTrust(
   tmuxSession: string,
   allow: boolean
 ): Promise<{ tmuxSession: string; action: "trusted" | "cancelled"; tmuxState: TmuxDispatchState }> {
-  if (!SAFE_TMUX_NAME_RE.test(tmuxSession)) {
+  if (!SAFE_TMUX_TARGET_RE.test(tmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
@@ -881,8 +1092,7 @@ export async function respondToTmuxTrust(
   ]);
   if (!tmuxBin) throw new Error("tmux no disponible");
 
-  const alive = await activeTmuxSessions(tmuxBin);
-  if (!alive.has(tmuxSession)) {
+  if (!(await tmuxTargetExists(tmuxBin, tmuxSession))) {
     throw new Error(`La sesión ${tmuxSession} ya no está activa`);
   }
 
@@ -959,7 +1169,7 @@ export async function answerTmuxPrompt(
   tmuxSession: string,
   input: AnswerTmuxPromptInput
 ): Promise<{ tmuxSession: string; answeredAt: string; nextPrompt: TmuxInteractivePrompt | null }> {
-  if (!SAFE_TMUX_NAME_RE.test(tmuxSession)) {
+  if (!SAFE_TMUX_TARGET_RE.test(tmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
@@ -969,8 +1179,7 @@ export async function answerTmuxPrompt(
   ]);
   if (!tmuxBin) throw new Error("tmux no disponible");
 
-  const alive = await activeTmuxSessions(tmuxBin);
-  if (!alive.has(tmuxSession)) {
+  if (!(await tmuxTargetExists(tmuxBin, tmuxSession))) {
     throw new Error(`La sesión ${tmuxSession} ya no está activa`);
   }
 
@@ -1083,29 +1292,112 @@ export async function answerTmuxPrompt(
   };
 }
 
+async function discoverProjectWorkspaces(): Promise<{ dir: string; name: string; mtimeMs: number }[]> {
+  const roots = [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "projects")];
+  const found = new Map<string, { dir: string; name: string; mtimeMs: number }>();
+
+  async function inspect(dir: string, depth: number): Promise<void> {
+    if (depth > 2) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
+      const full = path.join(dir, e.name);
+      const gitStat = await fs.stat(path.join(full, ".git")).catch(() => null);
+      if (gitStat) {
+        const st = await fs.stat(full).catch(() => null);
+        if (!found.has(full)) {
+          found.set(full, { dir: full, name: e.name, mtimeMs: st?.mtimeMs ?? 0 });
+        }
+        continue;
+      }
+      if (depth < 2) await inspect(full, depth + 1);
+    }
+  }
+
+  for (const r of roots) {
+    if (await dirExists(r)) await inspect(r, 1);
+  }
+  return [...found.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+function mergeWorkspaceEnvs(
+  provider: DispatchProvider,
+  existing: DispatchEnvironment[],
+  workspaces: { dir: string; name: string; mtimeMs: number }[],
+  trusted?: Set<string>
+): DispatchEnvironment[] {
+  const existingCwds = new Set(existing.map((e) => e.cwd));
+  const out = [...existing];
+  for (const ws of workspaces) {
+    if (existingCwds.has(ws.dir)) continue;
+    existingCwds.add(ws.dir);
+    out.push({
+      id: `dir:${ws.dir}`,
+      provider,
+      name: ws.name,
+      cwd: ws.dir,
+      additionalDirs: [],
+      meta: {
+        lastUsedAt: ws.mtimeMs,
+        ...(trusted ? { cliTrusted: trusted.has(ws.dir) } : {}),
+      },
+    });
+  }
+  return out;
+}
+
 export async function listDispatchOptions(cfg: AppConfig): Promise<DispatchOptionsResponse> {
   const d = cfg.dispatch;
-  const [tmuxBin, agyBin, claudeBin, codexBin, agyEnvs, claudeEnvs, codexEnvs] = await Promise.all([
+  const home = os.homedir();
+  const [
+    tmuxBin,
+    agyBin,
+    claudeBin,
+    codexBin,
+    agyEnvsRaw,
+    claudeEnvsRaw,
+    codexEnvsRaw,
+    workspaces,
+    claudeTrusted,
+    codexTrusted,
+  ] = await Promise.all([
     resolveBinary(d.tmuxBin, ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]),
     resolveBinary(d.antigravityBin, [
+      path.join(home, ".local", "bin", "agy"),
       "/Applications/Gemini.app/Contents/Helpers/agy",
       "/Applications/Antigravity.app/Contents/Helpers/agy",
       "/usr/local/bin/agy",
+      "/usr/bin/agy",
     ]),
     resolveBinary(d.claudeBin, [
-      path.join(os.homedir(), ".local", "bin", "claude"),
+      path.join(home, ".local", "bin", "claude"),
       "/opt/homebrew/bin/claude",
       "/usr/local/bin/claude",
+      "/usr/bin/claude",
     ]),
     resolveBinary(d.codexBin, [
+      path.join(home, ".local", "bin", "codex"),
       "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
       "/Applications/Codex.app/Contents/Resources/codex",
       "/opt/homebrew/bin/codex",
+      "/usr/local/bin/codex",
+      "/usr/bin/codex",
     ]),
     loadAntigravityEnvironments(d.antigravityProjectsDir),
     loadClaudeEnvironments(d.claudePresetsFile),
     loadCodexEnvironments(d.codexGlobalStateFile),
+    discoverProjectWorkspaces(),
+    readClaudeTrustedDirs(),
+    readCodexTrustedDirs(),
   ]);
+
+  // On Linux/CLI-only servers without desktop preset files, expose git repos under ~/Projects
+  // as launchable environments so remote Dispatch works out of the box.
+  const agyEnvs = mergeWorkspaceEnvs("antigravity", agyEnvsRaw, workspaces);
+  const claudeEnvs =
+    claudeEnvsRaw.length > 0 ? claudeEnvsRaw : mergeWorkspaceEnvs("claude", claudeEnvsRaw, workspaces, claudeTrusted);
+  const codexEnvs =
+    codexEnvsRaw.length > 0 ? codexEnvsRaw : mergeWorkspaceEnvs("codex", codexEnvsRaw, workspaces, codexTrusted);
 
   const recent = await readRecentDispatches(tmuxBin, 10);
 
@@ -1299,7 +1591,10 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
   // so arbitrary quotes, newlines, backticks, or $ signs are never evaluated by the shell.
   const argv: string[] = [shQuote(providerInfo.binary)];
   if (input.provider === "antigravity") {
-    argv.push("--project", shQuote(env.meta?.projectId ?? env.id));
+    if (env.meta?.projectId) argv.push("--project", shQuote(env.meta.projectId));
+    for (const dir of env.additionalDirs) {
+      argv.push("--add-dir", shQuote(dir));
+    }
     if (attachmentsDir) argv.push("--add-dir", shQuote(attachmentsDir));
     argv.push("--mode", "auto");
     argv.push("-i", '"$PROMPT"');
@@ -1326,25 +1621,40 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
     argv.push("--", '"$PROMPT"');
   }
 
+  const shellBin =
+    (await resolveBinary(process.env.SHELL ?? "", ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh"])) ??
+    "/bin/sh";
+  const isZsh = path.basename(shellBin) === "zsh";
+  const isBash = path.basename(shellBin) === "bash";
   const nodeBinDir = path.dirname(process.execPath);
+  const rcLines = isZsh
+    ? [
+        '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
+        '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+      ]
+    : isBash
+      ? [
+          '[ -f "$HOME/.profile" ] && source "$HOME/.profile" 2>/dev/null || true',
+          '[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc" 2>/dev/null || true',
+        ]
+      : ['[ -f "$HOME/.profile" ] && . "$HOME/.profile" 2>/dev/null || true'];
   const scriptLines = [
-    "#!/bin/zsh",
+    `#!${shellBin}`,
     `export PATH=${shQuote(nodeBinDir)}:"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"`,
-    '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
-    '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+    ...rcLines,
     `cd ${shQuote(env.cwd)} || exit 1`,
     `PROMPT="$(cat ${shQuote(promptFile)})"`,
     argv.join(" "),
     'code=$?',
     'echo ""',
     'echo "[agent-board] Sesión finalizada (exit $code). Presioná Enter o cerrá tmux."',
-    'exec /bin/zsh -l',
+    isZsh || isBash ? `exec ${shQuote(shellBin)} -l` : `exec ${shQuote(shellBin)}`,
   ];
 
   await fs.writeFile(scriptFile, scriptLines.join("\n") + "\n", { mode: 0o700 });
 
-  // Launch detached tmux session so it works even when the Mac screen is locked.
-  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, "/bin/zsh", scriptFile]);
+  // Launch detached tmux session so it works even when the screen is locked or headless.
+  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, shellBin, scriptFile]);
 
   const record: DispatchRecord = {
     id: dispatchId,
@@ -1367,7 +1677,8 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
 }
 
 export async function readTailscaleSetup(cfg: AppConfig): Promise<TailscaleSetupInfo> {
-  const tsBin = await resolveBinary("/usr/local/bin/tailscale", [
+  const tsBin = await resolveBinary("/usr/bin/tailscale", [
+    "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
   ]);

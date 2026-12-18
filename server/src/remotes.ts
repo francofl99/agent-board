@@ -1,0 +1,530 @@
+import type { RemoteHostConfig } from "./config.js";
+import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
+import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
+import type { FleetSession } from "./types.js";
+
+const REMOTE_PREFIX = "remote:";
+
+export function encodeRemoteId(remoteId: string, rawId: string): string {
+  return `${REMOTE_PREFIX}${remoteId}:${rawId}`;
+}
+
+export function decodeRemoteId(id: string): { remoteId: string; rawId: string } | null {
+  if (!id.startsWith(REMOTE_PREFIX)) return null;
+  const rest = id.slice(REMOTE_PREFIX.length);
+  const colon = rest.indexOf(":");
+  if (colon <= 0 || colon === rest.length - 1) return null;
+  return {
+    remoteId: rest.slice(0, colon),
+    rawId: rest.slice(colon + 1),
+  };
+}
+
+export function sanitizeRemoteId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 40);
+}
+
+export function validateRemoteUrl(raw: string): string {
+  const clean = raw.trim().replace(/\/+$/, "");
+  let parsed: URL;
+  try {
+    parsed = new URL(clean);
+  } catch {
+    throw new Error("URL inválida (usá http:// o https://)");
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("La URL debe empezar con http:// o https://");
+  }
+  return clean;
+}
+
+export interface RemoteHostStatus {
+  id: string;
+  name: string;
+  url: string;
+  sshHost: string;
+  enabled: boolean;
+  online: boolean;
+  sessionCount: number;
+  error?: string;
+  lastOkAt?: string;
+}
+
+export interface MaskedRemoteHost extends RemoteHostConfig {
+  hasToken: boolean;
+}
+
+export function maskRemote(r: RemoteHostConfig): MaskedRemoteHost {
+  return {
+    ...r,
+    hasToken: r.token.trim() !== "",
+    token: r.token.trim() !== "" ? "••••••••" : "",
+  };
+}
+
+export interface RemoteNodeInfo {
+  hostname: string;
+  platform: string;
+  nodeMode: boolean;
+  tailscaleDnsName: string;
+  timeWindowDays: number;
+}
+
+export interface RemoteRawTimeEntry {
+  id: string;
+  sessionId: string | null;
+  kind: "auto";
+  provider: "claude" | "codex" | "antigravity" | "opencode";
+  title: string;
+  originalTitle: string;
+  project: string;
+  originalProject: string;
+  gitBranch: string | null;
+  model: string;
+  tags: string[];
+  notes: string;
+  startMs: number;
+  endMs: number;
+  durationMs: number;
+  originalStartMs: number;
+  originalEndMs: number;
+  date: string;
+  edited: boolean;
+  hidden: boolean;
+  live: boolean;
+  costUsd: number;
+}
+
+export interface RemoteTimeEntriesPayload {
+  entries: RemoteRawTimeEntry[];
+  cachedFiles: number;
+  windowDays: number;
+  scannedAt: string;
+}
+
+// Keep the last observed health per remote so Settings and Status indicators can show it
+// even between Fleet scans.
+const statusCache = new Map<string, RemoteHostStatus>();
+
+export function getCachedRemoteStatus(remote: RemoteHostConfig): RemoteHostStatus {
+  const hit = statusCache.get(remote.id);
+  if (hit) {
+    return {
+      ...hit,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: remote.enabled,
+      ...(remote.enabled ? {} : { online: false, error: undefined }),
+    };
+  }
+  return {
+    id: remote.id,
+    name: remote.name,
+    url: remote.url,
+    sshHost: remote.sshHost,
+    enabled: remote.enabled,
+    online: false,
+    sessionCount: 0,
+  };
+}
+
+async function remoteFetchJson<T>(
+  baseUrl: string,
+  token: string,
+  pathname: string,
+  init?: RequestInit,
+  timeoutMs = 3500
+): Promise<T> {
+  const url = `${baseUrl.replace(/\/+$/, "")}${pathname}`;
+  const headers: Record<string, string> = {};
+  if (init?.body !== undefined) headers["content-type"] = "application/json";
+  if (token.trim() !== "") headers["authorization"] = `Bearer ${token.trim()}`;
+
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch (e) {
+    const err = e as Error;
+    if (err.name === "TimeoutError" || err.name === "AbortError") {
+      throw new Error(`Timeout conectando con ${baseUrl}`);
+    }
+    throw new Error(`No se pudo conectar con ${baseUrl}: ${err.message}`);
+  }
+
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      const txt = await res.text();
+      if (txt) {
+        try {
+          const parsed = JSON.parse(txt) as { error?: string };
+          msg = parsed.error || txt;
+        } catch {
+          msg = txt;
+        }
+      }
+    } catch {
+      /* ignore */
+    }
+    if (res.status === 401) {
+      throw new Error("Token inválido o faltante (401)");
+    }
+    throw new Error(msg);
+  }
+
+  return (await res.json()) as T;
+}
+
+interface RemoteFleetWire {
+  sessions?: FleetSession[];
+  dispatches?: DispatchRecord[];
+  paths?: { path: string; found: number }[];
+  scannedAt?: string;
+}
+
+export interface RemoteFleetChunk {
+  status: RemoteHostStatus;
+  sessions: FleetSession[];
+  dispatches: DispatchRecord[];
+  paths: { path: string; found: number }[];
+}
+
+function decorateRemoteSession(remote: RemoteHostConfig, s: FleetSession): FleetSession {
+  return {
+    ...s,
+    id: encodeRemoteId(remote.id, s.id),
+    ...(s.tmuxSession ? { tmuxSession: encodeRemoteId(remote.id, s.tmuxSession) } : {}),
+    hostId: remote.id,
+    hostName: remote.name,
+    ...(remote.sshHost ? { sshHost: remote.sshHost } : {}),
+  };
+}
+
+function decorateRemoteDispatch(remote: RemoteHostConfig, d: DispatchRecord): DispatchRecord {
+  return {
+    ...d,
+    id: encodeRemoteId(remote.id, d.id),
+    tmuxSession: encodeRemoteId(remote.id, d.tmuxSession),
+    hostId: remote.id,
+    hostName: remote.name,
+  };
+}
+
+export async function fetchRemoteFleet(remote: RemoteHostConfig, timeoutMs = 3000): Promise<RemoteFleetChunk> {
+  if (!remote.enabled) {
+    const st: RemoteHostStatus = {
+      id: remote.id,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: false,
+      online: false,
+      sessionCount: 0,
+    };
+    statusCache.set(remote.id, st);
+    return { status: st, sessions: [], dispatches: [], paths: [] };
+  }
+
+  try {
+    const data = await remoteFetchJson<RemoteFleetWire>(
+      remote.url,
+      remote.token,
+      "/api/fleet?localOnly=1",
+      { method: "GET" },
+      timeoutMs
+    );
+    const sessions = Array.isArray(data.sessions)
+      ? data.sessions.map((s) => decorateRemoteSession(remote, s))
+      : [];
+    const dispatches = Array.isArray(data.dispatches)
+      ? data.dispatches.map((d) => decorateRemoteDispatch(remote, d))
+      : [];
+    const paths = Array.isArray(data.paths)
+      ? data.paths.map((p) => ({ path: `${remote.name}:${p.path}`, found: p.found }))
+      : [];
+
+    const st: RemoteHostStatus = {
+      id: remote.id,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: true,
+      online: true,
+      sessionCount: sessions.length,
+      lastOkAt: new Date().toISOString(),
+    };
+    statusCache.set(remote.id, st);
+    return { status: st, sessions, dispatches, paths };
+  } catch (e) {
+    const prev = statusCache.get(remote.id);
+    const st: RemoteHostStatus = {
+      id: remote.id,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: true,
+      online: false,
+      sessionCount: 0,
+      error: (e as Error).message,
+      ...(prev?.lastOkAt ? { lastOkAt: prev.lastOkAt } : {}),
+    };
+    statusCache.set(remote.id, st);
+    return { status: st, sessions: [], dispatches: [], paths: [] };
+  }
+}
+
+export async function fetchAllRemoteFleets(remotes: RemoteHostConfig[]): Promise<{
+  sessions: FleetSession[];
+  dispatches: DispatchRecord[];
+  paths: { path: string; found: number }[];
+  statuses: RemoteHostStatus[];
+}> {
+  if (remotes.length === 0) {
+    return { sessions: [], dispatches: [], paths: [], statuses: [] };
+  }
+  const chunks = await Promise.all(remotes.map((r) => fetchRemoteFleet(r)));
+  return {
+    sessions: chunks.flatMap((c) => c.sessions),
+    dispatches: chunks.flatMap((c) => c.dispatches),
+    paths: chunks.flatMap((c) => c.paths),
+    statuses: chunks.map((c) => c.status),
+  };
+}
+
+export interface RemoteDetailWire {
+  session: FleetSession;
+  timeline: { at: string; kind: "prompt" | "assistant" | "tool"; text: string; meta: string }[];
+  totalEvents: number;
+  files: string[];
+  prs: string[];
+  openOptions: OpenOption[];
+  defaultTarget: string;
+}
+
+export async function fetchRemoteDetail(
+  remote: RemoteHostConfig,
+  rawId: string,
+  localSession?: FleetSession
+): Promise<RemoteDetailWire> {
+  const data = await remoteFetchJson<RemoteDetailWire>(
+    remote.url,
+    remote.token,
+    `/api/sessions/${encodeURIComponent(rawId)}`,
+    { method: "GET" },
+    8000
+  );
+  const decorated = decorateRemoteSession(remote, data.session);
+  const session: FleetSession = localSession
+    ? {
+        ...decorated,
+        group: localSession.group,
+        notes: localSession.notes,
+        dismissed: localSession.dismissed,
+        dismissedAt: localSession.dismissedAt,
+      }
+    : decorated;
+
+  return {
+    ...data,
+    session,
+    openOptions: remoteOptionsFor(session.provider, rawId, remote.sshHost, session.projectPath ?? ""),
+    defaultTarget: remoteDefaultTarget(session.provider, remote.sshHost),
+  };
+}
+
+export async function fetchRemoteTimeEntries(
+  remote: RemoteHostConfig,
+  params: { from: string; to: string; gap: number }
+): Promise<{
+  status: RemoteHostStatus;
+  entries: RemoteRawTimeEntry[];
+  cachedFiles: number;
+  windowDays: number;
+}> {
+  if (!remote.enabled) {
+    return {
+      status: getCachedRemoteStatus(remote),
+      entries: [],
+      cachedFiles: 0,
+      windowDays: 0,
+    };
+  }
+  const qs = new URLSearchParams({
+    from: params.from,
+    to: params.to,
+    gap: String(params.gap),
+  });
+  try {
+    const data = await remoteFetchJson<RemoteTimeEntriesPayload>(
+      remote.url,
+      remote.token,
+      `/api/node/time-entries?${qs.toString()}`,
+      { method: "GET" },
+      8000
+    );
+    const prev = statusCache.get(remote.id);
+    const st: RemoteHostStatus = {
+      id: remote.id,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: true,
+      online: true,
+      sessionCount: prev?.sessionCount ?? 0,
+      lastOkAt: new Date().toISOString(),
+    };
+    return {
+      status: st,
+      entries: Array.isArray(data.entries) ? data.entries : [],
+      cachedFiles: Number(data.cachedFiles ?? 0) || 0,
+      windowDays: Number(data.windowDays ?? 0) || 0,
+    };
+  } catch (e) {
+    const prev = statusCache.get(remote.id);
+    return {
+      status: {
+        id: remote.id,
+        name: remote.name,
+        url: remote.url,
+        sshHost: remote.sshHost,
+        enabled: true,
+        online: false,
+        sessionCount: 0,
+        error: (e as Error).message,
+        ...(prev?.lastOkAt ? { lastOkAt: prev.lastOkAt } : {}),
+      },
+      entries: [],
+      cachedFiles: 0,
+      windowDays: 0,
+    };
+  }
+}
+
+export async function fetchRemoteDispatchOptions(remote: RemoteHostConfig): Promise<DispatchHostOptions> {
+  if (!remote.enabled) {
+    return {
+      id: remote.id,
+      name: remote.name,
+      isLocal: false,
+      online: false,
+      tmuxAvailable: false,
+      providers: [],
+      recent: [],
+    };
+  }
+  try {
+    const data = await remoteFetchJson<DispatchOptionsResponse>(
+      remote.url,
+      remote.token,
+      "/api/dispatch/options?localOnly=1",
+      { method: "GET" },
+      4000
+    );
+    return {
+      id: remote.id,
+      name: remote.name,
+      isLocal: false,
+      online: true,
+      tmuxAvailable: Boolean(data.tmuxAvailable),
+      providers: Array.isArray(data.providers) ? data.providers : [],
+      recent: Array.isArray(data.recent)
+        ? data.recent.map((d) => decorateRemoteDispatch(remote, d))
+        : [],
+    };
+  } catch (e) {
+    return {
+      id: remote.id,
+      name: remote.name,
+      isLocal: false,
+      online: false,
+      error: (e as Error).message,
+      tmuxAvailable: false,
+      providers: [],
+      recent: [],
+    };
+  }
+}
+
+export async function proxyRemoteDispatchLaunch(
+  remote: RemoteHostConfig,
+  input: LaunchDispatchInput
+): Promise<DispatchRecord> {
+  const res = await remoteFetchJson<{ ok: boolean; dispatch: DispatchRecord }>(
+    remote.url,
+    remote.token,
+    "/api/dispatch",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    15_000
+  );
+  return decorateRemoteDispatch(remote, res.dispatch);
+}
+
+export async function proxyRemoteDispatchAction(
+  remote: RemoteHostConfig,
+  rawTmuxSession: string,
+  action: "reply" | "trust" | "answer" | "kill",
+  body: unknown
+): Promise<Record<string, unknown>> {
+  const res = await remoteFetchJson<Record<string, unknown>>(
+    remote.url,
+    remote.token,
+    `/api/dispatches/${encodeURIComponent(rawTmuxSession)}/${action}`,
+    {
+      method: "POST",
+      body: JSON.stringify(body ?? {}),
+    },
+    10_000
+  );
+  return {
+    ...res,
+    tmuxSession: encodeRemoteId(remote.id, rawTmuxSession),
+  };
+}
+
+export async function testRemoteConnection(
+  rawUrl: string,
+  token: string
+): Promise<{
+  ok: boolean;
+  hostname?: string;
+  platform?: string;
+  sessionCount?: number;
+  error?: string;
+}> {
+  let cleanUrl: string;
+  try {
+    cleanUrl = validateRemoteUrl(rawUrl);
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+
+  try {
+    const [info, fleet] = await Promise.all([
+      remoteFetchJson<RemoteNodeInfo>(cleanUrl, token, "/api/node/info", { method: "GET" }, 5000).catch(
+        () => null
+      ),
+      remoteFetchJson<RemoteFleetWire>(cleanUrl, token, "/api/fleet?localOnly=1", { method: "GET" }, 5000),
+    ]);
+    return {
+      ok: true,
+      hostname: info?.hostname ?? "",
+      platform: info?.platform ?? "",
+      sessionCount: Array.isArray(fleet.sessions) ? fleet.sessions.length : 0,
+    };
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+}

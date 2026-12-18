@@ -14,7 +14,12 @@ export type OpenTarget =
   | "claude-desktop"
   | "codex-cli"
   | "codex-desktop"
-  | "antigravity-desktop";
+  | "antigravity-desktop"
+  | "antigravity-cli"
+  | "ssh-claude-cli"
+  | "ssh-codex-cli"
+  | "ssh-antigravity-cli"
+  | "ssh-shell";
 
 export interface OpenOption {
   target: OpenTarget;
@@ -30,7 +35,10 @@ export function optionsFor(provider: Provider, sessionId: string): OpenOption[] 
     ];
   }
   if (provider === "antigravity") {
-    return [{ target: "antigravity-desktop", label: "Antigravity", hint: "open -a Gemini" }];
+    return [
+      { target: "antigravity-desktop", label: "Antigravity", hint: "open -a Gemini" },
+      { target: "antigravity-cli", label: "Antigravity CLI", hint: `agy --resume ${sessionId}` },
+    ];
   }
   return [
     { target: "claude-cli", label: "Claude CLI", hint: `claude --resume ${sessionId}` },
@@ -41,8 +49,50 @@ export function optionsFor(provider: Provider, sessionId: string): OpenOption[] 
 export function defaultTarget(provider: Provider, client: Client): OpenTarget {
   const desktop = client === "desktop";
   if (provider === "codex") return desktop ? "codex-desktop" : "codex-cli";
-  if (provider === "antigravity") return "antigravity-desktop";
+  if (provider === "antigravity") return desktop ? "antigravity-desktop" : "antigravity-cli";
   return desktop ? "claude-desktop" : "claude-cli";
+}
+
+export function remoteOptionsFor(
+  provider: Provider,
+  rawSessionId: string,
+  sshHost: string,
+  cwd: string
+): OpenOption[] {
+  const host = sshHost.trim();
+  if (host === "") return [];
+  const shellOpt: OpenOption = {
+    target: "ssh-shell",
+    label: "Terminal SSH",
+    hint: cwd ? `ssh -t ${host} (cd ${cwd})` : `ssh -t ${host}`,
+  };
+  if (provider === "codex") {
+    return [
+      { target: "ssh-codex-cli", label: "Codex CLI (SSH)", hint: `ssh -t ${host} codex resume ${rawSessionId}` },
+      shellOpt,
+    ];
+  }
+  if (provider === "antigravity") {
+    return [
+      {
+        target: "ssh-antigravity-cli",
+        label: "Antigravity CLI (SSH)",
+        hint: `ssh -t ${host} agy --resume ${rawSessionId}`,
+      },
+      shellOpt,
+    ];
+  }
+  return [
+    { target: "ssh-claude-cli", label: "Claude CLI (SSH)", hint: `ssh -t ${host} claude --resume ${rawSessionId}` },
+    shellOpt,
+  ];
+}
+
+export function remoteDefaultTarget(provider: Provider, sshHost: string): OpenTarget | "" {
+  if (sshHost.trim() === "") return "";
+  if (provider === "codex") return "ssh-codex-cli";
+  if (provider === "antigravity") return "ssh-antigravity-cli";
+  return "ssh-claude-cli";
 }
 
 function appleScriptString(s: string): string {
@@ -145,7 +195,73 @@ export async function openSession(
       await run("open", ["-a", app]);
       return `open -a ${app}`;
     }
+    case "antigravity-cli":
+      await openTerminalTab(cwd, `agy --resume ${shQuote(sessionId)}`);
+      return `agy --resume ${sessionId}`;
+    default:
+      throw new Error(`Target local no soportado: ${target}`);
   }
+}
+
+const SAFE_SSH_HOST_RE = /^[a-zA-Z0-9._@:-]+$/;
+const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._:-]+$/;
+const SAFE_TMUX_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::\d+\.\d+)?$/;
+
+export async function openRemoteSession(
+  target: OpenTarget,
+  sshHost: string,
+  rawSessionId: string,
+  cwd: string
+): Promise<string> {
+  const host = sshHost.trim();
+  if (!SAFE_SSH_HOST_RE.test(host)) {
+    throw new Error("SSH host inválido o no configurado para este servidor remoto");
+  }
+  if (!SAFE_SESSION_ID_RE.test(rawSessionId)) {
+    throw new Error("ID de sesión inválido");
+  }
+  let inner = "";
+  if (target === "ssh-claude-cli") inner = `claude --resume ${shQuote(rawSessionId)}`;
+  else if (target === "ssh-codex-cli") inner = `codex resume ${shQuote(rawSessionId)}`;
+  else if (target === "ssh-antigravity-cli") inner = `agy --resume ${shQuote(rawSessionId)}`;
+  else if (target === "ssh-shell") inner = "";
+  else throw new Error(`Target remoto no soportado: ${target}`);
+
+  const cdPart = cwd ? `cd ${shQuote(cwd)} && ` : "";
+  const execShell = 'exec "${SHELL:-/bin/bash}" -l';
+  const body =
+    inner !== ""
+      ? `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${cdPart}${inner}; ${execShell}`
+      : `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${cdPart}${execShell}`;
+  const cmd = `ssh -t ${shQuote(host)} ${shQuote(body)}`;
+  await openTerminalTab(os.homedir(), cmd);
+  return cmd;
+}
+
+export async function attachRemoteTmux(
+  sshHost: string,
+  rawTmuxSession: string
+): Promise<{ app: "iTerm" | "Terminal"; tmuxSession: string }> {
+  const host = sshHost.trim();
+  if (!SAFE_SSH_HOST_RE.test(host)) {
+    throw new Error("Configurá sshHost en Ajustes → Servidores remotos para abrir tmux por SSH");
+  }
+  if (!SAFE_TMUX_RE.test(rawTmuxSession)) {
+    throw new Error("Nombre de sesión tmux inválido");
+  }
+  const colon = rawTmuxSession.indexOf(":");
+  const attachPart =
+    colon === -1
+      ? `tmux attach -t ${shQuote(rawTmuxSession)}`
+      : (() => {
+          const sess = rawTmuxSession.slice(0, colon);
+          const dot = rawTmuxSession.indexOf(".", colon);
+          const win = dot === -1 ? rawTmuxSession : rawTmuxSession.slice(0, dot);
+          return `tmux select-window -t ${shQuote(win)} \\; select-pane -t ${shQuote(rawTmuxSession)} \\; attach -t ${shQuote(sess)}`;
+        })();
+  const remoteCmd = `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${attachPart}`;
+  const app = await openTerminalTab(os.homedir(), `ssh -t ${shQuote(host)} ${shQuote(remoteCmd)}`);
+  return { app, tmuxSession: rawTmuxSession };
 }
 
 export async function revealFile(filePath: string): Promise<void> {

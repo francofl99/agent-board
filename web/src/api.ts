@@ -15,6 +15,7 @@ import type {
   MentionsConfig,
   MentionsResponse,
   MobileSetupInfo,
+  RemoteHostItem,
   SentReply,
   SessionOverridePatch,
   Settings,
@@ -226,6 +227,7 @@ export const openMentionSession = (itemId: string) =>
 export const getDispatchOptions = () => req<DispatchOptionsResponse>("/api/dispatch/options");
 
 export const launchDispatchSession = (input: {
+  hostId?: string;
   provider: DispatchProvider;
   environmentId: string;
   name?: string;
@@ -235,6 +237,50 @@ export const launchDispatchSession = (input: {
   attachments?: DispatchAttachmentInput[];
 }) =>
   req<{ ok: boolean; dispatch: DispatchRecord }>("/api/dispatch", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+export const getRemotes = () => req<{ remotes: RemoteHostItem[] }>("/api/remotes");
+
+export const addRemoteHost = (input: {
+  id?: string;
+  name: string;
+  url: string;
+  token: string;
+  sshHost: string;
+  enabled?: boolean;
+}) =>
+  req<{ remote: RemoteHostItem; remotes: RemoteHostItem[] }>("/api/remotes", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+
+export const updateRemoteHost = (
+  id: string,
+  patch: { name?: string; url?: string; token?: string; sshHost?: string; enabled?: boolean }
+) =>
+  req<{ remote: RemoteHostItem; remotes: RemoteHostItem[] }>(
+    `/api/remotes/${encodeURIComponent(id)}`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }
+  );
+
+export const deleteRemoteHost = (id: string) =>
+  req<{ ok: boolean; remotes: RemoteHostItem[] }>(`/api/remotes/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+
+export const testRemoteHost = (input: { id?: string; url: string; token: string }) =>
+  req<{
+    ok: boolean;
+    hostname?: string;
+    platform?: string;
+    sessionCount?: number;
+    error?: string;
+  }>("/api/remotes/test", {
     method: "POST",
     body: JSON.stringify(input),
   });

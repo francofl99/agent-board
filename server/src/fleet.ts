@@ -12,7 +12,7 @@ import {
 } from "./antigravity.js";
 import { costUsd, loadPricing } from "./pricing.js";
 import { loadUserData, userDataFor } from "./store.js";
-import type { AppConfig } from "./config.js";
+import { antigravityDirs, type AppConfig } from "./config.js";
 import type { FleetSession, RawSession } from "./types.js";
 
 interface CacheEntry {
@@ -58,19 +58,32 @@ async function codexCandidates(cfg: AppConfig): Promise<Candidate[]> {
   return out;
 }
 
-async function antigravityCandidates(cfg: AppConfig): Promise<Candidate[]> {
-  const brainDir = path.join(cfg.antigravityDir, "brain");
-  const entries = await fs.readdir(brainDir, { withFileTypes: true }).catch(() => []);
-  const out: Candidate[] = [];
-  for (const e of entries) {
-    if (!e.isDirectory()) continue;
-    const filePath = path.join(brainDir, e.name, ".system_generated", "logs", "transcript.jsonl");
-    const st = await fs.stat(filePath).catch(() => null);
-    if (st && st.isFile()) {
-      out.push({ filePath, slug: e.name, provider: "antigravity", mtimeMs: st.mtimeMs });
+async function antigravityCandidates(cfg: AppConfig): Promise<{ candidates: Candidate[]; perDir: { path: string; found: number }[] }> {
+  const dirs = antigravityDirs(cfg);
+  const bySlug = new Map<string, Candidate>();
+  const perDir: { path: string; found: number }[] = [];
+
+  for (const root of dirs) {
+    const brainDir = path.join(root, "brain");
+    const entries = await fs.readdir(brainDir, { withFileTypes: true }).catch(() => []);
+    let found = 0;
+    for (const e of entries) {
+      if (!e.isDirectory()) continue;
+      const filePath = path.join(brainDir, e.name, ".system_generated", "logs", "transcript.jsonl");
+      const st = await fs.stat(filePath).catch(() => null);
+      if (st && st.isFile()) {
+        found++;
+        const prev = bySlug.get(e.name);
+        if (!prev || st.mtimeMs >= prev.mtimeMs) {
+          bySlug.set(e.name, { filePath, slug: e.name, provider: "antigravity", mtimeMs: st.mtimeMs });
+        }
+      }
+    }
+    if (found > 0 || root === cfg.antigravityDir) {
+      perDir.push({ path: root, found });
     }
   }
-  return out;
+  return { candidates: [...bySlug.values()], perDir };
 }
 
 async function parseCached(c: Candidate): Promise<RawSession | null> {
@@ -94,17 +107,18 @@ export interface ScanResult {
 }
 
 export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
-  const [claude, codex, antigravity, live, codexIndex, codexState, agyState, pricing, userData] = await Promise.all([
+  const [claude, codex, agyScan, live, codexIndex, codexState, agyState, pricing, userData] = await Promise.all([
     claudeCandidates(cfg),
     codexCandidates(cfg),
     antigravityCandidates(cfg),
     scanLiveClaude(cfg),
     readCodexIndex(cfg),
     readCodexState(),
-    readAntigravityState(cfg.antigravityDir),
+    readAntigravityState(antigravityDirs(cfg)),
     loadPricing(),
     loadUserData(),
   ]);
+  const antigravity = agyScan.candidates;
 
   const liveByFileId = new Set([...live.values()].map((l) => l.sessionId));
   const cutoff = Date.now() - cfg.fleetWindowHours * 3600_000;
@@ -143,7 +157,10 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       curatedName = summary?.title || annotation?.title || "";
       if (curatedName !== "") title = curatedName;
       status = deriveAntigravityStatus(raw, summary);
-      client = summary && /cli/i.test(summary.source) ? "cli" : "desktop";
+      client =
+        (summary && /cli/i.test(summary.source)) || c.filePath.includes("antigravity-cli")
+          ? "cli"
+          : "desktop";
       const ws = primaryWorkspace(summary);
       projectPath = ws.projectPath;
       projectSlug = ws.projectSlug;
@@ -204,7 +221,7 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       { path: cfg.claudeProjectsDir, found: claude.length },
       { path: cfg.claudeSessionsDir, found: live.size },
       { path: cfg.codexDir, found: codex.length },
-      { path: cfg.antigravityDir, found: antigravity.length },
+      ...agyScan.perDir,
     ],
   };
 }

@@ -4,10 +4,17 @@ import readline from "node:readline";
 import { primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
 import { getCalendarTimeData, warmCalendarCache, type CalendarTimeSummary } from "./calendar.js";
 import { readCodexState } from "./codex.js";
-import { CONFIG_DIR, type AppConfig } from "./config.js";
+import { antigravityDirs, CONFIG_DIR, type AppConfig } from "./config.js";
 import { readCodexIndex, scanLiveClaude } from "./live.js";
 import { walkJsonl } from "./parser.js";
 import { costUsd, loadPricing } from "./pricing.js";
+import {
+  encodeRemoteId,
+  fetchRemoteTimeEntries,
+  type RemoteHostStatus,
+  type RemoteRawTimeEntry,
+  type RemoteTimeEntriesPayload,
+} from "./remotes.js";
 import {
   loadTimeData,
   type EntryOverride,
@@ -87,6 +94,8 @@ export interface TimeEntry {
   hidden: boolean;
   live: boolean;
   costUsd: number;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface TimeSessionSummary {
@@ -109,6 +118,8 @@ export interface TimeSessionSummary {
   hidden: boolean;
   live: boolean;
   entries: TimeEntry[];
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface DailyBucket {
@@ -175,6 +186,7 @@ export interface TimeReport {
     cachedFiles: number;
     scannedAt: string;
     calendar: CalendarTimeSummary;
+    remotes?: RemoteHostStatus[];
   };
 }
 
@@ -187,6 +199,7 @@ export interface TimeQuery {
   tag?: string;
   q?: string;
   includeHidden?: boolean;
+  localOnly?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -797,17 +810,24 @@ interface Candidate {
 
 async function discoverCandidates(cfg: AppConfig, cutoffMs: number): Promise<Candidate[]> {
   const out: Candidate[] = [];
+  const agyRoots = antigravityDirs(cfg);
 
-  const [claudeSlugs, codexFiles, agyEntries] = await Promise.all([
+  const [claudeSlugs, codexFiles, agyPerRoot] = await Promise.all([
     fs.readdir(cfg.claudeProjectsDir).catch(() => [] as string[]),
     (async () => {
       const acc: string[] = [];
       await walkJsonl(cfg.codexDir, acc);
       return acc;
     })(),
-    fs.readdir(path.join(cfg.antigravityDir, "brain"), { withFileTypes: true }).catch(() => []),
+    Promise.all(
+      agyRoots.map(async (root) => ({
+        root,
+        entries: await fs.readdir(path.join(root, "brain"), { withFileTypes: true }).catch(() => []),
+      }))
+    ),
   ]);
 
+  const agyBySlug = new Map<string, Candidate>();
   await Promise.all([
     Promise.all(
       claudeSlugs.map(async (slug) => {
@@ -834,24 +854,32 @@ async function discoverCandidates(cfg: AppConfig, cutoffMs: number): Promise<Can
       })
     ),
     Promise.all(
-      agyEntries.map(async (e) => {
-        if (!e.isDirectory()) return;
-        const full = path.join(cfg.antigravityDir, "brain", e.name, ".system_generated", "logs", "transcript.jsonl");
-        const st = await fs.stat(full).catch(() => null);
-        if (st && st.isFile() && st.mtimeMs >= cutoffMs) {
-          out.push({
-            filePath: full,
-            slug: e.name,
-            provider: "antigravity",
-            mtimeMs: st.mtimeMs,
-            size: st.size,
-            ino: st.ino,
-          });
-        }
+      agyPerRoot.map(async ({ root, entries }) => {
+        await Promise.all(
+          entries.map(async (e) => {
+            if (!e.isDirectory()) return;
+            const full = path.join(root, "brain", e.name, ".system_generated", "logs", "transcript.jsonl");
+            const st = await fs.stat(full).catch(() => null);
+            if (st && st.isFile() && st.mtimeMs >= cutoffMs) {
+              const prev = agyBySlug.get(e.name);
+              if (!prev || st.mtimeMs >= prev.mtimeMs) {
+                agyBySlug.set(e.name, {
+                  filePath: full,
+                  slug: e.name,
+                  provider: "antigravity",
+                  mtimeMs: st.mtimeMs,
+                  size: st.size,
+                  ino: st.ino,
+                });
+              }
+            }
+          })
+        );
       })
     ),
   ]);
 
+  out.push(...agyBySlug.values());
   return out;
 }
 
@@ -926,9 +954,9 @@ async function scanTranscripts(cfg: AppConfig, force = false): Promise<CachedTra
   }
 }
 
-export function warmTimeCache(cfg: AppConfig): void {
+export function warmTimeCache(cfg: AppConfig, opts: { calendar?: boolean } = {}): void {
   scanTranscripts(cfg).catch(() => {});
-  warmCalendarCache(cfg);
+  if (opts.calendar !== false) warmCalendarCache(cfg);
 }
 
 // ---------------------------------------------------------------------------
@@ -1031,6 +1059,124 @@ function buildManualEntry(m: ManualTimeEntry, fromMs: number, toMs: number): Tim
   };
 }
 
+export async function collectLocalTimeEntries(
+  cfg: AppConfig,
+  query: { from?: string; to?: string; gap?: number } = {}
+): Promise<RemoteTimeEntriesPayload> {
+  const nowMs = Date.now();
+  const windowDays = Math.max(1, cfg.timeWindowDays || 30);
+  const gapMinutes =
+    typeof query.gap === "number" && Number.isFinite(query.gap) && query.gap >= 1 && query.gap <= 120
+      ? Math.round(query.gap)
+      : Math.max(1, cfg.timeGapMinutes || 15);
+  const gapMs = gapMinutes * 60_000;
+
+  const todayKey = localDayKey(nowMs);
+  const defaultFromDate = new Date(nowMs);
+  defaultFromDate.setDate(defaultFromDate.getDate() - 6);
+  const defaultFromKey = localDayKey(defaultFromDate.getTime());
+
+  const fromKey = query.from && parseLocalDayStart(query.from) !== null ? query.from : defaultFromKey;
+  const toKey = query.to && parseLocalDayEnd(query.to) !== null ? query.to : todayKey;
+  let fromMs = parseLocalDayStart(fromKey)!;
+  let toMs = parseLocalDayEnd(toKey)!;
+  if (toMs < fromMs) {
+    const tmp = fromMs;
+    fromMs = parseLocalDayStart(toKey)!;
+    toMs = parseLocalDayEnd(localDayKey(tmp))!;
+  }
+
+  const [transcripts, liveClaude, codexIndex, codexState, agyState, pricing] = await Promise.all([
+    scanTranscripts(cfg),
+    scanLiveClaude(cfg),
+    readCodexIndex(cfg),
+    readCodexState(),
+    readAntigravityState(antigravityDirs(cfg)),
+    loadPricing(),
+  ]);
+
+  const entries: RemoteRawTimeEntry[] = [];
+  const branchCache = new Map<string, string | null>();
+  const getBranch = async (p: string | null): Promise<string | null> => {
+    if (!p) return null;
+    if (branchCache.has(p)) return branchCache.get(p)!;
+    const b = await readGitBranch(p);
+    branchCache.set(p, b);
+    return b;
+  };
+
+  for (const t of transcripts) {
+    const meta = resolveSessionMeta(t, liveClaude, codexIndex, codexState, agyState);
+    if (meta.skip) continue;
+
+    const blocks = clusterSpans(t.spans, gapMs, nowMs);
+    if (blocks.length === 0) continue;
+
+    let lastBlockLive = false;
+    if (meta.liveWorking) {
+      const last = blocks[blocks.length - 1];
+      if (nowMs - last[1] <= gapMs && nowMs > last[1]) {
+        last[1] = nowMs;
+        lastBlockLive = true;
+      } else if (nowMs - last[1] <= gapMs) {
+        lastBlockLive = true;
+      }
+    }
+
+    const totalSessionDurationMs = blocks.reduce((acc, [s, e]) => acc + Math.max(0, e - s), 0);
+    const totalSessionCost = costUsd(t, pricing);
+    const gitBranch =
+      t.provider === "antigravity" && meta.projectPath ? await getBranch(meta.projectPath) : meta.gitBranch;
+
+    for (let i = 0; i < blocks.length; i++) {
+      const [origStart, origEnd] = blocks[i];
+      if (origEnd <= fromMs || origStart >= toMs) continue;
+      const startMs = Math.max(origStart, fromMs);
+      const endMs = Math.min(origEnd, toMs);
+      if (endMs <= startMs) continue;
+
+      const durationMs = endMs - startMs;
+      const blockOrigDur = Math.max(1, origEnd - origStart);
+      const blockCost =
+        totalSessionDurationMs > 0
+          ? totalSessionCost * (Math.min(durationMs, blockOrigDur) / totalSessionDurationMs)
+          : 0;
+
+      entries.push({
+        id: `${t.id}:${origStart}`,
+        sessionId: t.id,
+        kind: "auto",
+        provider: t.provider,
+        title: meta.title,
+        originalTitle: meta.title,
+        project: meta.project,
+        originalProject: meta.project,
+        gitBranch,
+        model: t.model,
+        tags: [],
+        notes: "",
+        startMs,
+        endMs,
+        durationMs,
+        originalStartMs: origStart,
+        originalEndMs: origEnd,
+        date: localDayKey(startMs),
+        edited: false,
+        hidden: false,
+        live: lastBlockLive && i === blocks.length - 1,
+        costUsd: blockCost,
+      });
+    }
+  }
+
+  return {
+    entries,
+    cachedFiles: transcripts.length,
+    windowDays,
+    scannedAt: new Date().toISOString(),
+  };
+}
+
 export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Promise<TimeReport> {
   const nowMs = Date.now();
   const windowDays = Math.max(1, cfg.timeWindowDays || 30);
@@ -1056,16 +1202,28 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     toMs = parseLocalDayEnd(localDayKey(tmp))!;
   }
 
-  const [transcripts, timeData, liveClaude, codexIndex, codexState, agyState, pricing, calendarData] = await Promise.all([
-    scanTranscripts(cfg),
-    loadTimeData(),
-    scanLiveClaude(cfg),
-    readCodexIndex(cfg),
-    readCodexState(),
-    readAntigravityState(cfg.antigravityDir),
-    loadPricing(),
-    getCalendarTimeData(cfg),
-  ]);
+  const remotesToPoll = query.localOnly ? [] : cfg.remotes ?? [];
+  const [transcripts, timeData, liveClaude, codexIndex, codexState, agyState, pricing, calendarData, remoteResults] =
+    await Promise.all([
+      scanTranscripts(cfg),
+      loadTimeData(),
+      scanLiveClaude(cfg),
+      readCodexIndex(cfg),
+      readCodexState(),
+      readAntigravityState(antigravityDirs(cfg)),
+      loadPricing(),
+      getCalendarTimeData(cfg),
+      Promise.all(
+        remotesToPoll.map(async (remote) => ({
+          remote,
+          data: await fetchRemoteTimeEntries(remote, {
+            from: localDayKey(fromMs),
+            to: localDayKey(toMs),
+            gap: gapMinutes,
+          }),
+        }))
+      ),
+    ]);
 
   const allProjects = new Set<string>();
   const allTags = new Set<string>(timeData.tags);
@@ -1170,6 +1328,68 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     }
   }
 
+  // Merge remote nodes' auto time entries, applying Hub-side overrides/tags/hidden flags.
+  let remoteCachedFiles = 0;
+  let maxRemoteWindowDays = 0;
+  const remoteStatuses: RemoteHostStatus[] = [];
+  for (const { remote, data } of remoteResults) {
+    remoteStatuses.push(data.status);
+    remoteCachedFiles += data.cachedFiles;
+    if (data.windowDays > maxRemoteWindowDays) maxRemoteWindowDays = data.windowDays;
+    for (const raw of data.entries) {
+      const entryId = encodeRemoteId(remote.id, raw.id);
+      const sessionId = raw.sessionId ? encodeRemoteId(remote.id, raw.sessionId) : null;
+      const sessionOv = sessionId ? timeData.sessionOverrides[sessionId] : undefined;
+      const entryOv = timeData.entryOverrides[entryId];
+
+      const rawStart = entryOv?.startMs ?? raw.originalStartMs;
+      const rawEnd = entryOv?.endMs ?? raw.originalEndMs;
+      const project = entryOv?.project ?? sessionOv?.project ?? raw.originalProject;
+      const tags = mergeTags(sessionOv, entryOv);
+
+      allProjects.add(project);
+      for (const tg of tags) allTags.add(tg);
+      allProviders.add(raw.provider);
+
+      if (rawEnd <= fromMs || rawStart >= toMs) continue;
+      const startMs = Math.max(rawStart, fromMs);
+      const endMs = Math.min(rawEnd, toMs);
+      if (endMs <= startMs) continue;
+
+      const hidden = Boolean(entryOv?.hidden ?? sessionOv?.hidden ?? false);
+      const edited =
+        sessionOv !== undefined ||
+        (entryOv !== undefined && Object.keys(entryOv).some((k) => k !== "hidden"));
+
+      candidateEntries.push({
+        id: entryId,
+        sessionId,
+        kind: "auto",
+        provider: raw.provider,
+        title: entryOv?.title ?? sessionOv?.title ?? raw.originalTitle,
+        originalTitle: raw.originalTitle,
+        project,
+        originalProject: raw.originalProject,
+        gitBranch: raw.gitBranch,
+        model: raw.model,
+        tags,
+        notes: entryOv?.notes ?? sessionOv?.notes ?? "",
+        startMs,
+        endMs,
+        durationMs: endMs - startMs,
+        originalStartMs: raw.originalStartMs,
+        originalEndMs: raw.originalEndMs,
+        date: localDayKey(startMs),
+        edited,
+        hidden,
+        live: raw.live,
+        costUsd: raw.costUsd,
+        hostId: remote.id,
+        hostName: remote.name,
+      });
+    }
+  }
+
   for (const m of timeData.manualEntries) {
     allProjects.add(m.project || "General");
     for (const tg of m.tags) allTags.add(tg);
@@ -1244,7 +1464,9 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     if (filterProvider !== "" && e.provider !== filterProvider) return false;
     if (filterTag !== "" && !e.tags.some((tg) => tg.toLowerCase() === filterTag)) return false;
     if (filterQ !== "") {
-      const hay = [e.title, e.project, e.gitBranch ?? "", e.model, e.notes, ...e.tags].join(" ").toLowerCase();
+      const hay = [e.title, e.project, e.gitBranch ?? "", e.model, e.notes, e.hostName ?? "", ...e.tags]
+        .join(" ")
+        .toLowerCase();
       if (!hay.includes(filterQ)) return false;
     }
     return true;
@@ -1390,6 +1612,8 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
         hidden: Boolean(ov?.hidden),
         live: false,
         entries: [],
+        ...(e.hostId ? { hostId: e.hostId } : {}),
+        ...(e.hostName ? { hostName: e.hostName } : {}),
       };
       sessMap.set(e.sessionId, s);
     }
@@ -1442,11 +1666,16 @@ export async function buildTimeReport(cfg: AppConfig, query: TimeQuery = {}): Pr
     },
     meta: {
       windowDays,
-      maxRangeDays: Math.max(windowDays, calendarData.summary.connected ? Math.max(7, cfg.calendar.historyDays || 180) : 0),
+      maxRangeDays: Math.max(
+        windowDays,
+        maxRemoteWindowDays,
+        calendarData.summary.connected ? Math.max(7, cfg.calendar.historyDays || 180) : 0
+      ),
       gapMinutes,
-      cachedFiles: transcripts.length,
+      cachedFiles: transcripts.length + remoteCachedFiles,
       scannedAt: new Date().toISOString(),
       calendar: calendarData.summary,
+      ...(remoteStatuses.length > 0 ? { remotes: remoteStatuses } : {}),
     },
   };
 }

@@ -3,6 +3,15 @@ import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+export interface RemoteHostConfig {
+  id: string; // stable slug, e.g. "pop-os"
+  name: string; // display name shown in badges & pickers
+  url: string; // base URL of the remote agent-board node (e.g. "https://pop-os.tail....ts.net:8443")
+  token: string; // Bearer token of the remote node
+  sshHost: string; // optional SSH target for opening sessions/tmux from Mac (e.g. "user@pop-os")
+  enabled: boolean;
+}
+
 export interface AppConfig {
   claudeProjectsDir: string;
   claudeSessionsDir: string; // live process registry
@@ -20,6 +29,7 @@ export interface AppConfig {
   dispatch: DispatchConfig;
   mentions: MentionsConfig;
   calendar: CalendarConfig;
+  remotes: RemoteHostConfig[];
 }
 
 export interface CalendarConfig {
@@ -101,13 +111,14 @@ const CONFIG_FILE = path.join(CONFIG_DIR, "app.json");
 
 export function defaultDispatchConfig(): DispatchConfig {
   const home = os.homedir();
+  const isLinux = process.platform === "linux";
   return {
     mobileToken: "",
     tailscalePort: 8443,
-    tmuxBin: "/opt/homebrew/bin/tmux",
+    tmuxBin: isLinux ? "/usr/bin/tmux" : "/opt/homebrew/bin/tmux",
     claudeBin: path.join(home, ".local", "bin", "claude"),
-    codexBin: "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
-    antigravityBin: "/Applications/Gemini.app/Contents/Helpers/agy",
+    codexBin: isLinux ? path.join(home, ".local", "bin", "codex") : "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    antigravityBin: isLinux ? path.join(home, ".local", "bin", "agy") : "/Applications/Gemini.app/Contents/Helpers/agy",
     claudePresetsFile: path.join(home, "Library", "Application Support", "Claude", "ccd-session-presets.json"),
     antigravityProjectsDir: path.join(home, ".gemini", "config", "projects"),
     codexGlobalStateFile: path.join(home, ".codex", ".codex-global-state.json"),
@@ -217,7 +228,43 @@ export function defaultConfig(): AppConfig {
     dispatch: defaultDispatchConfig(),
     mentions: defaultMentionsConfig(),
     calendar: defaultCalendarConfig(),
+    remotes: [],
   };
+}
+
+// Antigravity stores desktop sessions under ~/.gemini/antigravity and standalone CLI
+// sessions under ~/.gemini/antigravity-cli. Scanning both ensures CLI-only hosts
+// (like Linux servers) and mixed macOS machines work without manual path tweaks.
+export function antigravityDirs(cfg: AppConfig): string[] {
+  const dirs = new Set<string>();
+  const primary = cfg.antigravityDir?.trim();
+  if (primary) dirs.add(primary);
+  const cliDir = path.join(os.homedir(), ".gemini", "antigravity-cli");
+  dirs.add(cliDir);
+  return [...dirs];
+}
+
+function normalizeRemotes(raw: unknown): RemoteHostConfig[] {
+  if (!Array.isArray(raw)) return [];
+  const out: RemoteHostConfig[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const r = item as Partial<RemoteHostConfig>;
+    const id = typeof r.id === "string" ? r.id.trim() : "";
+    const url = typeof r.url === "string" ? r.url.trim().replace(/\/+$/, "") : "";
+    if (!id || !url || seen.has(id)) continue;
+    seen.add(id);
+    out.push({
+      id,
+      name: (typeof r.name === "string" && r.name.trim() !== "" ? r.name.trim() : id),
+      url,
+      token: typeof r.token === "string" ? r.token.trim() : "",
+      sshHost: typeof r.sshHost === "string" ? r.sshHost.trim() : "",
+      enabled: r.enabled !== false,
+    });
+  }
+  return out;
 }
 
 export async function loadAppConfig(): Promise<AppConfig> {
@@ -232,6 +279,7 @@ export async function loadAppConfig(): Promise<AppConfig> {
       dispatch: { ...defaults.dispatch, ...(parsed.dispatch ?? {}) },
       mentions: { ...defaults.mentions, ...(parsed.mentions ?? {}) },
       calendar: { ...defaults.calendar, ...(parsed.calendar ?? {}) },
+      remotes: normalizeRemotes(parsed.remotes),
     };
   } catch {
     return defaults;
@@ -246,6 +294,7 @@ export async function saveAppConfig(patch: Partial<AppConfig>): Promise<AppConfi
     dispatch: patch.dispatch ? { ...cur.dispatch, ...patch.dispatch } : cur.dispatch,
     mentions: { ...cur.mentions, ...(patch.mentions ?? {}) },
     calendar: patch.calendar ? { ...cur.calendar, ...patch.calendar } : cur.calendar,
+    remotes: patch.remotes !== undefined ? normalizeRemotes(patch.remotes) : cur.remotes,
   };
   await fs.mkdir(CONFIG_DIR, { recursive: true });
   await fs.writeFile(CONFIG_FILE, JSON.stringify(next, null, 2) + "\n", { mode: 0o600 });

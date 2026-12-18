@@ -18,6 +18,7 @@ import { PendingQuestionCard } from "./PendingQuestionCard";
 import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import { QuickReply } from "./QuickReply";
 import {
+  displayTmuxName,
   firstLine,
   groupByStatus,
   lastAgentText,
@@ -80,7 +81,7 @@ function consumeHashToken(): boolean {
 }
 
 function shortPath(p: string): string {
-  return p.replace(/^\/Users\/[^/]+/, "~");
+  return p.replace(/^\/(?:Users|home)\/[^/]+/, "~");
 }
 
 function formatAgo(iso: string): string {
@@ -181,7 +182,7 @@ function SessionDetailModal({
     return () => {
       live = false;
     };
-  }, [s.id, s.lastActivity]);
+  }, [s.id, s.lastActivity, s.messageCount, s.liveStatus]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -243,6 +244,12 @@ function SessionDetailModal({
           <div className="msheet-head-info">
             <div className="msheet-title">{s.name}</div>
             <div className="msheet-sub">
+              {s.hostName && (
+                <>
+                  <span className="mhost-pill mono">{s.hostName}</span>
+                  <span>·</span>
+                </>
+              )}
               <span>{proj}</span>
               {s.gitBranch && (
                 <>
@@ -559,6 +566,7 @@ export function MobileDispatch() {
 
   // Create wizard state
   const [createStep, setCreateStep] = useState<CreateStep>(1);
+  const [targetHostId, setTargetHostId] = useState<string>("local");
   const [providerId, setProviderId] = useState<DispatchProvider | null>(null);
   const [envId, setEnvId] = useState<string | null>(null);
   const [envQuery, setEnvQuery] = useState("");
@@ -745,9 +753,18 @@ export function MobileDispatch() {
     [inboxItems, openInboxId]
   );
 
+  const dispatchHosts = options?.hosts ?? [];
+  const activeHost = useMemo(() => {
+    if (dispatchHosts.length === 0) return null;
+    return dispatchHosts.find((h) => h.id === targetHostId) ?? dispatchHosts[0];
+  }, [dispatchHosts, targetHostId]);
+
+  const activeProviders = activeHost ? activeHost.providers : options?.providers ?? [];
+  const activeTmuxAvailable = activeHost ? activeHost.tmuxAvailable : Boolean(options?.tmuxAvailable);
+
   const selectedProvider = useMemo(
-    () => options?.providers.find((p) => p.id === providerId) ?? null,
-    [options, providerId]
+    () => activeProviders.find((p) => p.id === providerId) ?? null,
+    [activeProviders, providerId]
   );
 
   const selectedEnv = useMemo(
@@ -984,6 +1001,7 @@ export function MobileDispatch() {
     setSubmitError("");
     try {
       const res = await launchDispatchSession({
+        ...(activeHost && !activeHost.isLocal ? { hostId: activeHost.id } : {}),
         provider: providerId,
         environmentId: envId,
         name: sessionName.trim() || undefined,
@@ -1028,8 +1046,10 @@ export function MobileDispatch() {
   };
 
   const copyTmux = async (session: string) => {
+    const clean = displayTmuxName(session);
+    const sessOnly = clean.includes(":") ? clean.slice(0, clean.indexOf(":")) : clean;
     try {
-      await navigator.clipboard.writeText(`tmux attach -t ${session}`);
+      await navigator.clipboard.writeText(`tmux attach -t ${sessOnly}`);
       setCopiedTmux(session);
       setTimeout(() => setCopiedTmux((cur) => (cur === session ? "" : cur)), 1800);
     } catch {
@@ -1131,6 +1151,7 @@ export function MobileDispatch() {
                       <span className="mlog-env">
                         {r.name ? `${r.name} · ${r.environmentName}` : r.environmentName}
                       </span>
+                      {r.hostName && <span className="mhost-pill mono">{r.hostName}</span>}
                       <span className="mlog-status">
                         {r.alive ? (
                           <>
@@ -1154,7 +1175,7 @@ export function MobileDispatch() {
                       className="mlog-tmux mono"
                       onClick={() => copyTmux(r.tmuxSession)}
                     >
-                      <span>{r.tmuxSession}</span>
+                      <span>{displayTmuxName(r.tmuxSession)}</span>
                       <span className="mlog-copy">
                         {copiedTmux === r.tmuxSession ? "Copiado" : "Copiar attach"}
                       </span>
@@ -1249,23 +1270,52 @@ export function MobileDispatch() {
             </div>
           )}
 
-          {options && !options.tmuxAvailable && (
+          {options && createStep === 1 && dispatchHosts.length > 1 && (
+            <section className="msection">
+              <div className="mlabel">Servidor destino</div>
+              <div className="mhost-picker">
+                {dispatchHosts.map((h) => (
+                  <button
+                    key={h.id}
+                    type="button"
+                    className={`mhost-opt${activeHost?.id === h.id ? " on" : ""}${h.online ? "" : " off"}`}
+                    disabled={!h.online}
+                    onClick={() => {
+                      setTargetHostId(h.id);
+                      setProviderId(null);
+                      setEnvId(null);
+                    }}
+                  >
+                    <span className={`mdot inline ${h.online ? "ok" : "err"}`} />
+                    <span>{h.name}</span>
+                  </button>
+                ))}
+              </div>
+            </section>
+          )}
+
+          {options && !activeTmuxAvailable && (
             <div className="mcard error">
-              <div className="mcard-title">Falta tmux en la Mac</div>
-              <p className="mhint">Instalá tmux en la Mac para lanzar sesiones CLI.</p>
+              <div className="mcard-title">
+                Falta tmux en {activeHost && !activeHost.isLocal ? activeHost.name : "la Mac"}
+              </div>
+              <p className="mhint">Instalá tmux para lanzar sesiones CLI.</p>
             </div>
           )}
 
           {options && createStep === 1 && (
             <section className="msection">
-              <div className="mlabel">Paso 1 de 3 · Elegí el proveedor</div>
+              <div className="mlabel">
+                Paso 1 de 3 · Elegí el proveedor
+                {activeHost && !activeHost.isLocal ? ` (${activeHost.name})` : ""}
+              </div>
               <div className="mprov-list">
-                {options.providers.map((p) => (
+                {activeProviders.map((p) => (
                   <button
                     key={p.id}
                     type="button"
                     className="mprov-card"
-                    disabled={!p.available || p.environments.length === 0}
+                    disabled={!activeTmuxAvailable || !p.available || p.environments.length === 0}
                     onClick={() => pickProvider(p.id)}
                   >
                     <span className={`mprov-ico lg ${p.id}`}>
@@ -1367,7 +1417,14 @@ export function MobileDispatch() {
               </div>
 
               <div className="mtarget-card">
-                <div className="mtarget-name">{selectedEnv.name}</div>
+                <div className="mtarget-name">
+                  {selectedEnv.name}
+                  {activeHost && !activeHost.isLocal && (
+                    <span className="mhost-pill mono" style={{ marginLeft: 8 }}>
+                      {activeHost.name}
+                    </span>
+                  )}
+                </div>
                 <div className="menv-path mono">{shortPath(selectedEnv.cwd)}</div>
                 {selectedEnv.additionalDirs.length > 0 && (
                   <div className="mtarget-extra">
@@ -1538,10 +1595,21 @@ export function MobileDispatch() {
             <section className="mcard mdone">
               <div className="mdone-check">✓</div>
               <div className="mcard-title">
-                {launched.name ? launched.name : "Sesión lanzada en tu Mac"}
+                {launched.name
+                  ? launched.name
+                  : launched.hostName
+                    ? `Sesión lanzada en ${launched.hostName}`
+                    : "Sesión lanzada en tu Mac"}
               </div>
               <p className="mhint">
-                Corriendo en <strong>{launched.environmentName}</strong> con{" "}
+                Corriendo en <strong>{launched.environmentName}</strong>
+                {launched.hostName ? (
+                  <>
+                    {" "}
+                    en <strong>{launched.hostName}</strong>
+                  </>
+                ) : null}{" "}
+                con{" "}
                 <strong>{PROVIDER_LABEL[launched.provider] ?? launched.provider}</strong> en modo
                 auto
                 {launched.attachments && launched.attachments.length > 0
@@ -1556,7 +1624,7 @@ export function MobileDispatch() {
                 className="mlog-tmux mono"
                 onClick={() => copyTmux(launched.tmuxSession)}
               >
-                <span>tmux attach -t {launched.tmuxSession}</span>
+                <span>tmux attach -t {displayTmuxName(launched.tmuxSession)}</span>
                 <span className="mlog-copy">
                   {copiedTmux === launched.tmuxSession ? "Copiado" : "Copiar"}
                 </span>
@@ -1618,6 +1686,7 @@ export function MobileDispatch() {
               <div className="msess-head-main">
                 <div className="msess-name">{s.name}</div>
                 <div className="msess-meta">
+                  {s.hostName && <span className="mhost-pill mono">{s.hostName}</span>}
                   <span className="lproj" style={{ "--h": projectHue(proj) } as CSSProperties}>
                     <i />
                     <span>{proj}</span>
@@ -1749,6 +1818,7 @@ export function MobileDispatch() {
                           <div className="msess-head-main">
                             <div className="msess-name">{d.environmentName}</div>
                             <div className="msess-meta">
+                              {d.hostName && <span className="mhost-pill mono">{d.hostName}</span>}
                               <span>{PROVIDER_LABEL[d.provider] ?? d.provider}</span>
                               <span>· {formatAgo(d.at)}</span>
                             </div>

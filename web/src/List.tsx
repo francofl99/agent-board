@@ -14,6 +14,7 @@ import { PendingQuestionCard } from "./PendingQuestionCard";
 import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import { QuickReply } from "./QuickReply";
 import {
+  displayTmuxName,
   firstLine,
   groupByProject,
   groupByStatus,
@@ -75,7 +76,10 @@ function toolLine(e: TimelineEvent): string {
 }
 
 const matches = (s: Session, q: string) =>
-  [s.name, s.projectPath ?? "", s.gitBranch ?? "", s.model, s.preview].join(" ").toLowerCase().includes(q);
+  [s.name, s.projectPath ?? "", s.gitBranch ?? "", s.model, s.preview, s.hostName ?? ""]
+    .join(" ")
+    .toLowerCase()
+    .includes(q);
 
 function Tail({ s }: { s: Session }) {
   const [events, setEvents] = useState<TimelineEvent[] | null>(null);
@@ -88,7 +92,7 @@ function Tail({ s }: { s: Session }) {
     return () => {
       live = false;
     };
-  }, [s.id, s.lastActivity]);
+  }, [s.id, s.lastActivity, s.messageCount, s.liveStatus]);
 
   if (events === null) return <div className="ltail"><span className="lmuted">leyendo…</span></div>;
   if (events.length === 0) return <div className="ltail"><span className="lmuted">Sin mensajes del agente todavía.</span></div>;
@@ -145,7 +149,7 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
     return () => {
       live = false;
     };
-  }, [s?.id, s?.lastActivity]);
+  }, [s?.id, s?.lastActivity, s?.messageCount, s?.liveStatus]);
 
   if (!s) {
     return (
@@ -188,6 +192,15 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
   };
 
   const handleReveal = async () => {
+    if (s.hostName) {
+      try {
+        await navigator.clipboard.writeText(s.projectPath || s.filePath);
+        setFeedback(`Ruta copiada (${s.hostName})`);
+      } catch {
+        setFeedback(s.projectPath || s.filePath);
+      }
+      return;
+    }
     try {
       await revealSessionFile(s.id);
     } catch {
@@ -208,6 +221,11 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
             <ProviderIcon provider={s.provider} size={11} />
             <span>{PROVIDER_LABEL[s.provider] ?? s.provider}</span>
           </span>
+          {s.hostName && (
+            <span className="lhost-pill mono" title={`Servidor remoto: ${s.hostName}`}>
+              {s.hostName}
+            </span>
+          )}
           <span className="grow" />
           <span className="mono md-det-cost">
             {[shortModel(s.model), usd(s.costUsd)].filter((v) => v !== "" && v !== "—").join(" · ")}
@@ -234,13 +252,13 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
                 setFeedback("");
                 try {
                   await attachDispatch(s.tmuxSession!);
-                  setFeedback("Terminal tmux abierta");
+                  setFeedback(s.hostName ? `Terminal SSH → tmux abierta (${s.hostName})` : "Terminal tmux abierta");
                 } catch (e) {
                   setFeedback((e as Error).message);
                 }
               }}
             >
-              Abrir tmux
+              {s.hostName ? `Abrir tmux (${s.hostName})` : "Abrir tmux"}
             </button>
           ) : (
             primaryOption && (
@@ -257,8 +275,13 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
           <button type="button" onClick={() => onDismiss(s)}>
             ✓ Lista <kbd>x</kbd>
           </button>
-          <button type="button" className="ghost" onClick={handleReveal} title="Mostrar transcript en Finder">
-            Archivo
+          <button
+            type="button"
+            className="ghost"
+            onClick={handleReveal}
+            title={s.hostName ? `Copiar ruta en ${s.hostName}` : "Mostrar transcript en Finder"}
+          >
+            {s.hostName ? "Copiar ruta" : "Archivo"}
           </button>
         </div>
         {feedback !== "" && <div className="md-det-fb mono">{feedback}</div>}
@@ -297,7 +320,7 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
           <section className="md-sec">
             <div className="md-sec-head">
               <h4>
-                Responder <span className="mono dim">({s.tmuxSession})</span>
+                Responder <span className="mono dim">({displayTmuxName(s.tmuxSession)})</span>
               </h4>
             </div>
             <QuickReply tmuxSession={s.tmuxSession} onSent={() => onRefresh?.()} />
@@ -452,6 +475,11 @@ function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss, on
         </span>
         <span className="lhint">{hint(s, kind)}</span>
         <span className="lwhere">
+          {s.hostName && (
+            <span className="lhost-pill mono" title={`Sesión en ${s.hostName}`}>
+              {s.hostName}
+            </span>
+          )}
           {!byProject && <Project name={projectOf(s)} />}
           {s.gitBranch && <span className="lbranch">{s.gitBranch}</span>}
         </span>
@@ -545,7 +573,7 @@ function TmuxDispatches({ items }: { items: DispatchRecord[] }) {
   };
 
   const onStopProcess = async (d: DispatchRecord) => {
-    if (!window.confirm(`¿Detener definitivamente el proceso tmux "${d.tmuxSession}"?`)) return;
+    if (!window.confirm(`¿Detener definitivamente el proceso tmux "${displayTmuxName(d.tmuxSession)}"?`)) return;
     setBusy(d.tmuxSession);
     setMsg("");
     try {
@@ -585,6 +613,7 @@ function TmuxDispatches({ items }: { items: DispatchRecord[] }) {
             <div className="ldispatch-main">
               <div className="ldispatch-top">
                 <span className="ldispatch-env">{d.name || d.environmentName}</span>
+                {d.hostName && <span className="lhost-pill mono">{d.hostName}</span>}
                 {needsTrust ? (
                   <span className="ldispatch-pill warn">Esperando aprobar carpeta en CLI</span>
                 ) : finished ? (
@@ -592,7 +621,7 @@ function TmuxDispatches({ items }: { items: DispatchRecord[] }) {
                 ) : (
                   <span className="ldispatch-pill ok">Iniciando en tmux…</span>
                 )}
-                <span className="ldispatch-sess mono">{d.tmuxSession}</span>
+                <span className="ldispatch-sess mono">{displayTmuxName(d.tmuxSession)}</span>
               </div>
               <div className="ldispatch-prompt">{d.paneSnippet || d.promptPreview}</div>
             </div>
@@ -614,7 +643,11 @@ function TmuxDispatches({ items }: { items: DispatchRecord[] }) {
                 className="ldispatch-btn"
                 disabled={busy === d.tmuxSession}
                 onClick={() => onAttach(d)}
-                title={`Abrir tmux attach -t ${d.tmuxSession}`}
+                title={
+                  d.hostName
+                    ? `Abrir por SSH: tmux attach -t ${displayTmuxName(d.tmuxSession)} (${d.hostName})`
+                    : `Abrir tmux attach -t ${displayTmuxName(d.tmuxSession)}`
+                }
               >
                 Abrir terminal
               </button>
@@ -677,14 +710,22 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
     window.clearTimeout(undoTimer.current);
   };
   const [byProject, setByProject] = useState(readByProject);
+  const [hostFilter, setHostFilter] = useState<string>("all");
   const search = useRef<HTMLInputElement>(null);
 
+  const remotes = data?.remotes ?? [];
+  const enabledRemotes = remotes.filter((r) => r.enabled);
   const sessions = data?.sessions ?? [];
-  const all = useMemo(() => groupByStatus(sessions), [sessions]);
+  const hostFilteredSessions = useMemo(() => {
+    if (hostFilter === "all") return sessions;
+    if (hostFilter === "local") return sessions.filter((s) => !s.hostId);
+    return sessions.filter((s) => s.hostId === hostFilter);
+  }, [sessions, hostFilter]);
+  const all = useMemo(() => groupByStatus(hostFilteredSessions), [hostFilteredSessions]);
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase();
-    return q === "" ? all : groupByStatus(sessions.filter((s) => matches(s, q)));
-  }, [all, sessions, filter]);
+    return q === "" ? all : groupByStatus(hostFilteredSessions.filter((s) => matches(s, q)));
+  }, [all, hostFilteredSessions, filter]);
   const projects = useMemo(() => (byProject ? groupByProject(shown) : []), [byProject, shown]);
   const flat = byProject
     ? projects.flatMap((p) => [...p.waiting, ...p.working])
@@ -825,6 +866,40 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
           <b>{all.working.length}</b>
           <span>trabajando</span>
         </span>
+        {enabledRemotes.length > 0 && !compact && (
+          <div className="lhost-bar" role="group" aria-label="Filtrar por servidor">
+            <button
+              type="button"
+              className={`lhost-tab${hostFilter === "all" ? " on" : ""}`}
+              onClick={() => setHostFilter("all")}
+            >
+              Todos
+            </button>
+            <button
+              type="button"
+              className={`lhost-tab${hostFilter === "local" ? " on" : ""}`}
+              onClick={() => setHostFilter("local")}
+            >
+              Local
+            </button>
+            {enabledRemotes.map((r) => (
+              <button
+                key={r.id}
+                type="button"
+                className={`lhost-tab${hostFilter === r.id ? " on" : ""}${r.online ? "" : " off"}`}
+                onClick={() => setHostFilter(r.id)}
+                title={
+                  r.online
+                    ? `${r.name} · online (${r.sessionCount} sesiones)`
+                    : `${r.name} · offline${r.error ? `: ${r.error}` : ""}`
+                }
+              >
+                <i className={r.online ? "ok" : "off"} />
+                <span>{r.name}</span>
+              </button>
+            ))}
+          </div>
+        )}
         <span className="grow" />
         <label className="lsearch">
           <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
