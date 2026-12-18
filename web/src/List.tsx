@@ -92,7 +92,7 @@ function Tail({ s }: { s: Session }) {
     return () => {
       live = false;
     };
-  }, [s.id, s.lastActivity]);
+  }, [s.id, s.lastActivity, s.messageCount, s.liveStatus]);
 
   if (events === null) return <div className="ltail"><span className="lmuted">leyendo…</span></div>;
   if (events.length === 0) return <div className="ltail"><span className="lmuted">Sin mensajes del agente todavía.</span></div>;
@@ -149,7 +149,7 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
     return () => {
       live = false;
     };
-  }, [s?.id, s?.lastActivity]);
+  }, [s?.id, s?.lastActivity, s?.messageCount, s?.liveStatus]);
 
   if (!s) {
     return (

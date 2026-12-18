@@ -182,7 +182,7 @@ function SessionDetailModal({
     return () => {
       live = false;
     };
-  }, [s.id, s.lastActivity]);
+  }, [s.id, s.lastActivity, s.messageCount, s.liveStatus]);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
