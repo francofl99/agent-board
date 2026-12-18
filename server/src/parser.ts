@@ -2,7 +2,7 @@ import { createReadStream, promises as fs } from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import os from "node:os";
-import type { Client, RawSession, SessionStatus } from "./types.js";
+import type { Client, PendingQuestion, PendingQuestionItem, PendingQuestionOption, RawSession, SessionStatus } from "./types.js";
 import { deriveAntigravityStatus, primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
 import { collectPrUrls } from "./timeline.js";
 
@@ -85,6 +85,102 @@ export function slashCommandOf(text: string): string {
   return args !== "" ? `${name} ${args}` : name;
 }
 
+const ASK_TOOL_RE = /^(AskUserQuestion|ask_question|request_user_input)$/i;
+
+function normalizeQuestionOptions(raw: unknown): PendingQuestionOption[] {
+  if (!Array.isArray(raw)) return [];
+  const out: PendingQuestionOption[] = [];
+  for (const item of raw) {
+    if (typeof item === "string") {
+      const label = item.trim();
+      if (label !== "") out.push({ label });
+    } else if (item && typeof item === "object") {
+      const label = String((item as any).label ?? (item as any).title ?? (item as any).text ?? "").trim();
+      if (label === "") continue;
+      const desc = String((item as any).description ?? "").trim();
+      out.push(desc !== "" ? { label, description: desc } : { label });
+    }
+  }
+  return out;
+}
+
+export function extractPendingQuestion(
+  toolName: string,
+  input: unknown,
+  toolUseId?: string,
+  at?: string
+): PendingQuestion | null {
+  if (!ASK_TOOL_RE.test(toolName)) return null;
+  let obj: any = input;
+  if (typeof obj === "string") {
+    try {
+      obj = JSON.parse(obj);
+    } catch {
+      const text = obj.trim();
+      if (text === "") return null;
+      return {
+        ...(toolUseId ? { toolUseId } : {}),
+        kind: "ask_user",
+        questions: [{ question: text, multiSelect: false, options: [] }],
+        allowCustom: true,
+        ...(at ? { at } : {}),
+      };
+    }
+  }
+  if (!obj || typeof obj !== "object") return null;
+
+  let rawQuestions = obj.questions;
+  if (typeof rawQuestions === "string") {
+    try {
+      rawQuestions = JSON.parse(rawQuestions);
+    } catch {
+      rawQuestions = null;
+    }
+  }
+
+  const questions: PendingQuestionItem[] = [];
+  if (Array.isArray(rawQuestions)) {
+    for (const q of rawQuestions) {
+      if (!q || typeof q !== "object") continue;
+      const question = String((q as any).question ?? "").trim();
+      if (question === "") continue;
+      const header = String((q as any).header ?? "").trim();
+      questions.push({
+        ...(header !== "" ? { header } : {}),
+        question,
+        multiSelect: Boolean((q as any).multiSelect ?? (q as any).is_multi_select),
+        options: normalizeQuestionOptions((q as any).options),
+      });
+    }
+  } else if (typeof obj.question === "string" && obj.question.trim() !== "") {
+    const header = typeof obj.header === "string" ? obj.header.trim() : "";
+    questions.push({
+      ...(header !== "" ? { header } : {}),
+      question: obj.question.trim(),
+      multiSelect: Boolean(obj.multiSelect ?? obj.is_multi_select),
+      options: normalizeQuestionOptions(obj.options),
+    });
+  }
+
+  if (questions.length === 0) return null;
+  return {
+    ...(toolUseId ? { toolUseId } : {}),
+    kind: "ask_user",
+    questions,
+    allowCustom: true,
+    ...(at ? { at } : {}),
+  };
+}
+
+function formatQuestionText(pq: PendingQuestion): string {
+  return pq.questions
+    .map((q) => {
+      const opts = q.options.map((o) => o.label).filter(Boolean);
+      return opts.length > 0 ? `${q.question} (${opts.join(" / ")})` : q.question;
+    })
+    .join("\n");
+}
+
 function extractText(content: unknown): string {
   if (typeof content === "string") return content;
   if (Array.isArray(content)) {
@@ -122,6 +218,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   let startedAt = "";
   let lastActivityMs = 0;
   let pendingLocalCommand = false;
+  let pendingQuestion: PendingQuestion | null = null;
   const prs = new Set<string>();
   const pending = new Map<string, PendingWork>();
   const recent: { role: string; text: string }[] = [];
@@ -138,6 +235,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
     const type = o.type;
     if (typeof o.entrypoint === "string" && o.entrypoint !== "") entrypoint = o.entrypoint;
     if (typeof o.timestamp === "string" && startedAt === "") startedAt = o.timestamp;
+    let questionJustAdded: PendingQuestion | null = null;
     if (type === "assistant") {
       // Delegated work starts here and is cleared when it reports back (below), so
       // what is left in `pending` at EOF is what the agent is still waiting on.
@@ -162,7 +260,21 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
             startedAt: typeof o.timestamp === "string" ? o.timestamp : "",
             endsWithNotification: true,
           });
+        } else if (ASK_TOOL_RE.test(String(b.name ?? ""))) {
+          const parsed = extractPendingQuestion(
+            String(b.name),
+            b.input,
+            b.id,
+            typeof o.timestamp === "string" ? o.timestamp : undefined
+          );
+          if (parsed) {
+            pendingQuestion = parsed;
+            questionJustAdded = parsed;
+          }
         }
+      }
+      if (o.message?.stop_reason === "end_turn" && questionJustAdded === null) {
+        pendingQuestion = null;
       }
       if (typeof o.message?.model === "string") model = o.message.model;
       const u = o.message?.usage;
@@ -187,6 +299,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
       for (const b of type === "user" && Array.isArray(o.message?.content) ? o.message.content : []) {
         if (b?.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;
         if (pending.get(b.tool_use_id)?.endsWithNotification === false) pending.delete(b.tool_use_id);
+        if (pendingQuestion?.toolUseId === b.tool_use_id) pendingQuestion = null;
       }
       const text = extractText(o.message?.content);
       if (type === "user") {
@@ -205,6 +318,9 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
         pendingLocalCommand = false;
       }
       const injected = type === "user" && o.toolUseResult !== undefined;
+      if (type === "user" && !injected) {
+        pendingQuestion = null;
+      }
       messageCount++;
       lastRole = type;
       lastStop = type === "assistant" ? o.message?.stop_reason ?? null : null;
@@ -214,12 +330,18 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
         firstUserText = text;
       }
       if (type === "user" && firstCommand === "" && !injected) firstCommand = slashCommandOf(text);
-      if (type === "assistant" && text !== "") lastAssistantText = text;
-      if (text !== "") {
-        if (!injected) collectPrUrls(text, prs);
-        lastMsgText = text;
+      const effectiveText =
+        text !== ""
+          ? text
+          : type === "assistant" && questionJustAdded !== null
+            ? formatQuestionText(questionJustAdded)
+            : "";
+      if (type === "assistant" && effectiveText !== "") lastAssistantText = effectiveText;
+      if (effectiveText !== "") {
+        if (!injected && text !== "") collectPrUrls(text, prs);
+        lastMsgText = effectiveText;
         lastMsgRole = type;
-        recent.push({ role: type, text: truncate(text, 500) });
+        recent.push({ role: type, text: truncate(effectiveText, 500) });
         if (recent.length > 8) recent.shift();
       }
     }
@@ -228,18 +350,25 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   const scheduledTask = firstUserText.match(/<scheduled-task name="([^"]+)"/)?.[1] ?? "";
   // A session opened with a bare slash command (/jira-autopilot) has no prompt to name it.
   const title = truncate(customTitle || firstUserText || firstCommand || id);
-  const preview = truncate(lastPrompt || lastAssistantText || firstUserText || "");
+  const preview = truncate(
+    (pendingQuestion !== null ? formatQuestionText(pendingQuestion) : "") ||
+      lastPrompt ||
+      lastAssistantText ||
+      firstUserText ||
+      ""
+  );
   // Derive lastActivity from real conversation turns, not file mtime: idle Claude CLI
   // processes periodically touch or append metadata to the transcript without new turns.
   const effectiveActivityMs = lastActivityMs > 0 ? lastActivityMs : stat.mtimeMs;
   const lastActivity = new Date(effectiveActivityMs).toISOString();
   const active = Date.now() - effectiveActivityMs < ACTIVE_WINDOW_MS;
+  const status: SessionStatus = pendingQuestion !== null ? "waiting_user" : deriveStatus(lastRole, lastStop);
 
   return {
     id,
     provider: "claude",
     client: clientFromEntrypoint(entrypoint),
-    status: deriveStatus(lastRole, lastStop),
+    status,
     projectSlug,
     projectPath: cwd,
     gitBranch,
@@ -249,6 +378,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
     lastMessageRole: lastMsgRole as "user" | "assistant" | "",
     pullRequests: [...prs],
     running: [...pending.values()].map(({ endsWithNotification, ...w }) => w),
+    pendingQuestion,
     model,
     tokensOut,
     tokensIn,
@@ -308,6 +438,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
   let lastActivityMs = 0;
   let turnsStarted = 0;
   let turnsDone = 0;
+  let pendingQuestion: PendingQuestion | null = null;
   const pending = new Map<string, PendingWork>();
   const prs = new Set<string>();
   const recent: { role: string; text: string }[] = [];
@@ -344,13 +475,32 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       touchActivity(o.timestamp);
     } else if (p.type === "task_complete" || p.type === "turn_aborted") {
       turnsDone++;
+      pendingQuestion = null;
       touchActivity(o.timestamp);
     } else if (p.type === "custom_tool_call" || p.type === "function_call") {
       touchActivity(o.timestamp);
       // `wait` blocks on a command Codex left running; an `exec` with no output yet is
       // still executing. Both are work the session is waiting on right now.
       const callId = String(p.call_id ?? p.id ?? "");
-      if (callId !== "" && (p.name === "wait" || p.name === "exec" || p.name === "exec_command")) {
+      if (ASK_TOOL_RE.test(String(p.name ?? ""))) {
+        const parsed = extractPendingQuestion(
+          String(p.name),
+          p.input ?? p.arguments,
+          callId || undefined,
+          typeof o.timestamp === "string" ? o.timestamp : undefined
+        );
+        if (parsed) {
+          pendingQuestion = parsed;
+          const qSummary = formatQuestionText(parsed);
+          if (qSummary !== "") {
+            lastAssistantText = qSummary;
+            lastMsgText = qSummary;
+            lastMsgRole = "assistant";
+            recent.push({ role: "assistant", text: truncate(qSummary, 500) });
+            if (recent.length > 8) recent.shift();
+          }
+        }
+      } else if (callId !== "" && (p.name === "wait" || p.name === "exec" || p.name === "exec_command")) {
         pending.set(callId, {
           id: callId,
           name: p.name === "wait" ? "wait (comando en background)" : truncate(commandOf(p.input), 60),
@@ -361,7 +511,9 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       }
     } else if (p.type === "custom_tool_call_output" || p.type === "function_call_output") {
       touchActivity(o.timestamp);
-      pending.delete(String(p.call_id ?? ""));
+      const callId = String(p.call_id ?? "");
+      pending.delete(callId);
+      if (pendingQuestion?.toolUseId === callId) pendingQuestion = null;
     } else if (o.type === "response_item" && o.payload?.type === "message") {
       const role = o.payload.role;
       if (role !== "user" && role !== "assistant") continue;
@@ -401,7 +553,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
     id,
     provider: "codex",
     client: clientFromOriginator(originator),
-    status: deriveCodexStatus(turnsStarted, turnsDone, messageCount),
+    status: pendingQuestion !== null ? "waiting_user" : deriveCodexStatus(turnsStarted, turnsDone, messageCount),
     projectSlug: cwd ?? "codex",
     projectPath: cwd,
     gitBranch,
@@ -411,6 +563,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
     lastMessageRole: lastMsgRole as "user" | "assistant" | "",
     pullRequests: [...prs],
     running: [...pending.values()].map(({ endsWithNotification, ...w }) => w),
+    pendingQuestion,
     model,
     tokensOut,
     tokensIn,
@@ -473,6 +626,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
   let messageCount = 0;
   let hasUserInput = false;
   let lastStepKind: "user" | "tool_call" | "ask_user" | "assistant" | "tool_result" | "" = "";
+  let pendingQuestion: PendingQuestion | null = null;
   let model = "";
   let tokensOut = 0;
   let tokensIn = 0;
@@ -500,6 +654,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
 
     if (type === "USER_INPUT") {
       touchActivity(o.created_at);
+      pendingQuestion = null;
       const rawContent = typeof o.content === "string" ? o.content : "";
       const modelMatch = rawContent.match(AGY_MODEL_RE);
       if (modelMatch) model = modelMatch[1].trim();
@@ -524,23 +679,33 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
       const calls = Array.isArray(o.tool_calls) ? o.tool_calls : [];
       const text = typeof o.content === "string" ? o.content.trim() : "";
       messageCount++;
+      const askCall = calls.find((c: any) => ASK_TOOL_RE.test(String(c?.name ?? "")));
       if (calls.length > 0) {
-        const asksUser = calls.some((c: any) => c?.name === "ask_question");
-        lastStepKind = asksUser ? "ask_user" : "tool_call";
+        lastStepKind = askCall ? "ask_user" : "tool_call";
       } else if (text !== "") {
         lastStepKind = "assistant";
       }
-      if (text !== "") {
-        collectPrUrls(text, prs);
-        lastAssistantText = text;
-        lastMsgText = text;
+      pendingQuestion = askCall
+        ? extractPendingQuestion(
+            String(askCall.name),
+            askCall.args ?? askCall.input,
+            typeof askCall.id === "string" ? askCall.id : undefined,
+            typeof o.created_at === "string" ? o.created_at : undefined
+          )
+        : null;
+      const effectiveText = text !== "" ? text : pendingQuestion !== null ? formatQuestionText(pendingQuestion) : "";
+      if (effectiveText !== "") {
+        if (text !== "") collectPrUrls(text, prs);
+        lastAssistantText = effectiveText;
+        lastMsgText = effectiveText;
         lastMsgRole = "assistant";
-        recent.push({ role: "assistant", text: truncate(text, 500) });
+        recent.push({ role: "assistant", text: truncate(effectiveText, 500) });
         if (recent.length > 8) recent.shift();
       }
     } else if (type === "GENERIC") {
       touchActivity(o.created_at);
       lastStepKind = "tool_result";
+      pendingQuestion = null;
     }
   }
 
@@ -574,6 +739,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
     lastMessageRole: lastMsgRole as "user" | "assistant" | "",
     pullRequests: [...prs],
     running: [],
+    pendingQuestion,
     model,
     tokensOut,
     tokensIn,

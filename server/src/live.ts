@@ -12,6 +12,9 @@ export interface LiveProcess {
   version: string;
   client: Client;
   startedAt: number;
+  status: string;
+  waitingFor: string;
+  tmux: string;
 }
 
 // The registry file outlives the process it describes (no cleanup on SIGKILL), so a
@@ -49,6 +52,9 @@ export async function scanLiveClaude(cfg: AppConfig): Promise<Map<string, LivePr
       version: o.version ?? "",
       client: String(o.entrypoint ?? "").includes("desktop") ? "desktop" : "cli",
       startedAt: o.startedAt ?? 0,
+      status: typeof o.status === "string" ? o.status : "",
+      waitingFor: typeof o.waitingFor === "string" ? o.waitingFor : "",
+      tmux: typeof o.tmux === "string" ? o.tmux : "",
     });
   }
   return out;

@@ -14,6 +14,7 @@ import {
 } from "./api";
 import { ago, clock, shortModel, usd } from "./format";
 import { MessageText } from "./MessageText";
+import { PendingQuestionCard } from "./PendingQuestionCard";
 import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import { QuickReply } from "./QuickReply";
 import {
@@ -205,12 +206,21 @@ function SessionDetailModal({
   );
 
   const messages = events !== null ? events : fallbackMessages;
+  const activePendingQ = s.pendingQuestion?.questions[s.pendingQuestion.activeIndex ?? 0] ?? null;
+  const visibleMessages = useMemo(() => {
+    if (!activePendingQ || messages.length === 0) return messages;
+    const last = messages[messages.length - 1];
+    if (last && last.text.trim().startsWith(activePendingQ.question.trim())) {
+      return messages.slice(0, -1);
+    }
+    return messages;
+  }, [messages, activePendingQ]);
 
   // Scroll straight to the latest message on open, once detail loads, and when replying (WhatsApp-style).
   useEffect(() => {
     const el = bodyRef.current;
     if (!el) return;
-    const key = `${s.id}:${events !== null ? "loaded" : "fallback"}`;
+    const key = `${s.id}:${events !== null ? "loaded" : "fallback"}:${s.pendingQuestion?.activeIndex ?? "none"}`;
     const isInitialForSession = scrolledSessionRef.current !== key;
     const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
     if (isInitialForSession || nearBottom || sentReplies.length > 0) {
@@ -221,7 +231,7 @@ function SessionDetailModal({
       });
       scrolledSessionRef.current = key;
     }
-  }, [s.id, events, messages.length, sentReplies.length]);
+  }, [s.id, events, visibleMessages.length, sentReplies.length, s.pendingQuestion]);
 
   return (
     <div className="msheet-backdrop" onClick={onClose} role="dialog" aria-modal="true">
@@ -274,11 +284,11 @@ function SessionDetailModal({
         </div>
 
         <div className="msheet-body" ref={bodyRef}>
-          {messages.length === 0 ? (
+          {visibleMessages.length === 0 && !s.pendingQuestion ? (
             <div className="mempty">Sin mensajes explícitos del agente todavía.</div>
           ) : (
-            messages.map((m, idx) => {
-              const isLastWait = isWait && idx === messages.length - 1;
+            visibleMessages.map((m, idx) => {
+              const isLastWait = isWait && !s.pendingQuestion && idx === visibleMessages.length - 1;
               return (
                 <div
                   key={idx}
@@ -300,6 +310,19 @@ function SessionDetailModal({
             })
           )}
 
+          {s.pendingQuestion && (
+            <PendingQuestionCard
+              question={s.pendingQuestion}
+              tmuxSession={s.tmuxSession}
+              mobile
+              onAnswered={(summary) => {
+                setSentReplies((prev) => [...prev, { at: new Date().toISOString(), text: summary }]);
+                onReplied();
+                window.setTimeout(() => onReplied(), 900);
+              }}
+            />
+          )}
+
           {sentReplies.map((r, i) => (
             <div key={`sent-${i}`} className="mmsg user-sent">
               <div className="mmsg-head">
@@ -314,16 +337,18 @@ function SessionDetailModal({
         </div>
 
         {s.tmuxSession ? (
-          <div className="msheet-foot">
-            <QuickReply
-              tmuxSession={s.tmuxSession}
-              mobile
-              onSent={(text) => {
-                setSentReplies((prev) => [...prev, { at: new Date().toISOString(), text }]);
-                onReplied();
-              }}
-            />
-          </div>
+          !s.pendingQuestion && (
+            <div className="msheet-foot">
+              <QuickReply
+                tmuxSession={s.tmuxSession}
+                mobile
+                onSent={(text) => {
+                  setSentReplies((prev) => [...prev, { at: new Date().toISOString(), text }]);
+                  onReplied();
+                }}
+              />
+            </div>
+          )
         ) : (
           <div className="msheet-foot readonly">
             Sesión iniciada fuera de tmux · solo lectura desde mobile
@@ -1570,8 +1595,11 @@ export function MobileDispatch() {
   const renderSessionCard = (s: Session, kind: "wait" | "work") => {
     const proj = projectOf(s);
     const running = runningSummary(s);
-    const preview =
-      kind === "work" && running !== ""
+    const pq = s.pendingQuestion;
+    const activeQ = pq?.questions[pq.activeIndex ?? 0];
+    const preview = activeQ?.question
+      ? `? ${firstLine(activeQ.question)}`
+      : kind === "work" && running !== ""
         ? `◆ ${running}`
         : firstLine(plain(lastAgentText(s)));
 
@@ -1620,7 +1648,9 @@ export function MobileDispatch() {
           {preview && <div className="msess-preview">{preview}</div>}
           <div className="msess-foot">
             {s.tmuxSession ? (
-              <span className="mtag tmux mono">tmux · responder</span>
+              <span className="mtag tmux mono">
+                {s.pendingQuestion ? "tmux · responder pregunta" : "tmux · responder"}
+              </span>
             ) : (
               <span className="msess-ro">solo lectura</span>
             )}

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CONFIG_DIR, type AppConfig } from "./config.js";
 import { openTerminalTab } from "./open.js";
+import type { FleetSession, PendingQuestion } from "./types.js";
 
 const run = promisify(execFile);
 
@@ -38,6 +39,33 @@ export interface DispatchProviderInfo {
 
 export type TmuxDispatchState = "running" | "needs_trust" | "finished" | "ended";
 
+export interface TmuxInteractiveOption {
+  num: number;
+  label: string;
+  description: string;
+  focused: boolean;
+  selected: boolean;
+  hasCheckbox: boolean;
+  isCustom: boolean;
+  isSubmit: boolean;
+}
+
+export interface TmuxInteractivePrompt {
+  header?: string;
+  question: string;
+  multiSelect: boolean;
+  allowCustom: boolean;
+  focusedNum: number;
+  options: TmuxInteractiveOption[];
+}
+
+export interface AnswerTmuxPromptInput {
+  optionIndex?: number;
+  optionIndices?: number[];
+  customText?: string;
+  cancel?: boolean;
+}
+
 export interface DispatchRecord {
   id: string;
   at: string;
@@ -54,6 +82,7 @@ export interface DispatchRecord {
   alive?: boolean;
   tmuxState?: TmuxDispatchState;
   paneSnippet?: string;
+  interactivePrompt?: TmuxInteractivePrompt | null;
 }
 
 export interface DispatchOptionsResponse {
@@ -375,12 +404,195 @@ const TRUST_PROMPT_RE =
   /Quick safety check|Yes, I trust this folder|Yes, add it|No, start without it|Do you trust the contents of this directory|trust this directory/i;
 const FINISHED_RE = /\[agent-board\] Sesión finalizada/;
 const SAFE_TMUX_NAME_RE = /^ab-[a-z0-9-]+$/;
+const DIVIDER_RE = /^\s*[─━═]{20,}\s*$/;
+const PROMPT_FOOTER_RE =
+  /to navigate|enter to select|enter to confirm|esc to cancel|space to toggle|tab to|to submit/i;
+const OPTION_LINE_RE = /^(\s*)([❯›>])?\s*(\d+)\.\s+(?:\[([ xX✓✔])\]\s*)?(.+)$/;
+const ASK_HEADER_RE = /^Ask\s*[·•:\-]\s*(.+)$/i;
+const CUSTOM_OPTION_RE =
+  /^(?:Type something else|Other|Chat about this|Tell Claude what to do differently|Write (?:something else|your own|a custom))/i;
+const SUBMIT_OPTION_RE = /^(?:Submit(?: answers)?|Next|Confirm|Done)$/i;
+const IDLE_STATUS_BAR_RE = /Model:\s*\S+.*Context:|auto mode on/i;
+
+export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePrompt | null {
+  if (!stdout || FINISHED_RE.test(stdout) || TRUST_PROMPT_RE.test(stdout)) return null;
+
+  const rawLines = stdout.replace(/\r\n/g, "\n").split("\n");
+  while (rawLines.length > 0 && rawLines[rawLines.length - 1].trim() === "") rawLines.pop();
+  if (rawLines.length === 0) return null;
+
+  let startIdx = 0;
+  for (let i = rawLines.length - 1; i >= 0; i--) {
+    if (DIVIDER_RE.test(rawLines[i])) {
+      startIdx = i + 1;
+      break;
+    }
+  }
+  let block = rawLines.slice(startIdx);
+  const nonEmptyCount = block.filter((l) => l.trim() !== "").length;
+  if (nonEmptyCount < 3) {
+    block = rawLines.slice(-35);
+  }
+
+  // Normal idle Claude CLI prompt ends with the status bar (`Model: ... | Context: ...`).
+  if (block.slice(-5).some((l) => IDLE_STATUS_BAR_RE.test(l))) return null;
+
+  // Require an interactive navigation/selection footer near the bottom so normal
+  // numbered lists in agent prose are never mistaken for an interactive menu.
+  let footerIdx = -1;
+  let checkedNonEmpty = 0;
+  for (let i = block.length - 1; i >= 0 && checkedNonEmpty < 4; i--) {
+    const trimmed = block[i].trim();
+    if (trimmed === "") continue;
+    checkedNonEmpty++;
+    if (PROMPT_FOOTER_RE.test(trimmed)) {
+      footerIdx = i;
+      break;
+    }
+  }
+  if (footerIdx === -1) return null;
+
+  const footerText = block[footerIdx].trim();
+  const body = block.slice(0, footerIdx);
+
+  let header = "";
+  const questionLines: string[] = [];
+  const options: TmuxInteractiveOption[] = [];
+
+  for (const rawLine of body) {
+    const trimmed = rawLine.trim();
+    if (trimmed === "" || DIVIDER_RE.test(trimmed)) continue;
+
+    const m = rawLine.match(OPTION_LINE_RE);
+    if (m) {
+      const num = Number(m[3]);
+      if (num === options.length + 1) {
+        const label = m[5].trim();
+        const checkbox = m[4];
+        options.push({
+          num,
+          label,
+          description: "",
+          focused: Boolean(m[2]),
+          selected: checkbox !== undefined && checkbox.trim() !== "",
+          hasCheckbox: checkbox !== undefined,
+          isCustom: CUSTOM_OPTION_RE.test(label),
+          isSubmit: SUBMIT_OPTION_RE.test(label),
+        });
+        continue;
+      }
+    }
+
+    if (options.length === 0) {
+      if (header === "") {
+        const hm = trimmed.match(ASK_HEADER_RE);
+        if (hm) {
+          header = hm[1].trim();
+          continue;
+        }
+      }
+      // Skip multi-question tab navigation bars (e.g. "← □ Q1 □ Q2 ✓ Submit →").
+      if (/^←.*→$/.test(trimmed)) continue;
+      const cleaned = trimmed.replace(/^[│┃]\s*/, "").trim();
+      if (cleaned !== "") questionLines.push(cleaned);
+    } else if (/^\s{3,}/.test(rawLine) && !PROMPT_FOOTER_RE.test(trimmed)) {
+      const cur = options[options.length - 1];
+      cur.description = cur.description !== "" ? `${cur.description} ${trimmed}` : trimmed;
+    }
+  }
+
+  if (options.length < 2) return null;
+  const focused = options.find((o) => o.focused);
+  if (!focused) return null;
+
+  return {
+    ...(header !== "" ? { header } : {}),
+    question: questionLines.join("\n").trim(),
+    multiSelect: options.some((o) => o.hasCheckbox) || /space to toggle/i.test(footerText),
+    allowCustom: options.some((o) => o.isCustom),
+    focusedNum: focused.num,
+    options,
+  };
+}
+
+function normalizeForMatch(s: string): string {
+  return s.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function panePromptToPendingQuestion(panePrompt: TmuxInteractivePrompt, at?: string): PendingQuestion {
+  const options = panePrompt.options
+    .filter((o) => !o.isCustom)
+    .map((o) => ({
+      label: o.label,
+      ...(o.description !== "" ? { description: o.description } : {}),
+    }));
+  return {
+    kind: "prompt",
+    questions: [
+      {
+        ...(panePrompt.header ? { header: panePrompt.header } : {}),
+        question: panePrompt.question || "Confirmación requerida en la terminal",
+        multiSelect: panePrompt.multiSelect,
+        options,
+      },
+    ],
+    activeIndex: 0,
+    allowCustom: panePrompt.allowCustom,
+    ...(at ? { at } : {}),
+  };
+}
+
+export function enrichSessionWithTmuxPrompt(
+  session: FleetSession,
+  panePrompt: TmuxInteractivePrompt | null
+): FleetSession {
+  if (!panePrompt) return session;
+
+  const existing = session.pendingQuestion ?? null;
+  let pendingQuestion: PendingQuestion;
+
+  if (existing && existing.questions.length > 0) {
+    const paneQ = normalizeForMatch(panePrompt.question);
+    const paneHeader = normalizeForMatch(panePrompt.header ?? "");
+    const paneFirstOpt = normalizeForMatch(panePrompt.options[0]?.label ?? "");
+
+    const matchedIdx = existing.questions.findIndex((q) => {
+      const nq = normalizeForMatch(q.question);
+      if (paneQ !== "" && nq !== "" && (nq.includes(paneQ) || paneQ.includes(nq))) return true;
+      const nh = normalizeForMatch(q.header ?? "");
+      if (paneHeader !== "" && nh !== "" && paneHeader === nh) return true;
+      const nFirst = normalizeForMatch(q.options[0]?.label ?? "");
+      if (paneFirstOpt !== "" && nFirst !== "" && paneFirstOpt === nFirst) return true;
+      return false;
+    });
+
+    if (matchedIdx !== -1) {
+      pendingQuestion = {
+        ...existing,
+        activeIndex: matchedIdx,
+        allowCustom: panePrompt.allowCustom || existing.allowCustom,
+      };
+    } else {
+      // E.g. multi-question review/submit screen or a separate permission prompt.
+      pendingQuestion = panePromptToPendingQuestion(panePrompt, existing.at ?? session.lastActivity);
+    }
+  } else {
+    pendingQuestion = panePromptToPendingQuestion(panePrompt, session.lastActivity);
+  }
+
+  return {
+    ...session,
+    status: "waiting_user",
+    liveStatus: "waiting_input",
+    pendingQuestion,
+  };
+}
 
 async function inspectTmuxPane(
   tmuxBin: string,
   sessionName: string
-): Promise<{ state: TmuxDispatchState; snippet: string }> {
-  const { stdout } = await run(tmuxBin, ["capture-pane", "-t", sessionName, "-p", "-S", "-40"]).catch(
+): Promise<{ state: TmuxDispatchState; snippet: string; interactivePrompt: TmuxInteractivePrompt | null }> {
+  const { stdout } = await run(tmuxBin, ["capture-pane", "-t", sessionName, "-p", "-S", "-45"]).catch(
     () => ({ stdout: "" })
   );
   const lines = stdout
@@ -388,7 +600,7 @@ async function inspectTmuxPane(
     .map((l) => l.trim())
     .filter((l) => l !== "" && !/^[─━═\-]+$/.test(l));
   const snippet = lines.slice(-2).join(" · ").slice(0, 140);
-  if (FINISHED_RE.test(stdout)) return { state: "finished", snippet };
+  if (FINISHED_RE.test(stdout)) return { state: "finished", snippet, interactivePrompt: null };
   if (TRUST_PROMPT_RE.test(stdout)) {
     const folderMatch = stdout.match(/Accessing workspace:\s*\n+\s*(\/[^\n]+)/i) ??
       stdout.match(/(?:directory|folder):\s*(\/[^\n]+)/i);
@@ -396,9 +608,11 @@ async function inspectTmuxPane(
     return {
       state: "needs_trust",
       snippet: folder ? `Confirmar confianza para ${folder}` : "Confirmar confianza de carpeta en CLI",
+      interactivePrompt: null,
     };
   }
-  return { state: "running", snippet };
+  const interactivePrompt = parseTmuxInteractivePrompt(stdout);
+  return { state: "running", snippet, interactivePrompt };
 }
 
 export async function readRecentDispatches(tmuxBin: string | null, limit = 12): Promise<DispatchRecord[]> {
@@ -423,10 +637,16 @@ export async function readRecentDispatches(tmuxBin: string | null, limit = 12): 
     latest.map(async (rec) => {
       const alive = aliveSet.has(rec.tmuxSession);
       if (!alive || !tmuxBin) {
-        return { ...rec, alive: false, tmuxState: "ended" as const };
+        return { ...rec, alive: false, tmuxState: "ended" as const, interactivePrompt: null };
       }
       const info = await inspectTmuxPane(tmuxBin, rec.tmuxSession);
-      return { ...rec, alive: true, tmuxState: info.state, paneSnippet: info.snippet };
+      return {
+        ...rec,
+        alive: true,
+        tmuxState: info.state,
+        paneSnippet: info.snippet,
+        interactivePrompt: info.interactivePrompt,
+      };
     })
   );
 }
@@ -702,6 +922,165 @@ export async function respondToTmuxTrust(
   await delay(350);
   const after = await inspectTmuxPane(tmuxBin, tmuxSession);
   return { tmuxSession, action: "trusted", tmuxState: after.state };
+}
+
+async function pasteIntoTmux(tmuxBin: string, tmuxSession: string, text: string): Promise<void> {
+  await fs.mkdir(DISPATCH_DIR, { recursive: true, mode: 0o700 });
+  const tag = crypto.randomBytes(4).toString("hex");
+  const bufName = `ab-ans-${tag}`;
+  const tmpFile = path.join(DISPATCH_DIR, `.ans-${tag}.txt`);
+  await fs.writeFile(tmpFile, text, { mode: 0o600 });
+  try {
+    await run(tmuxBin, ["load-buffer", "-b", bufName, tmpFile]);
+    await run(tmuxBin, ["paste-buffer", "-d", "-b", bufName, "-t", tmuxSession]);
+  } finally {
+    await fs.unlink(tmpFile).catch(() => {});
+  }
+}
+
+async function moveTmuxCursor(
+  tmuxBin: string,
+  tmuxSession: string,
+  fromNum: number,
+  toNum: number
+): Promise<number> {
+  if (fromNum === toNum) return toNum;
+  const key = toNum > fromNum ? "Down" : "Up";
+  const steps = Math.min(Math.abs(toNum - fromNum), 20);
+  for (let i = 0; i < steps; i++) {
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, key]);
+    await delay(80);
+  }
+  return toNum;
+}
+
+export async function answerTmuxPrompt(
+  cfg: AppConfig,
+  tmuxSession: string,
+  input: AnswerTmuxPromptInput
+): Promise<{ tmuxSession: string; answeredAt: string; nextPrompt: TmuxInteractivePrompt | null }> {
+  if (!SAFE_TMUX_NAME_RE.test(tmuxSession)) {
+    throw new Error("Nombre de sesión tmux inválido");
+  }
+  const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
+    "/opt/homebrew/bin/tmux",
+    "/usr/local/bin/tmux",
+    "/usr/bin/tmux",
+  ]);
+  if (!tmuxBin) throw new Error("tmux no disponible");
+
+  const alive = await activeTmuxSessions(tmuxBin);
+  if (!alive.has(tmuxSession)) {
+    throw new Error(`La sesión ${tmuxSession} ya no está activa`);
+  }
+
+  const pane = await inspectTmuxPane(tmuxBin, tmuxSession);
+  if (pane.state === "needs_trust") {
+    throw new Error("Primero aprobá la confianza de la carpeta");
+  }
+  if (pane.state === "finished") {
+    throw new Error("La sesión CLI ya finalizó");
+  }
+  const prompt = pane.interactivePrompt;
+  if (!prompt) {
+    throw new Error("No se detectó una pregunta interactiva activa en la terminal");
+  }
+
+  if (input.cancel === true) {
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Escape"]);
+    await delay(300);
+    const after = await inspectTmuxPane(tmuxBin, tmuxSession);
+    return { tmuxSession, answeredAt: new Date().toISOString(), nextPrompt: after.interactivePrompt };
+  }
+
+  const cleanCustom = typeof input.customText === "string" ? input.customText.replace(/\s+/g, " ").trim() : "";
+  if (cleanCustom.length > 4000) {
+    throw new Error("La respuesta es demasiado larga");
+  }
+
+  const customOpt = prompt.options.find((o) => o.isCustom) ?? null;
+  const submitOpt = prompt.options.find((o) => o.isSubmit) ?? null;
+  const selectable = prompt.options.filter((o) => !o.isCustom && !o.isSubmit);
+
+  const enterCustomText = async (text: string, placeholderLabel: string) => {
+    await pasteIntoTmux(tmuxBin, tmuxSession, text);
+    await delay(180);
+    // Some TUIs accept typing inline once the custom row is focused, while others
+    // require pressing Enter first to open the text input. Verify with capture-pane.
+    const { stdout: checkOut } = await run(tmuxBin, ["capture-pane", "-t", tmuxSession, "-p", "-S", "-30"]).catch(
+      () => ({ stdout: "" })
+    );
+    const probe = text.slice(0, Math.min(text.length, 14));
+    const landed = probe !== "" && checkOut.includes(probe);
+    if (!landed && checkOut.includes(placeholderLabel)) {
+      await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
+      await delay(150);
+      await pasteIntoTmux(tmuxBin, tmuxSession, text);
+      await delay(180);
+    }
+  };
+
+  if (prompt.multiSelect) {
+    const rawIndices = Array.isArray(input.optionIndices)
+      ? input.optionIndices
+      : typeof input.optionIndex === "number"
+        ? [input.optionIndex]
+        : [];
+    const desired = new Set(
+      rawIndices.filter((n) => Number.isInteger(n) && n >= 0 && n < selectable.length)
+    );
+    if (desired.size === 0 && cleanCustom === "") {
+      throw new Error("Seleccioná al menos una opción o escribí una respuesta");
+    }
+
+    let cur = prompt.focusedNum;
+    for (let i = 0; i < selectable.length; i++) {
+      const opt = selectable[i];
+      const want = desired.has(i);
+      if (opt.selected !== want) {
+        cur = await moveTmuxCursor(tmuxBin, tmuxSession, cur, opt.num);
+        await delay(60);
+        await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Space"]);
+        await delay(90);
+      }
+    }
+    if (cleanCustom !== "") {
+      if (!customOpt) throw new Error("Esta pregunta no admite texto libre");
+      cur = await moveTmuxCursor(tmuxBin, tmuxSession, cur, customOpt.num);
+      await delay(100);
+      await enterCustomText(cleanCustom, customOpt.label);
+    }
+    if (submitOpt) {
+      cur = await moveTmuxCursor(tmuxBin, tmuxSession, cur, submitOpt.num);
+      await delay(80);
+    }
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
+  } else if (cleanCustom !== "") {
+    if (!customOpt) throw new Error("Esta pregunta no admite texto libre");
+    await moveTmuxCursor(tmuxBin, tmuxSession, prompt.focusedNum, customOpt.num);
+    await delay(120);
+    await enterCustomText(cleanCustom, customOpt.label);
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
+  } else if (typeof input.optionIndex === "number" && Number.isInteger(input.optionIndex)) {
+    const nonCustom = prompt.options.filter((o) => !o.isCustom);
+    const target = nonCustom[input.optionIndex];
+    if (!target) {
+      throw new Error(`Opción #${input.optionIndex + 1} fuera de rango`);
+    }
+    await moveTmuxCursor(tmuxBin, tmuxSession, prompt.focusedNum, target.num);
+    await delay(100);
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
+  } else {
+    throw new Error("Indicá una opción o escribí una respuesta");
+  }
+
+  await delay(350);
+  const after = await inspectTmuxPane(tmuxBin, tmuxSession);
+  return {
+    tmuxSession,
+    answeredAt: new Date().toISOString(),
+    nextPrompt: after.interactivePrompt,
+  };
 }
 
 export async function listDispatchOptions(cfg: AppConfig): Promise<DispatchOptionsResponse> {

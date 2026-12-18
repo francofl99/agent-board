@@ -279,3 +279,115 @@ test("parseAntigravitySession normalizes created_at and ignores later file mtime
     await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("parseSession detects pending AskUserQuestion as waiting_user and exposes structured options", async () => {
+  const askTs = "2026-12-18T18:54:00.000Z";
+  await withTempFile(
+    "claude-ask-pending.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-18T18:53:12.000Z",
+        cwd: "/Users/franco/Projects/Picallex/coherence",
+        message: { role: "user", content: "Revisá este hilo de Slack" },
+      },
+      {
+        type: "assistant",
+        timestamp: askTs,
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_1",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    header: "Ajuste",
+                    question: "¿Qué ajusto?",
+                    multiSelect: false,
+                    options: [
+                      { label: "Opción A (Recommended)", description: "Detalle A" },
+                      { label: "Opción B", description: "Detalle B" },
+                    ],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      { type: "mode", mode: "auto" },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "coherence");
+      assert.ok(s);
+      assert.equal(s.status, "waiting_user");
+      assert.equal(s.lastActivity, askTs);
+      assert.ok(s.pendingQuestion);
+      assert.equal(s.pendingQuestion.toolUseId, "toolu_ask_1");
+      assert.equal(s.pendingQuestion.kind, "ask_user");
+      assert.equal(s.pendingQuestion.allowCustom, true);
+      assert.equal(s.pendingQuestion.questions.length, 1);
+      assert.equal(s.pendingQuestion.questions[0].header, "Ajuste");
+      assert.equal(s.pendingQuestion.questions[0].question, "¿Qué ajusto?");
+      assert.equal(s.pendingQuestion.questions[0].options.length, 2);
+      assert.equal(s.pendingQuestion.questions[0].options[0].description, "Detalle A");
+      assert.ok(s.preview.includes("¿Qué ajusto?"));
+      assert.ok(s.recentMessages.some((m) => m.role === "assistant" && m.text.includes("¿Qué ajusto?")));
+    }
+  );
+});
+
+test("parseSession clears pendingQuestion once AskUserQuestion gets a tool_result", async () => {
+  await withTempFile(
+    "claude-ask-answered.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-18T18:53:12.000Z",
+        message: { role: "user", content: "Revisá esto" },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-18T18:54:00.000Z",
+        message: {
+          role: "assistant",
+          stop_reason: "tool_use",
+          content: [
+            {
+              type: "tool_use",
+              id: "toolu_ask_2",
+              name: "AskUserQuestion",
+              input: {
+                questions: [
+                  {
+                    question: "¿Cuál elegís?",
+                    options: [{ label: "A" }, { label: "B" }],
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      },
+      {
+        type: "user",
+        timestamp: "2026-12-18T18:55:00.000Z",
+        toolUseResult: { answers: { "¿Cuál elegís?": "A" } },
+        message: {
+          role: "user",
+          content: [{ type: "tool_result", tool_use_id: "toolu_ask_2", content: "User answered A" }],
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "coherence");
+      assert.ok(s);
+      assert.equal(s.status, "working");
+      assert.equal(s.pendingQuestion, null);
+    }
+  );
+});

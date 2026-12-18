@@ -270,3 +270,17 @@ export const respondToDispatchTrust = (tmuxSession: string, allow: boolean) =>
     `/api/dispatches/${encodeURIComponent(tmuxSession)}/trust`,
     { method: "POST", body: JSON.stringify({ allow }) }
   );
+
+export const answerDispatchPrompt = (
+  tmuxSession: string,
+  payload: {
+    optionIndex?: number;
+    optionIndices?: number[];
+    customText?: string;
+    cancel?: boolean;
+  }
+) =>
+  req<{ ok: boolean; tmuxSession: string; answeredAt: string }>(
+    `/api/dispatches/${encodeURIComponent(tmuxSession)}/answer`,
+    { method: "POST", body: JSON.stringify(payload) }
+  );

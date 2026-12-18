@@ -7,6 +7,27 @@ export type Client = "cli" | "desktop" | "";
 // Derived from the session's last real message event + file freshness.
 export type SessionStatus = "working" | "waiting_user" | "idle";
 
+export interface PendingQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingQuestionItem {
+  header?: string;
+  question: string;
+  multiSelect: boolean;
+  options: PendingQuestionOption[];
+}
+
+export interface PendingQuestion {
+  toolUseId?: string;
+  kind: "ask_user" | "prompt";
+  questions: PendingQuestionItem[];
+  activeIndex?: number;
+  allowCustom: boolean;
+  at?: string;
+}
+
 export interface RawSession {
   id: string;
   provider: Provider;
@@ -23,6 +44,7 @@ export interface RawSession {
   // Work the main agent handed off and has not got back yet: sub-agents still
   // running and background shell tasks still running. Finished ones are dropped.
   running: { id: string; name: string; kind: "agent" | "background"; startedAt: string }[];
+  pendingQuestion?: PendingQuestion | null;
   model: string; // last model used in the session
   tokensOut: number; // output tokens generated across the session
   tokensIn: number; // fresh input tokens (cache reads/writes counted apart)
@@ -46,6 +68,7 @@ export interface FleetSession extends RawSession {
   processName: string; // handle the CLI derived for the live process ("tiledesk-d1")
   pid: number | null; // set while the process is alive
   liveStatus: "working" | "waiting_input" | "idle" | "ended";
+  waitingReason?: string;
   costUsd: number;
   group: string; // user's own bucket, never touched by the refresh
   notes: string;

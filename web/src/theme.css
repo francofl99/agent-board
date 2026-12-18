@@ -1977,6 +1977,89 @@ button.tm-proj-pill:hover { border-color: var(--line2); background: var(--bg3); 
 .qreply-status.ok { color: var(--ok-ink); }
 .qreply-status.err { color: oklch(0.82 0.14 25); }
 
+/* pending interactive question card (AskUserQuestion / tmux prompts) - */
+.pq-card {
+  display: flex; flex-direction: column; gap: 10px;
+  padding: 13px 14px; border-radius: 10px;
+  background: var(--wait-row); border: 1px solid var(--wait-line);
+}
+.pq-card.mobile {
+  padding: 14px; border-radius: 13px; gap: 12px;
+}
+.pq-head {
+  display: flex; align-items: center; gap: 7px;
+  font-family: var(--mono); font-size: 11px; text-transform: uppercase;
+  letter-spacing: 0.06em; color: var(--wait-ink); font-weight: 600;
+}
+.pq-badge { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pq-step {
+  padding: 1px 6px; border-radius: 99px; font-size: 10.5px;
+  background: var(--bg2); border: 1px solid var(--line2); color: var(--dim);
+}
+.pq-at { color: var(--dim2); font-weight: 400; }
+.pq-cancel {
+  padding: 2px 7px; border-radius: 6px;
+  border: 1px solid var(--line2); background: var(--bg2); color: var(--dim);
+  font-family: var(--mono); font-size: 10.5px; cursor: pointer;
+}
+.pq-cancel:hover:not(:disabled) { border-color: var(--wait-ink); color: var(--txt); }
+.pq-cancel:disabled { opacity: 0.45; cursor: not-allowed; }
+.pq-question {
+  font-size: 13.5px; line-height: 1.5; color: var(--txt); font-weight: 500;
+  white-space: pre-wrap; word-break: break-word;
+}
+.pq-card.mobile .pq-question { font-size: 15px; line-height: 1.48; }
+.pq-options {
+  display: flex; flex-direction: column; gap: 7px;
+}
+.pq-opt {
+  display: flex; align-items: flex-start; gap: 10px; width: 100%;
+  text-align: left; padding: 9px 11px; border-radius: 9px;
+  border: 1px solid var(--line2); background: var(--bg2); color: var(--txt);
+  cursor: pointer; transition: border-color 120ms ease, background 120ms ease;
+}
+.pq-card.mobile .pq-opt { padding: 12px; border-radius: 11px; gap: 11px; }
+.pq-opt:hover:not(:disabled):not(.readonly),
+.pq-opt:active:not(:disabled):not(.readonly) {
+  border-color: var(--acc); background: var(--bg3);
+}
+.pq-opt.checked {
+  border-color: var(--acc); background: var(--bg3);
+}
+.pq-opt.readonly { cursor: default; opacity: 0.92; }
+.pq-opt:disabled { opacity: 0.55; cursor: not-allowed; }
+.pq-opt-num {
+  flex: none; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; margin-top: 1px; border-radius: 6px;
+  background: var(--bg); border: 1px solid var(--line2);
+  font-size: 11.5px; font-weight: 600; color: var(--wait-ink);
+}
+.pq-opt.checked .pq-opt-num {
+  background: var(--acc); border-color: var(--acc); color: var(--acc-ink);
+}
+.pq-opt-body {
+  display: flex; flex-direction: column; gap: 3px; min-width: 0; flex: 1;
+}
+.pq-opt-label {
+  font-size: 13px; font-weight: 600; line-height: 1.35; color: var(--txt);
+  word-break: break-word;
+}
+.pq-card.mobile .pq-opt-label { font-size: 14.5px; }
+.pq-opt-desc {
+  font-size: 12px; line-height: 1.45; color: var(--dim);
+  word-break: break-word;
+}
+.pq-card.mobile .pq-opt-desc { font-size: 13px; }
+.pq-custom { margin-top: 2px; }
+.pq-multi-foot {
+  display: flex; flex-direction: column; gap: 8px; margin-top: 2px;
+}
+.pq-submit { height: 34px; }
+.pq-card.mobile .pq-submit { height: 42px; }
+.pq-ro-note {
+  font-size: 11.5px; color: var(--dim2);
+}
+
 .msg-link {
   color: var(--acc); text-decoration: underline; text-underline-offset: 2px;
   word-break: break-word;

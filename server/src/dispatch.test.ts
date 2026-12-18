@@ -1,0 +1,188 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { enrichSessionWithTmuxPrompt, parseTmuxInteractivePrompt } from "./dispatch.js";
+import type { FleetSession } from "./types.js";
+
+function baseSession(overrides: Partial<FleetSession> = {}): FleetSession {
+  return {
+    id: "sess-1",
+    provider: "claude",
+    client: "cli",
+    status: "working",
+    projectSlug: "coherence",
+    projectPath: "/tmp/coherence",
+    gitBranch: "main",
+    title: "Test",
+    preview: "",
+    lastMessage: "",
+    lastMessageRole: "assistant",
+    pullRequests: [],
+    running: [],
+    pendingQuestion: null,
+    model: "claude-opus",
+    tokensOut: 0,
+    tokensIn: 0,
+    cacheReadTokens: 0,
+    cacheWriteTokens: 0,
+    startedAt: "2026-12-18T18:53:00.000Z",
+    recentMessages: [],
+    scheduledTask: "",
+    syncKey: "sess-1",
+    messageCount: 2,
+    lastActivity: "2026-12-18T18:54:00.000Z",
+    sizeBytes: 100,
+    active: true,
+    filePath: "/tmp/sess-1.jsonl",
+    name: "Test",
+    processName: "",
+    pid: 123,
+    liveStatus: "working",
+    costUsd: 0,
+    group: "",
+    notes: "",
+    dismissed: false,
+    dismissedAt: "",
+    ...overrides,
+  };
+}
+
+test("parseTmuxInteractivePrompt parses Claude Code AskUserQuestion pane", () => {
+  const pane = [
+    "⏺ Radar marcó la tarea de Jira como sin respaldo.",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  Ask · Ajuste",
+    "",
+    "  │ Radar mandó «Tarea de Jira sin respaldo» por la nota «Lo escalé a Meli». ¿Qué ajusto?",
+    "  ❯ 1. Escalar a persona no cuenta (Recommended)",
+    "       «Escalé/pasé a <Nombre>» deja de contar como tarea de Jira.",
+    "    2. Solo bajar la espera",
+    "       El aviso se mantiene, pero se acorta la espera de 24 h.",
+    "    3. Las dos cosas",
+    "       Excluir las escaladas a una persona y además acortar la espera.",
+    "    4. Type something else",
+    "",
+    "  ↑/↓ to navigate · enter to select · esc to cancel",
+  ].join("\n");
+
+  const parsed = parseTmuxInteractivePrompt(pane);
+  assert.ok(parsed);
+  assert.equal(parsed.header, "Ajuste");
+  assert.equal(
+    parsed.question,
+    "Radar mandó «Tarea de Jira sin respaldo» por la nota «Lo escalé a Meli». ¿Qué ajusto?"
+  );
+  assert.equal(parsed.focusedNum, 1);
+  assert.equal(parsed.multiSelect, false);
+  assert.equal(parsed.allowCustom, true);
+  assert.equal(parsed.options.length, 4);
+  assert.equal(parsed.options[0].label, "Escalar a persona no cuenta (Recommended)");
+  assert.equal(parsed.options[0].description, "«Escalé/pasé a <Nombre>» deja de contar como tarea de Jira.");
+  assert.equal(parsed.options[0].focused, true);
+  assert.equal(parsed.options[3].isCustom, true);
+});
+
+test("parseTmuxInteractivePrompt parses permission prompt and multi-select checkboxes", () => {
+  const permPane = [
+    "────────────────────────────────────────────────────────────",
+    "  Do you want to proceed?",
+    "  ❯ 1. Yes",
+    "    2. Yes, and don't ask again for git push",
+    "    3. No",
+    "",
+    "  Esc to cancel",
+  ].join("\n");
+
+  const perm = parseTmuxInteractivePrompt(permPane);
+  assert.ok(perm);
+  assert.equal(perm.question, "Do you want to proceed?");
+  assert.equal(perm.multiSelect, false);
+  assert.equal(perm.allowCustom, false);
+  assert.equal(perm.options.length, 3);
+  assert.equal(perm.focusedNum, 1);
+
+  const multiPane = [
+    "────────────────────────────────────────────────────────────",
+    "  Ask · Features",
+    "  │ ¿Cuáles activamos?",
+    "    1. [✓] Logs",
+    "  ❯ 2. [ ] Métricas",
+    "    3. [ ] Alertas",
+    "    4. Type something else",
+    "",
+    "  Space to toggle · Enter to submit · Esc to cancel",
+  ].join("\n");
+
+  const multi = parseTmuxInteractivePrompt(multiPane);
+  assert.ok(multi);
+  assert.equal(multi.multiSelect, true);
+  assert.equal(multi.focusedNum, 2);
+  assert.equal(multi.options[0].selected, true);
+  assert.equal(multi.options[1].selected, false);
+  assert.equal(multi.allowCustom, true);
+});
+
+test("parseTmuxInteractivePrompt returns null for idle Claude CLI pane and plain prose lists", () => {
+  const idlePane = [
+    "⏺ Abrí los dos PRs:",
+    "  1. Radar: https://github.com/org/repo/pull/1",
+    "  2. Galaxy: https://github.com/org/repo/pull/2",
+    "────────────────────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────────────────────",
+    "  Model: Opus 5.5 | Context: [███░░░░░] 174k/1.0M (17%)",
+    "  ⏵⏵ auto mode on (shift+tab to cycle)",
+  ].join("\n");
+
+  assert.equal(parseTmuxInteractivePrompt(idlePane), null);
+
+  const proseOnly = [
+    "Opciones:",
+    "  1. Primera",
+    "  2. Segunda",
+  ].join("\n");
+  assert.equal(parseTmuxInteractivePrompt(proseOnly), null);
+});
+
+test("enrichSessionWithTmuxPrompt flips working session to waiting_input and tracks multi-question step", () => {
+  const perm = parseTmuxInteractivePrompt(
+    [
+      "────────────────────────────────────────────────────────────",
+      "  Do you want to run npm test?",
+      "  ❯ 1. Yes",
+      "    2. No",
+      "  Esc to cancel",
+    ].join("\n")
+  );
+  const enrichedPerm = enrichSessionWithTmuxPrompt(baseSession(), perm);
+  assert.equal(enrichedPerm.liveStatus, "waiting_input");
+  assert.equal(enrichedPerm.pendingQuestion?.kind, "prompt");
+  assert.equal(enrichedPerm.pendingQuestion?.questions[0].options.length, 2);
+
+  const multiAskSession = baseSession({
+    status: "waiting_user",
+    liveStatus: "waiting_input",
+    pendingQuestion: {
+      toolUseId: "t1",
+      kind: "ask_user",
+      allowCustom: true,
+      questions: [
+        { header: "Paso 1", question: "¿Primera pregunta?", multiSelect: false, options: [{ label: "A" }, { label: "B" }] },
+        { header: "Paso 2", question: "¿Segunda pregunta?", multiSelect: false, options: [{ label: "C", description: "Desc completa C" }, { label: "D" }] },
+      ],
+    },
+  });
+  const step2Pane = parseTmuxInteractivePrompt(
+    [
+      "────────────────────────────────────────────────────────────",
+      "  Ask · Paso 2",
+      "  │ ¿Segunda pregunta?",
+      "  ❯ 1. C",
+      "    2. D",
+      "    3. Type something else",
+      "  ↑/↓ to navigate · enter to select · esc to cancel",
+    ].join("\n")
+  );
+  const enrichedStep2 = enrichSessionWithTmuxPrompt(multiAskSession, step2Pane);
+  assert.equal(enrichedStep2.pendingQuestion?.activeIndex, 1);
+  assert.equal(enrichedStep2.pendingQuestion?.questions[1].options[0].description, "Desc completa C");
+});

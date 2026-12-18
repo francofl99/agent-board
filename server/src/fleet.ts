@@ -132,6 +132,8 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
     let projectSlug = raw.projectSlug === "codex" && projectPath !== null ? projectPath : raw.projectSlug;
     let gitBranch = raw.gitBranch;
     let running = raw.running;
+    let pendingQuestion = raw.pendingQuestion ?? null;
+    let waitingReason = "";
     let alive: boolean;
     let curatedName = "";
 
@@ -155,6 +157,14 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
     } else {
       alive = proc !== null;
       running = alive ? raw.running : [];
+      if (alive && proc !== null && proc.status === "waiting") {
+        status = "waiting_user";
+        waitingReason = proc.waitingFor || "Esperando confirmación";
+      }
+    }
+    if (!alive) {
+      pendingQuestion = null;
+      waitingReason = "";
     }
 
     sessions.push({
@@ -168,6 +178,8 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       // Nothing can still be running under a session whose process is gone: a
       // transcript abandoned mid-task would otherwise show ghosts forever.
       running,
+      pendingQuestion,
+      ...(waitingReason !== "" ? { waitingReason } : {}),
       name: sessionName({ ...raw, title }, proc, curatedName),
       processName: proc?.name ?? "",
       pid: proc?.pid ?? null,
