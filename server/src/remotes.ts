@@ -1,5 +1,6 @@
 import type { RemoteHostConfig } from "./config.js";
 import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
+import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
 import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
 import type { FleetSession } from "./types.js";
 
@@ -492,6 +493,62 @@ export async function proxyRemoteDispatchAction(
     ...res,
     tmuxSession: encodeRemoteId(remote.id, rawTmuxSession),
   };
+}
+
+export interface RemoteHostMetrics {
+  id: string;
+  name: string;
+  online: boolean;
+  rttMs?: number;
+  error?: string;
+  live?: NodeMetricsLive;
+  history?: NodeMetricsPayload["history"];
+}
+
+export async function fetchRemoteMetrics(
+  remote: RemoteHostConfig,
+  timeoutMs = 3500
+): Promise<RemoteHostMetrics> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, online: false };
+  }
+  const t0 = Date.now();
+  try {
+    const data = await remoteFetchJson<NodeMetricsPayload>(
+      remote.url,
+      remote.token,
+      "/api/node/metrics",
+      { method: "GET" },
+      timeoutMs
+    );
+    const rttMs = Math.max(1, Date.now() - t0);
+    if (!data?.live) {
+      return { id: remote.id, name: remote.name, online: false, error: "invalid metrics payload" };
+    }
+    return {
+      id: remote.id,
+      name: remote.name,
+      online: true,
+      rttMs,
+      live: data.live,
+      history: data.history,
+    };
+  } catch (e) {
+    return {
+      id: remote.id,
+      name: remote.name,
+      online: false,
+      error: (e as Error).message,
+    };
+  }
+}
+
+export async function fetchAllRemoteMetrics(
+  remotes: RemoteHostConfig[]
+): Promise<RemoteHostMetrics[]> {
+  const enabled = remotes.filter((r) => r.enabled);
+  if (enabled.length === 0) return [];
+  return Promise.all(enabled.map((r) => fetchRemoteMetrics(r)));
 }
 
 export async function testRemoteConnection(

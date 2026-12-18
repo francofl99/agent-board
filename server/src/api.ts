@@ -44,6 +44,7 @@ import {
 import {
   decodeRemoteId,
   fetchAllRemoteFleets,
+  fetchAllRemoteMetrics,
   fetchRemoteDetail,
   fetchRemoteDispatchOptions,
   getCachedRemoteStatus,
@@ -54,6 +55,7 @@ import {
   testRemoteConnection,
   validateRemoteUrl,
 } from "./remotes.js";
+import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
 import {
@@ -257,6 +259,19 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       tailscaleDnsName: ts?.dnsName ?? "",
       timeWindowDays: appCfg.timeWindowDays,
     });
+    return;
+  }
+
+  if (p === "/api/node/metrics" && req.method === "GET") {
+    const payload = await getNodeMetrics();
+    json(res, 200, payload);
+    return;
+  }
+
+  if (p === "/api/remotes/metrics" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const remotes = await fetchAllRemoteMetrics(appCfg.remotes);
+    json(res, 200, { remotes });
     return;
   }
 
@@ -1377,6 +1392,7 @@ server.listen(cfgPort, "127.0.0.1", () => {
   console.log(`Agent Board${NODE_MODE ? " (node mode)" : ""} → http://127.0.0.1:${cfgPort}`);
   warmTimeCache(cfg, { calendar: !NODE_MODE });
   if (NODE_MODE) {
+    startMetricsSampler();
     void (async () => {
       const [token, ts] = await Promise.all([
         resolveMobileToken(),
