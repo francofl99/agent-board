@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { createReadStream, promises as fs } from "node:fs";
 import http from "node:http";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
@@ -11,7 +12,7 @@ import {
   parseGoogleCredentialsJson,
   syncCalendar,
 } from "./calendar.js";
-import { loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig } from "./config.js";
+import { loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig, type RemoteHostConfig } from "./config.js";
 import {
   answerTmuxPrompt,
   attachTmuxDispatch,
@@ -24,10 +25,35 @@ import {
   readTailscaleSetup,
   replyToTmuxDispatch,
   respondToTmuxTrust,
+  type DispatchHostOptions,
   type DispatchProvider,
 } from "./dispatch.js";
-import { scanFleet } from "./fleet.js";
-import { defaultTarget, openLink, openSession, openTerminalTab, optionsFor, revealFile, type OpenTarget } from "./open.js";
+import { isDismissed, scanFleet } from "./fleet.js";
+import {
+  attachRemoteTmux,
+  defaultTarget,
+  openLink,
+  openRemoteSession,
+  openSession,
+  openTerminalTab,
+  optionsFor,
+  remoteDefaultTarget,
+  revealFile,
+  type OpenTarget,
+} from "./open.js";
+import {
+  decodeRemoteId,
+  fetchAllRemoteFleets,
+  fetchRemoteDetail,
+  fetchRemoteDispatchOptions,
+  getCachedRemoteStatus,
+  maskRemote,
+  proxyRemoteDispatchAction,
+  proxyRemoteDispatchLaunch,
+  sanitizeRemoteId,
+  testRemoteConnection,
+  validateRemoteUrl,
+} from "./remotes.js";
 import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
 import {
@@ -51,9 +77,9 @@ import { addNote, loadNotes } from "./notes.js";
 import { approvePr, ghLogin, livePr, prGateOf, prRefOf } from "./pr-review.js";
 import { sendReply, slackConfigured, targetOf } from "./slack.js";
 import { readTranscript } from "./timeline.js";
-import { addGroup, knownGroups, saveUserData } from "./store.js";
+import { addGroup, knownGroups, loadUserData, saveUserData, userDataFor } from "./store.js";
 import { loadThemes, THEMES_DIR } from "./themes.js";
-import { buildTimeReport, warmTimeCache } from "./time.js";
+import { buildTimeReport, collectLocalTimeEntries, warmTimeCache } from "./time.js";
 import {
   addManualEntry,
   deleteManualEntry,
@@ -62,6 +88,12 @@ import {
   updateManualEntry,
 } from "./time-store.js";
 import type { ScanResult } from "./fleet.js";
+import type { FleetSession } from "./types.js";
+
+const NODE_MODE =
+  process.argv.includes("--node") ||
+  process.env.AGENT_BOARD_NODE === "1" ||
+  process.env.AGENT_BOARD_NODE === "true";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = path.join(HERE, "..", "..", "web", "dist");
@@ -87,6 +119,7 @@ const MIME: Record<string, string> = {
 // The Fleet poll and a detail request that follows it would otherwise scan the same
 // transcripts twice within milliseconds.
 let last: { at: number; result: ScanResult } | null = null;
+let lastRemoteSessions = new Map<string, FleetSession>();
 const SCAN_TTL_MS = 1000;
 
 async function scan(): Promise<ScanResult> {
@@ -214,16 +247,175 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     authedRemote = true;
   }
 
+  if (p === "/api/node/info" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const ts = await readTailscaleSetup(appCfg).catch(() => null);
+    json(res, 200, {
+      hostname: os.hostname(),
+      platform: process.platform,
+      nodeMode: NODE_MODE,
+      tailscaleDnsName: ts?.dnsName ?? "",
+      timeWindowDays: appCfg.timeWindowDays,
+    });
+    return;
+  }
+
+  if (p === "/api/node/time-entries" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const gapRaw = url.searchParams.get("gap");
+    const gap = gapRaw !== null && gapRaw !== "" ? Number(gapRaw) : undefined;
+    const payload = await collectLocalTimeEntries(appCfg, {
+      from: url.searchParams.get("from") ?? undefined,
+      to: url.searchParams.get("to") ?? undefined,
+      gap: Number.isFinite(gap) ? gap : undefined,
+    });
+    json(res, 200, payload);
+    return;
+  }
+
+  if (p === "/api/remotes" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    json(res, 200, {
+      remotes: appCfg.remotes.map((r) => ({
+        ...maskRemote(r),
+        status: getCachedRemoteStatus(r),
+      })),
+    });
+    return;
+  }
+
+  if (p === "/api/remotes/test" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can test remotes" });
+      return;
+    }
+    const body = await readBody(req);
+    const appCfg = await loadAppConfig();
+    const existing =
+      typeof body?.id === "string" ? appCfg.remotes.find((r) => r.id === body.id) : undefined;
+    const rawUrl = typeof body?.url === "string" && body.url.trim() !== "" ? body.url : existing?.url ?? "";
+    const providedToken = typeof body?.token === "string" ? body.token.trim() : "";
+    const token =
+      providedToken !== "" && providedToken !== "••••••••" ? providedToken : existing?.token ?? "";
+    const result = await testRemoteConnection(rawUrl, token);
+    json(res, 200, result);
+    return;
+  }
+
+  if (p === "/api/remotes" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can manage remotes" });
+      return;
+    }
+    const body = await readBody(req);
+    const appCfg = await loadAppConfig();
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    let cleanUrl: string;
+    try {
+      cleanUrl = validateRemoteUrl(typeof body?.url === "string" ? body.url : "");
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+      return;
+    }
+    const baseId = sanitizeRemoteId(
+      typeof body?.id === "string" && body.id.trim() !== "" ? body.id : name || new URL(cleanUrl).hostname
+    );
+    if (!baseId || baseId === "local") {
+      json(res, 400, { error: "Nombre o ID de servidor inválido" });
+      return;
+    }
+    let id = baseId;
+    let n = 2;
+    while (appCfg.remotes.some((r) => r.id === id)) {
+      id = `${baseId}-${n++}`;
+    }
+    const nextRemote: RemoteHostConfig = {
+      id,
+      name: name || id,
+      url: cleanUrl,
+      token: typeof body?.token === "string" ? body.token.trim() : "",
+      sshHost: typeof body?.sshHost === "string" ? body.sshHost.trim() : "",
+      enabled: body?.enabled !== false,
+    };
+    const saved = await saveAppConfig({ remotes: [...appCfg.remotes, nextRemote] });
+    last = null;
+    json(res, 201, {
+      remote: { ...maskRemote(nextRemote), status: getCachedRemoteStatus(nextRemote) },
+      remotes: saved.remotes.map((r) => ({ ...maskRemote(r), status: getCachedRemoteStatus(r) })),
+    });
+    return;
+  }
+
+  const remoteMatch = p.match(/^\/api\/remotes\/([^/]+)$/);
+  if (remoteMatch !== null && (req.method === "PATCH" || req.method === "DELETE")) {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can manage remotes" });
+      return;
+    }
+    const remoteId = decodeURIComponent(remoteMatch[1]);
+    const appCfg = await loadAppConfig();
+    const idx = appCfg.remotes.findIndex((r) => r.id === remoteId);
+    if (idx === -1) {
+      json(res, 404, { error: "remote not found" });
+      return;
+    }
+    if (req.method === "DELETE") {
+      const next = appCfg.remotes.filter((r) => r.id !== remoteId);
+      const saved = await saveAppConfig({ remotes: next });
+      last = null;
+      json(res, 200, {
+        ok: true,
+        remotes: saved.remotes.map((r) => ({ ...maskRemote(r), status: getCachedRemoteStatus(r) })),
+      });
+      return;
+    }
+    const body = await readBody(req);
+    const cur = appCfg.remotes[idx];
+    let nextUrl = cur.url;
+    if (typeof body?.url === "string" && body.url.trim() !== "") {
+      try {
+        nextUrl = validateRemoteUrl(body.url);
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+        return;
+      }
+    }
+    const providedToken = typeof body?.token === "string" ? body.token.trim() : undefined;
+    const nextToken =
+      providedToken === undefined || providedToken === "••••••••" ? cur.token : providedToken;
+    const updated: RemoteHostConfig = {
+      id: cur.id,
+      name: typeof body?.name === "string" && body.name.trim() !== "" ? body.name.trim() : cur.name,
+      url: nextUrl,
+      token: nextToken,
+      sshHost: typeof body?.sshHost === "string" ? body.sshHost.trim() : cur.sshHost,
+      enabled: typeof body?.enabled === "boolean" ? body.enabled : cur.enabled,
+    };
+    const nextList = appCfg.remotes.map((r, i) => (i === idx ? updated : r));
+    const saved = await saveAppConfig({ remotes: nextList });
+    last = null;
+    json(res, 200, {
+      remote: { ...maskRemote(updated), status: getCachedRemoteStatus(updated) },
+      remotes: saved.remotes.map((r) => ({ ...maskRemote(r), status: getCachedRemoteStatus(r) })),
+    });
+    return;
+  }
+
   if (p === "/api/fleet" && req.method === "GET") {
     const cfg = await loadAppConfig();
-    const [result, groups, dispatches] = await Promise.all([
+    const localOnly = url.searchParams.get("localOnly") === "1" || NODE_MODE;
+    const [result, groups, localDispatches, remoteFleet, hubUserData] = await Promise.all([
       scan(),
       knownGroups(),
       listLiveDispatches(cfg),
+      !localOnly && cfg.remotes.length > 0
+        ? fetchAllRemoteFleets(cfg.remotes)
+        : Promise.resolve({ sessions: [], dispatches: [], paths: [], statuses: [] }),
+      !localOnly && cfg.remotes.length > 0 ? loadUserData() : Promise.resolve({}),
     ]);
-    const tmuxMap = await matchSessionsToTmux(cfg, result.sessions, dispatches);
-    const dispatchByTmux = new Map(dispatches.map((d) => [d.tmuxSession, d]));
-    const sessions = result.sessions.map((s) => {
+    const tmuxMap = await matchSessionsToTmux(cfg, result.sessions, localDispatches);
+    const dispatchByTmux = new Map(localDispatches.map((d) => [d.tmuxSession, d]));
+    const localSessions = result.sessions.map((s) => {
       const tmuxSession = tmuxMap.get(s.id);
       if (!tmuxSession) return s;
       const dispatch = dispatchByTmux.get(tmuxSession);
@@ -231,7 +423,39 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const enriched = enrichSessionWithTmuxPrompt(s, dispatch?.interactivePrompt ?? null);
       return { ...enriched, tmuxSession, ...(customName ? { name: customName } : {}) };
     });
-    json(res, 200, { ...result, sessions, groups, dispatches, refreshMs: cfg.refreshMs });
+
+    const remoteSessions = remoteFleet.sessions.map((s) => {
+      const ud = userDataFor(hubUserData, s.id);
+      return {
+        ...s,
+        group: ud.group,
+        notes: ud.notes,
+        dismissed: isDismissed(s.lastActivity, ud.dismissedAt),
+        dismissedAt: ud.dismissedAt,
+      };
+    });
+
+    if (!localOnly) {
+      lastRemoteSessions = new Map(remoteSessions.map((s) => [s.id, s]));
+    }
+
+    const sessions = [...localSessions, ...remoteSessions].sort((a, b) =>
+      b.lastActivity.localeCompare(a.lastActivity)
+    );
+    const dispatches = [...localDispatches, ...remoteFleet.dispatches].sort((a, b) =>
+      b.at.localeCompare(a.at)
+    );
+    const paths = [...result.paths, ...remoteFleet.paths];
+
+    json(res, 200, {
+      ...result,
+      sessions,
+      paths,
+      groups,
+      dispatches,
+      ...(remoteFleet.statuses.length > 0 ? { remotes: remoteFleet.statuses } : {}),
+      refreshMs: cfg.refreshMs,
+    });
     return;
   }
 
@@ -248,6 +472,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       tag: url.searchParams.get("tag") ?? undefined,
       q: url.searchParams.get("q") ?? undefined,
       includeHidden: url.searchParams.get("includeHidden") === "1" || url.searchParams.get("includeHidden") === "true",
+      localOnly: url.searchParams.get("localOnly") === "1" || NODE_MODE,
     });
     json(res, 200, report);
     return;
@@ -460,6 +685,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...appCfg,
         dispatch: { ...appCfg.dispatch, mobileToken: appCfg.dispatch.mobileToken ? "••••••••" : "" },
         calendar: { ...appCfg.calendar, clientSecret: appCfg.calendar.clientSecret ? "••••••••" : "" },
+        remotes: appCfg.remotes.map(maskRemote),
       });
       return;
     }
@@ -472,19 +698,50 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (patch && typeof patch === "object") {
         delete patch.dispatch;
         delete patch.calendar;
+        delete patch.remotes;
       }
       const saved = await saveAppConfig(patch);
       json(res, 200, {
         ...saved,
         dispatch: { ...saved.dispatch, mobileToken: saved.dispatch.mobileToken ? "••••••••" : "" },
         calendar: { ...saved.calendar, clientSecret: saved.calendar.clientSecret ? "••••••••" : "" },
+        remotes: saved.remotes.map(maskRemote),
       });
       return;
     }
   }
 
   if (p === "/api/dispatch/options" && req.method === "GET") {
-    json(res, 200, await listDispatchOptions(await loadAppConfig()));
+    const appCfg = await loadAppConfig();
+    const localOnly = url.searchParams.get("localOnly") === "1" || NODE_MODE;
+    const localOpts = await listDispatchOptions(appCfg);
+    if (localOnly || appCfg.remotes.length === 0) {
+      json(res, 200, localOpts);
+      return;
+    }
+    const enabledRemotes = appCfg.remotes.filter((r) => r.enabled);
+    if (enabledRemotes.length === 0) {
+      json(res, 200, localOpts);
+      return;
+    }
+    const remoteHosts = await Promise.all(enabledRemotes.map((r) => fetchRemoteDispatchOptions(r)));
+    const localHost: DispatchHostOptions = {
+      id: "local",
+      name: process.platform === "darwin" ? "Mac (local)" : `${os.hostname()} (local)`,
+      isLocal: true,
+      online: true,
+      tmuxAvailable: localOpts.tmuxAvailable,
+      providers: localOpts.providers,
+      recent: localOpts.recent,
+    };
+    const mergedRecent = [...localOpts.recent, ...remoteHosts.flatMap((h) => h.recent)]
+      .sort((a, b) => b.at.localeCompare(a.at))
+      .slice(0, 16);
+    json(res, 200, {
+      ...localOpts,
+      recent: mergedRecent,
+      hosts: [localHost, ...remoteHosts],
+    });
     return;
   }
 
@@ -494,6 +751,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return;
     }
     const body = await readBody(req);
+    const hostId = typeof body?.hostId === "string" ? body.hostId.trim() : "";
     const provider = body?.provider as DispatchProvider;
     const environmentId = typeof body?.environmentId === "string" ? body.environmentId.trim() : "";
     const name = typeof body?.name === "string" ? body.name : "";
@@ -507,8 +765,28 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 400, { error: "provider and environmentId are required" });
       return;
     }
+    const appCfg = await loadAppConfig();
     try {
-      const dispatch = await launchDispatch(await loadAppConfig(), {
+      if (hostId !== "" && hostId !== "local") {
+        const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+        if (!remote) {
+          json(res, 404, { error: `Servidor remoto no encontrado o deshabilitado: ${hostId}` });
+          return;
+        }
+        const dispatch = await proxyRemoteDispatchLaunch(remote, {
+          provider,
+          environmentId,
+          name,
+          prompt,
+          url: link,
+          links,
+          attachments,
+        });
+        last = null;
+        json(res, 201, { ok: true, dispatch });
+        return;
+      }
+      const dispatch = await launchDispatch(appCfg, {
         provider,
         environmentId,
         name,
@@ -527,8 +805,44 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   const dispatchAction = p.match(/^\/api\/dispatches\/([^/]+)\/(attach|kill|reply|trust|answer)$/);
   if (dispatchAction !== null && req.method === "POST") {
     const tmuxSession = decodeURIComponent(dispatchAction[1]);
-    const action = dispatchAction[2];
+    const action = dispatchAction[2] as "attach" | "kill" | "reply" | "trust" | "answer";
     const appCfg = await loadAppConfig();
+    const remoteTmux = decodeRemoteId(tmuxSession);
+
+    if (remoteTmux !== null) {
+      const remote = appCfg.remotes.find((r) => r.id === remoteTmux.remoteId && r.enabled);
+      if (!remote) {
+        json(res, 404, { error: `Servidor remoto no encontrado: ${remoteTmux.remoteId}` });
+        return;
+      }
+      if (action === "attach") {
+        if (!fromBoard(req, cfgPort)) {
+          json(res, 403, { error: "local only" });
+          return;
+        }
+        try {
+          const resAttach = await attachRemoteTmux(remote.sshHost, remoteTmux.rawId);
+          json(res, 200, { ok: true, ...resAttach });
+        } catch (e) {
+          json(res, 400, { error: (e as Error).message });
+        }
+        return;
+      }
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      const body = await readBody(req);
+      try {
+        const proxied = await proxyRemoteDispatchAction(remote, remoteTmux.rawId, action, body);
+        last = null;
+        json(res, 200, { ok: true, ...proxied });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
+
     if (action === "answer") {
       if (!fromBoard(req, cfgPort) && !authedRemote) {
         json(res, 403, { error: "forbidden" });
@@ -581,18 +895,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       return;
     }
+    if (action === "kill") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      try {
+        await killTmuxDispatch(appCfg, tmuxSession);
+        last = null;
+        json(res, 200, { ok: true, tmuxSession });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
     if (!fromBoard(req, cfgPort)) {
       json(res, 403, { error: "local only" });
       return;
     }
     try {
-      if (action === "attach") {
-        const resAttach = await attachTmuxDispatch(appCfg, tmuxSession);
-        json(res, 200, { ok: true, ...resAttach });
-      } else {
-        await killTmuxDispatch(appCfg, tmuxSession);
-        json(res, 200, { ok: true, tmuxSession });
-      }
+      const resAttach = await attachTmuxDispatch(appCfg, tmuxSession);
+      json(res, 200, { ok: true, ...resAttach });
     } catch (e) {
       json(res, 400, { error: (e as Error).message });
     }
@@ -605,7 +928,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return;
     }
     const [appCfg, token] = await Promise.all([loadAppConfig(), resolveMobileToken()]);
-    const ts = await readTailscaleSetup(appCfg);
+    const ts = await readTailscaleSetup({ ...appCfg, port: cfgPort });
     const pairUrl = ts.shareUrl ? `${ts.shareUrl}#token=${encodeURIComponent(token)}` : "";
     json(res, 200, { token, ...ts, pairUrl });
     return;
@@ -618,7 +941,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
     const token = await rotateMobileToken();
     const appCfg = await loadAppConfig();
-    const ts = await readTailscaleSetup(appCfg);
+    const ts = await readTailscaleSetup({ ...appCfg, port: cfgPort });
     const pairUrl = ts.shareUrl ? `${ts.shareUrl}#token=${encodeURIComponent(token)}` : "";
     json(res, 200, { token, ...ts, pairUrl });
     return;
@@ -878,6 +1201,108 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (m !== null) {
     const id = decodeURIComponent(m[1]);
     const action = m[2] ?? "";
+    const remoteRef = decodeRemoteId(id);
+
+    if (remoteRef !== null) {
+      const appCfg = await loadAppConfig();
+      const remote = appCfg.remotes.find((r) => r.id === remoteRef.remoteId && r.enabled);
+      if (!remote) {
+        json(res, 404, { error: `Servidor remoto no encontrado: ${remoteRef.remoteId}` });
+        return;
+      }
+
+      if (action === "" && req.method === "GET") {
+        try {
+          const hubUserData = await loadUserData();
+          const cached = lastRemoteSessions.get(id);
+          const detail = await fetchRemoteDetail(remote, remoteRef.rawId, cached);
+          const ud = userDataFor(hubUserData, id);
+          detail.session = {
+            ...detail.session,
+            group: ud.group,
+            notes: ud.notes,
+            dismissed: isDismissed(detail.session.lastActivity, ud.dismissedAt),
+            dismissedAt: ud.dismissedAt,
+          };
+          lastRemoteSessions.set(id, detail.session);
+          json(res, 200, detail);
+        } catch (e) {
+          json(res, 502, { error: (e as Error).message });
+        }
+        return;
+      }
+
+      if (action === "/user" && req.method === "PATCH") {
+        const body = await readBody(req);
+        let lastActivity =
+          typeof body.lastActivity === "string" && body.lastActivity !== ""
+            ? body.lastActivity
+            : lastRemoteSessions.get(id)?.lastActivity ?? "";
+        if (typeof body.dismissed === "boolean" && body.dismissed && lastActivity === "") {
+          const detail = await fetchRemoteDetail(remote, remoteRef.rawId).catch(() => null);
+          lastActivity = detail?.session.lastActivity || new Date().toISOString();
+        }
+        const saved = await saveUserData(id, {
+          ...(typeof body.group === "string" ? { group: body.group } : {}),
+          ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+          ...(typeof body.dismissed === "boolean"
+            ? { dismissedAt: body.dismissed ? lastActivity : "" }
+            : {}),
+        });
+        const cached = lastRemoteSessions.get(id);
+        if (cached) {
+          lastRemoteSessions.set(id, {
+            ...cached,
+            group: saved.group,
+            notes: saved.notes,
+            dismissedAt: saved.dismissedAt,
+            dismissed: isDismissed(cached.lastActivity, saved.dismissedAt),
+          });
+        }
+        json(res, 200, saved);
+        return;
+      }
+
+      if (action === "/open" && req.method === "POST") {
+        if (!fromBoard(req, cfgPort)) {
+          json(res, 403, { error: "local only" });
+          return;
+        }
+        const body = await readBody(req);
+        let sess = lastRemoteSessions.get(id) ?? null;
+        if (!sess) {
+          const detail = await fetchRemoteDetail(remote, remoteRef.rawId).catch(() => null);
+          sess = detail?.session ?? null;
+        }
+        if (!sess) {
+          json(res, 404, { error: "Sesión remota no encontrada" });
+          return;
+        }
+        const target = (body.target as OpenTarget | undefined) ?? remoteDefaultTarget(sess.provider, remote.sshHost);
+        if (!target) {
+          json(res, 400, { error: "Configurá sshHost en Ajustes → Servidores remotos para abrir por SSH" });
+          return;
+        }
+        try {
+          const ran = await openRemoteSession(target, remote.sshHost, remoteRef.rawId, sess.projectPath ?? "");
+          json(res, 200, { ok: true, ran });
+        } catch (e) {
+          json(res, 500, { ok: false, error: (e as Error).message });
+        }
+        return;
+      }
+
+      if (action === "/reveal" && req.method === "POST") {
+        const sess = lastRemoteSessions.get(id);
+        json(res, 400, {
+          error: sess
+            ? `El archivo está en ${remote.name}: ${sess.filePath}`
+            : `El archivo está en el servidor remoto ${remote.name}`,
+        });
+        return;
+      }
+    }
+
     const { sessions } = await scan();
     const s = sessions.find((x) => x.id === id);
     if (s === undefined) {
@@ -947,7 +1372,25 @@ cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
 // Loopback only: the board reads every local transcript, it must not be reachable
 // from the network.
 server.listen(cfgPort, "127.0.0.1", () => {
-  console.log(`Agent Board → http://127.0.0.1:${cfgPort}`);
-  warmTimeCache(cfg);
-  void startMentionsWatcher();
+  console.log(`Agent Board${NODE_MODE ? " (node mode)" : ""} → http://127.0.0.1:${cfgPort}`);
+  warmTimeCache(cfg, { calendar: !NODE_MODE });
+  if (NODE_MODE) {
+    void (async () => {
+      const [token, ts] = await Promise.all([
+        resolveMobileToken(),
+        readTailscaleSetup({ ...cfg, port: cfgPort }),
+      ]);
+      const baseUrl = ts.shareUrl ? ts.shareUrl.replace(/\/share$/, "") : "";
+      console.log(`  Host:      ${os.hostname()} (${process.platform})`);
+      console.log(`  Token:     ${token}`);
+      if (ts.serveActive && baseUrl) {
+        console.log(`  Tailscale: ${baseUrl} (activo)`);
+      } else {
+        console.log(`  Tailscale: inactivo — ejecutá:\n    ${ts.serveCommand}`);
+        if (baseUrl) console.log(`  URL luego: ${baseUrl}`);
+      }
+    })();
+  } else {
+    void startMentionsWatcher();
+  }
 });

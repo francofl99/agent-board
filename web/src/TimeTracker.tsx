@@ -163,6 +163,11 @@ function EntryRow({
         <div className="tm-entry-title-row">
           {e.live && <i className="tm-live-dot" title="Sesión activa ahora" />}
           <span className="tm-entry-title">{e.title}</span>
+          {e.hostName && (
+            <span className="lhost-pill mono" title={`Servidor remoto: ${e.hostName}`}>
+              {e.hostName}
+            </span>
+          )}
           {e.edited && <span className="tm-badge">editada</span>}
           {e.kind === "manual" && <span className="tm-badge manual">manual</span>}
           {e.hidden && <span className="tm-badge muted">oculta</span>}
@@ -810,6 +815,11 @@ export function TimeTracker({ initialProject = "", initialQuery = "", onConsumeI
                           <div className="tm-entry-title-row">
                             {s.live && <i className="tm-live-dot" title="Sesión activa ahora" />}
                             <span className="tm-entry-title">{s.title}</span>
+                            {s.hostName && (
+                              <span className="lhost-pill mono" title={`Servidor remoto: ${s.hostName}`}>
+                                {s.hostName}
+                              </span>
+                            )}
                             {s.edited && <span className="tm-badge">editada</span>}
                             {s.hidden && <span className="tm-badge muted">oculta</span>}
                             {s.tags.map((t) => (

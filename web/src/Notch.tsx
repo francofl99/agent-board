@@ -31,9 +31,11 @@ function useFresh(ids: string[]): Set<string> {
 
 // Chips carry the title and the time only, so as many sessions as possible fit.
 function WaitChip({ s, fresh, fixed }: { s: Session; fresh?: boolean; fixed?: boolean }) {
+  const title = s.hostName ? `[${s.hostName}] ${s.name}` : s.name;
   return (
-    <span className={`nchip wait${fresh ? " fresh" : ""}${fixed ? " fixed" : ""}`} title={s.name}>
+    <span className={`nchip wait${fresh ? " fresh" : ""}${fixed ? " fixed" : ""}`} title={title}>
       <i className="dot" />
+      {s.hostName && <span className="nhost mono">{s.hostName}</span>}
       <span className="nm">{s.name}</span>
       <span className="t">{fresh ? "ahora" : ago(s.lastActivity)}</span>
     </span>
@@ -41,13 +43,15 @@ function WaitChip({ s, fresh, fixed }: { s: Session; fresh?: boolean; fixed?: bo
 }
 
 function WorkChip({ s, fixed }: { s: Session; fixed?: boolean }) {
+  const title = s.hostName ? `[${s.hostName}] ${s.name}` : s.name;
   return (
-    <span className={`nchip work${fixed ? " fixed" : ""}`} title={s.name}>
+    <span className={`nchip work${fixed ? " fixed" : ""}`} title={title}>
       <span className="pulse">
         <i />
         <i />
         <i />
       </span>
+      {s.hostName && <span className="nhost mono">{s.hostName}</span>}
       <span className="nm">{s.name}</span>
       <span className="t">{ago(s.lastActivity)}</span>
     </span>

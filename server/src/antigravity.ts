@@ -103,18 +103,43 @@ function parseWorkspaceUris(raw: unknown): string[] {
 
 function parseTimestampMs(raw: unknown): number {
   if (typeof raw !== "string" || raw === "") return 0;
-  // SQLite stores timestamps as "2026-12-08 16:13:53.203957+00:00"; normalize space to T.
-  const ms = Date.parse(raw.replace(" ", "T"));
+  // SQLite stores timestamps as "2026-12-08 16:13:53.203957+00:00" (or nanoseconds on CLI).
+  // Truncate fractional seconds to 3 digits so Date.parse is reliable across runtimes.
+  const normalized = raw.replace(" ", "T").replace(/(\.\d{3})\d+/, "$1");
+  const ms = Date.parse(normalized);
   return Number.isFinite(ms) ? ms : 0;
+}
+
+const PY_SQLITE_SCRIPT = `
+import json, sqlite3, sys
+db, sql = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=1.0)
+con.row_factory = sqlite3.Row
+rows = [dict(r) for r in con.execute(sql).fetchall()]
+print(json.dumps(rows))
+`;
+
+async function querySqliteJson(dbPath: string, sql: string): Promise<string> {
+  try {
+    const { stdout } = await run("sqlite3", ["-cmd", ".timeout 1000", "-json", dbPath, sql]);
+    return stdout;
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code !== "ENOENT") {
+      // sqlite3 existed and failed (e.g. locked DB); still try python3 only if missing
+      return "";
+    }
+    const { stdout } = await run("python3", ["-c", PY_SQLITE_SCRIPT, dbPath, sql]).catch(() => ({
+      stdout: "",
+    }));
+    return stdout;
+  }
 }
 
 async function readSummaries(dbPath: string): Promise<Map<string, AntigravitySummary>> {
   const out = new Map<string, AntigravitySummary>();
   const exists = await fs.stat(dbPath).catch(() => null);
   if (exists === null) return out;
-  const { stdout } = await run("sqlite3", ["-cmd", ".timeout 1000", "-json", dbPath, SUMMARIES_SQL]).catch(() => ({
-    stdout: "",
-  }));
+  const stdout = await querySqliteJson(dbPath, SUMMARIES_SQL);
   const trimmed = stdout.trim();
   if (trimmed === "") return out;
   let rows: any[];
@@ -177,12 +202,33 @@ async function readAnnotations(dir: string): Promise<Map<string, AntigravityAnno
   return out;
 }
 
-export async function readAntigravityState(root: string): Promise<AntigravityState> {
-  const [appRunning, summaries, annotations] = await Promise.all([
+export async function readAntigravityState(roots: string | string[]): Promise<AntigravityState> {
+  const dirs = Array.isArray(roots) ? roots : [roots];
+  const [appRunning, perDir] = await Promise.all([
     hostRunning(),
-    readSummaries(path.join(root, "conversation_summaries.db")),
-    readAnnotations(path.join(root, "annotations")),
+    Promise.all(
+      dirs.map(async (root) => {
+        const [summaries, annotations] = await Promise.all([
+          readSummaries(path.join(root, "conversation_summaries.db")),
+          readAnnotations(path.join(root, "annotations")),
+        ]);
+        return { summaries, annotations };
+      })
+    ),
   ]);
+
+  const summaries = new Map<string, AntigravitySummary>();
+  const annotations = new Map<string, AntigravityAnnotation>();
+  for (const d of perDir) {
+    for (const [id, s] of d.summaries) {
+      const prev = summaries.get(id);
+      if (!prev || s.lastModifiedMs >= prev.lastModifiedMs) summaries.set(id, s);
+    }
+    for (const [id, a] of d.annotations) {
+      const prev = annotations.get(id);
+      if (!prev || a.lastUserViewMs >= prev.lastUserViewMs) annotations.set(id, a);
+    }
+  }
 
   const runningChildren = new Map<string, { id: string; name: string; kind: "agent"; startedAt: string }[]>();
   for (const s of summaries.values()) {

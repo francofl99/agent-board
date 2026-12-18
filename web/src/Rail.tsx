@@ -21,6 +21,7 @@ function Row({ s }: { s: Session }) {
       <span className="top">
         <i className={`statusdot ${st}`} />
         <span className="nm">{s.name}</span>
+        {s.hostName && <span className="rhost mono">{s.hostName}</span>}
         <span className="ago mono">{ago(s.lastActivity)}</span>
       </span>
       {running !== "" && <span className="run mono">◆ {running}</span>}

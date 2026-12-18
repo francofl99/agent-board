@@ -26,6 +26,9 @@ async function pids(pattern: string): Promise<number[]> {
 }
 
 async function cwdOf(pid: number): Promise<string> {
+  if (process.platform === "linux") {
+    return fs.readlink(`/proc/${pid}/cwd`).catch(() => "");
+  }
   const { stdout } = await run("lsof", ["-a", "-p", String(pid), "-d", "cwd", "-Fn"]).catch(() => ({
     stdout: "",
   }));

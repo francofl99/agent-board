@@ -83,12 +83,26 @@ export interface DispatchRecord {
   tmuxState?: TmuxDispatchState;
   paneSnippet?: string;
   interactivePrompt?: TmuxInteractivePrompt | null;
+  hostId?: string;
+  hostName?: string;
+}
+
+export interface DispatchHostOptions {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  error?: string;
+  tmuxAvailable: boolean;
+  providers: DispatchProviderInfo[];
+  recent: DispatchRecord[];
 }
 
 export interface DispatchOptionsResponse {
   providers: DispatchProviderInfo[];
   tmuxAvailable: boolean;
   recent: DispatchRecord[];
+  hosts?: DispatchHostOptions[];
 }
 
 export interface DispatchAttachmentInput {
@@ -1083,29 +1097,112 @@ export async function answerTmuxPrompt(
   };
 }
 
+async function discoverProjectWorkspaces(): Promise<{ dir: string; name: string; mtimeMs: number }[]> {
+  const roots = [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "projects")];
+  const found = new Map<string, { dir: string; name: string; mtimeMs: number }>();
+
+  async function inspect(dir: string, depth: number): Promise<void> {
+    if (depth > 2) return;
+    const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
+    for (const e of entries) {
+      if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
+      const full = path.join(dir, e.name);
+      const gitStat = await fs.stat(path.join(full, ".git")).catch(() => null);
+      if (gitStat) {
+        const st = await fs.stat(full).catch(() => null);
+        if (!found.has(full)) {
+          found.set(full, { dir: full, name: e.name, mtimeMs: st?.mtimeMs ?? 0 });
+        }
+        continue;
+      }
+      if (depth < 2) await inspect(full, depth + 1);
+    }
+  }
+
+  for (const r of roots) {
+    if (await dirExists(r)) await inspect(r, 1);
+  }
+  return [...found.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
+}
+
+function mergeWorkspaceEnvs(
+  provider: DispatchProvider,
+  existing: DispatchEnvironment[],
+  workspaces: { dir: string; name: string; mtimeMs: number }[],
+  trusted?: Set<string>
+): DispatchEnvironment[] {
+  const existingCwds = new Set(existing.map((e) => e.cwd));
+  const out = [...existing];
+  for (const ws of workspaces) {
+    if (existingCwds.has(ws.dir)) continue;
+    existingCwds.add(ws.dir);
+    out.push({
+      id: `dir:${ws.dir}`,
+      provider,
+      name: ws.name,
+      cwd: ws.dir,
+      additionalDirs: [],
+      meta: {
+        lastUsedAt: ws.mtimeMs,
+        ...(trusted ? { cliTrusted: trusted.has(ws.dir) } : {}),
+      },
+    });
+  }
+  return out;
+}
+
 export async function listDispatchOptions(cfg: AppConfig): Promise<DispatchOptionsResponse> {
   const d = cfg.dispatch;
-  const [tmuxBin, agyBin, claudeBin, codexBin, agyEnvs, claudeEnvs, codexEnvs] = await Promise.all([
+  const home = os.homedir();
+  const [
+    tmuxBin,
+    agyBin,
+    claudeBin,
+    codexBin,
+    agyEnvsRaw,
+    claudeEnvsRaw,
+    codexEnvsRaw,
+    workspaces,
+    claudeTrusted,
+    codexTrusted,
+  ] = await Promise.all([
     resolveBinary(d.tmuxBin, ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]),
     resolveBinary(d.antigravityBin, [
+      path.join(home, ".local", "bin", "agy"),
       "/Applications/Gemini.app/Contents/Helpers/agy",
       "/Applications/Antigravity.app/Contents/Helpers/agy",
       "/usr/local/bin/agy",
+      "/usr/bin/agy",
     ]),
     resolveBinary(d.claudeBin, [
-      path.join(os.homedir(), ".local", "bin", "claude"),
+      path.join(home, ".local", "bin", "claude"),
       "/opt/homebrew/bin/claude",
       "/usr/local/bin/claude",
+      "/usr/bin/claude",
     ]),
     resolveBinary(d.codexBin, [
+      path.join(home, ".local", "bin", "codex"),
       "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
       "/Applications/Codex.app/Contents/Resources/codex",
       "/opt/homebrew/bin/codex",
+      "/usr/local/bin/codex",
+      "/usr/bin/codex",
     ]),
     loadAntigravityEnvironments(d.antigravityProjectsDir),
     loadClaudeEnvironments(d.claudePresetsFile),
     loadCodexEnvironments(d.codexGlobalStateFile),
+    discoverProjectWorkspaces(),
+    readClaudeTrustedDirs(),
+    readCodexTrustedDirs(),
   ]);
+
+  // On Linux/CLI-only servers without desktop preset files, expose git repos under ~/Projects
+  // as launchable environments so remote Dispatch works out of the box.
+  const agyEnvs = mergeWorkspaceEnvs("antigravity", agyEnvsRaw, workspaces);
+  const claudeEnvs =
+    claudeEnvsRaw.length > 0 ? claudeEnvsRaw : mergeWorkspaceEnvs("claude", claudeEnvsRaw, workspaces, claudeTrusted);
+  const codexEnvs =
+    codexEnvsRaw.length > 0 ? codexEnvsRaw : mergeWorkspaceEnvs("codex", codexEnvsRaw, workspaces, codexTrusted);
 
   const recent = await readRecentDispatches(tmuxBin, 10);
 
@@ -1299,7 +1396,10 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
   // so arbitrary quotes, newlines, backticks, or $ signs are never evaluated by the shell.
   const argv: string[] = [shQuote(providerInfo.binary)];
   if (input.provider === "antigravity") {
-    argv.push("--project", shQuote(env.meta?.projectId ?? env.id));
+    if (env.meta?.projectId) argv.push("--project", shQuote(env.meta.projectId));
+    for (const dir of env.additionalDirs) {
+      argv.push("--add-dir", shQuote(dir));
+    }
     if (attachmentsDir) argv.push("--add-dir", shQuote(attachmentsDir));
     argv.push("--mode", "auto");
     argv.push("-i", '"$PROMPT"');
@@ -1326,25 +1426,40 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
     argv.push("--", '"$PROMPT"');
   }
 
+  const shellBin =
+    (await resolveBinary(process.env.SHELL ?? "", ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh"])) ??
+    "/bin/sh";
+  const isZsh = path.basename(shellBin) === "zsh";
+  const isBash = path.basename(shellBin) === "bash";
   const nodeBinDir = path.dirname(process.execPath);
+  const rcLines = isZsh
+    ? [
+        '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
+        '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+      ]
+    : isBash
+      ? [
+          '[ -f "$HOME/.profile" ] && source "$HOME/.profile" 2>/dev/null || true',
+          '[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc" 2>/dev/null || true',
+        ]
+      : ['[ -f "$HOME/.profile" ] && . "$HOME/.profile" 2>/dev/null || true'];
   const scriptLines = [
-    "#!/bin/zsh",
+    `#!${shellBin}`,
     `export PATH=${shQuote(nodeBinDir)}:"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"`,
-    '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
-    '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+    ...rcLines,
     `cd ${shQuote(env.cwd)} || exit 1`,
     `PROMPT="$(cat ${shQuote(promptFile)})"`,
     argv.join(" "),
     'code=$?',
     'echo ""',
     'echo "[agent-board] Sesión finalizada (exit $code). Presioná Enter o cerrá tmux."',
-    'exec /bin/zsh -l',
+    isZsh || isBash ? `exec ${shQuote(shellBin)} -l` : `exec ${shQuote(shellBin)}`,
   ];
 
   await fs.writeFile(scriptFile, scriptLines.join("\n") + "\n", { mode: 0o700 });
 
-  // Launch detached tmux session so it works even when the Mac screen is locked.
-  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, "/bin/zsh", scriptFile]);
+  // Launch detached tmux session so it works even when the screen is locked or headless.
+  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, shellBin, scriptFile]);
 
   const record: DispatchRecord = {
     id: dispatchId,
@@ -1367,7 +1482,8 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
 }
 
 export async function readTailscaleSetup(cfg: AppConfig): Promise<TailscaleSetupInfo> {
-  const tsBin = await resolveBinary("/usr/local/bin/tailscale", [
+  const tsBin = await resolveBinary("/usr/bin/tailscale", [
+    "/usr/local/bin/tailscale",
     "/opt/homebrew/bin/tailscale",
     "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
   ]);

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { getMobileSetup, getSettings, rotateMobileToken } from "./api";
 import { CalendarPanel } from "./CalendarPanel";
 import { MentionsPanel } from "./MentionsPanel";
+import { RemotesPanel } from "./RemotesPanel";
 import { AUTO } from "./useTheme";
 import type { FleetResponse, MobileSetupInfo, Settings as AppSettings, Theme } from "./types";
 
@@ -17,13 +18,20 @@ const SHORTCUTS: [string, string][] = [
   ["Anotar algo para la próxima corrida", "⌘⇧A"],
 ];
 
-type SettingsTab = "mentions" | "appearance" | "integrations" | "mobile" | "system";
+type SettingsTab = "mentions" | "appearance" | "integrations" | "mobile" | "remotes" | "system";
 const TAB_KEY = "agent-board.settingsTab";
 
 function readTab(): SettingsTab {
   try {
     const v = localStorage.getItem(TAB_KEY);
-    if (v === "mentions" || v === "appearance" || v === "integrations" || v === "mobile" || v === "system") {
+    if (
+      v === "mentions" ||
+      v === "appearance" ||
+      v === "integrations" ||
+      v === "mobile" ||
+      v === "remotes" ||
+      v === "system"
+    ) {
       return v;
     }
   } catch {
@@ -153,6 +161,20 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
           },
         ]
       : []),
+    {
+      id: "remotes",
+      label: "Servidores remotos",
+      desc: "Nodos por Tailscale",
+      dot: (fleet?.remotes ?? []).some((r) => r.enabled && r.online) ? ("ok" as const) : undefined,
+      icon: (
+        <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+          <rect x="3" y="4" width="18" height="6.5" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+          <rect x="3" y="13.5" width="18" height="6.5" rx="2" fill="none" stroke="currentColor" strokeWidth="2" />
+          <circle cx="7" cy="7.25" r="1" fill="currentColor" />
+          <circle cx="7" cy="16.75" r="1" fill="currentColor" />
+        </svg>
+      ),
+    },
     {
       id: "system",
       label: "Sistema y atajos",
@@ -362,6 +384,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
               </section>
             </div>
           )}
+
+          {activeTab === "remotes" && <RemotesPanel fleetRemotes={fleet?.remotes} />}
 
           {activeTab === "system" && (
             <div className="set-section">
