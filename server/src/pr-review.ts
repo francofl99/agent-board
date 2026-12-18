@@ -303,3 +303,117 @@ export async function approvePr(ref: PrRef, body: string): Promise<string> {
   });
   return prUrlOf(ref);
 }
+
+export interface PrStateSnapshot {
+  state: string;
+  headRefOid: string;
+  approvedByMe: boolean;
+}
+
+export interface PrStateAlias {
+  repoAlias: string;
+  prAlias: string;
+  key: string;
+}
+
+const REPO_PART = /^[A-Za-z0-9_.-]+$/;
+
+// Batches arbitrary PRs (across repos) into a single GraphQL query with viewer login,
+// avoiding N `gh pr view` spawns and mergeable retries during the 1-minute watcher tick.
+export function buildPrStatesQuery(refs: PrRef[]): { query: string; aliases: PrStateAlias[] } {
+  const byRepo = new Map<string, { owner: string; name: string; items: { key: string; number: number }[] }>();
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    const key = prKeyOf(ref);
+    if (seen.has(key) || !Number.isInteger(ref.number) || ref.number <= 0) continue;
+    const parts = ref.repo.split("/");
+    if (parts.length !== 2 || !REPO_PART.test(parts[0]) || !REPO_PART.test(parts[1])) continue;
+    seen.add(key);
+    const repoKey = `${parts[0].toLowerCase()}/${parts[1].toLowerCase()}`;
+    let group = byRepo.get(repoKey);
+    if (group === undefined) {
+      group = { owner: parts[0], name: parts[1], items: [] };
+      byRepo.set(repoKey, group);
+    }
+    group.items.push({ key, number: ref.number });
+  }
+  if (byRepo.size === 0) return { query: "", aliases: [] };
+
+  const aliases: PrStateAlias[] = [];
+  const blocks: string[] = ["  viewer { login }"];
+  let rIdx = 0;
+  for (const group of byRepo.values()) {
+    const repoAlias = `r${rIdx++}`;
+    const prLines: string[] = [];
+    group.items.forEach((item, pIdx) => {
+      const prAlias = `p${pIdx}`;
+      aliases.push({ repoAlias, prAlias, key: item.key });
+      prLines.push(
+        `    ${prAlias}: pullRequest(number: ${item.number}) { state headRefOid reviews(last: 50) { nodes { author { login } state commit { oid } } } }`
+      );
+    });
+    blocks.push(
+      `  ${repoAlias}: repository(owner: ${JSON.stringify(group.owner)}, name: ${JSON.stringify(group.name)}) {\n${prLines.join("\n")}\n  }`
+    );
+  }
+  return { query: `query {\n${blocks.join("\n")}\n}`, aliases };
+}
+
+export function parsePrStatesResponse(raw: unknown, aliases: PrStateAlias[]): Map<string, PrStateSnapshot> {
+  const out = new Map<string, PrStateSnapshot>();
+  if (raw === null || typeof raw !== "object") return out;
+  const data = (raw as { data?: Record<string, unknown> }).data;
+  if (data === null || typeof data !== "object") return out;
+  const viewer = (data.viewer as { login?: unknown } | null | undefined)?.login;
+  const me = typeof viewer === "string" ? viewer.toLowerCase() : "";
+
+  for (const { repoAlias, prAlias, key } of aliases) {
+    const repoNode = data[repoAlias] as Record<string, unknown> | null | undefined;
+    const prNode = repoNode?.[prAlias] as
+      | {
+          state?: unknown;
+          headRefOid?: unknown;
+          reviews?: { nodes?: { author?: { login?: unknown } | null; state?: unknown; commit?: { oid?: unknown } | null }[] };
+        }
+      | null
+      | undefined;
+    if (!prNode || typeof prNode.state !== "string") continue;
+    const headRefOid = typeof prNode.headRefOid === "string" ? prNode.headRefOid : "";
+    const reviews = prNode.reviews?.nodes ?? [];
+    const approvedByMe =
+      me !== "" &&
+      headRefOid !== "" &&
+      reviews.some(
+        (r) =>
+          r?.state === "APPROVED" &&
+          typeof r?.author?.login === "string" &&
+          r.author.login.toLowerCase() === me &&
+          r?.commit?.oid === headRefOid
+      );
+    out.set(key, { state: prNode.state, headRefOid, approvedByMe });
+  }
+  return out;
+}
+
+export async function fetchPrStates(refs: PrRef[]): Promise<Map<string, PrStateSnapshot>> {
+  const { query, aliases } = buildPrStatesQuery(refs);
+  if (aliases.length === 0) return new Map();
+  let stdout = "";
+  try {
+    ({ stdout } = await run("gh", ["api", "graphql", "-f", `query=${query}`], { env: ghEnv(), timeout: 30_000 }));
+  } catch (e) {
+    // GitHub GraphQL returns exit 1 with partial `data` when one PR in a batch is missing/inaccessible.
+    const partial = (e as { stdout?: unknown }).stdout;
+    if (typeof partial === "string" && partial.trim().startsWith("{")) {
+      stdout = partial;
+    } else {
+      throw e;
+    }
+  }
+  const parsed = JSON.parse(stdout) as { data?: unknown; errors?: { message?: string }[] };
+  if (parsed.data === null || parsed.data === undefined || typeof parsed.data !== "object") {
+    const msg = parsed.errors?.[0]?.message ?? "respuesta GraphQL sin data";
+    throw new Error(msg);
+  }
+  return parsePrStatesResponse(parsed, aliases);
+}

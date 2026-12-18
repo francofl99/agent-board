@@ -1,7 +1,18 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
-import { gateOf, latestChecks, parsePrReview, pollMergeable, prGateOf, prLinksIn, prRefOf, type PrReview } from "./pr-review.js";
+import {
+  buildPrStatesQuery,
+  gateOf,
+  latestChecks,
+  parsePrReview,
+  parsePrStatesResponse,
+  pollMergeable,
+  prGateOf,
+  prLinksIn,
+  prRefOf,
+  type PrReview,
+} from "./pr-review.js";
 
 const cfg = defaultMentionsConfig();
 const HEAD = "189a3b8662aa";
@@ -186,4 +197,69 @@ test("latestChecks ignores superseded failed runs when a later run of the same c
   const g2 = prGateOf(pr({ statusCheckRollup: regressed }), "francofl99", cfg);
   assert.equal(g2.ok, false);
   assert.ok(g2.reasons.includes("CI en curso"), g2.reasons.join(", "));
+});
+
+test("buildPrStatesQuery batches and deduplicates PRs across repos while rejecting invalid refs", () => {
+  const { query, aliases } = buildPrStatesQuery([
+    { repo: "picallex/picallex", number: 31908 },
+    { repo: "picallex/picallex", number: 31908 },
+    { repo: "picallex/picallex", number: 32088 },
+    { repo: "picallex/api-picallex", number: 42 },
+    { repo: "bad/repo/extra", number: 1 },
+    { repo: "picallex/picallex", number: 0 },
+  ]);
+  assert.equal(aliases.length, 3);
+  assert.match(query, /viewer \{ login \}/);
+  assert.match(query, /r0: repository\(owner: "picallex", name: "picallex"\)/);
+  assert.match(query, /r1: repository\(owner: "picallex", name: "api-picallex"\)/);
+  assert.match(query, /pullRequest\(number: 31908\)/);
+  assert.match(query, /pullRequest\(number: 32088\)/);
+  assert.match(query, /pullRequest\(number: 42\)/);
+  assert.deepEqual(buildPrStatesQuery([]), { query: "", aliases: [] });
+});
+
+test("parsePrStatesResponse parses merged/closed/open states, partial nulls, and current-head approval", () => {
+  const { aliases } = buildPrStatesQuery([
+    { repo: "picallex/picallex", number: 1 },
+    { repo: "picallex/picallex", number: 2 },
+    { repo: "picallex/picallex", number: 3 },
+    { repo: "picallex/picallex", number: 4 },
+  ]);
+  const res = parsePrStatesResponse(
+    {
+      data: {
+        viewer: { login: "FrancoFL99" },
+        r0: {
+          p0: { state: "MERGED", headRefOid: "aaa1111", reviews: { nodes: [] } },
+          p1: {
+            state: "OPEN",
+            headRefOid: "bbb2222",
+            reviews: {
+              nodes: [
+                { author: { login: "francofl99" }, state: "APPROVED", commit: { oid: "bbb2222" } },
+              ],
+            },
+          },
+          p2: {
+            state: "OPEN",
+            headRefOid: "ccc3333",
+            reviews: {
+              nodes: [
+                // Approved an older commit, or dismissed: must NOT count as approvedByMe.
+                { author: { login: "francofl99" }, state: "APPROVED", commit: { oid: "oldsha1" } },
+                { author: { login: "francofl99" }, state: "DISMISSED", commit: { oid: "ccc3333" } },
+                { author: { login: "otherdev" }, state: "APPROVED", commit: { oid: "ccc3333" } },
+              ],
+            },
+          },
+          p3: null,
+        },
+      },
+    },
+    aliases
+  );
+  assert.deepEqual(res.get("pr:picallex/picallex#1"), { state: "MERGED", headRefOid: "aaa1111", approvedByMe: false });
+  assert.deepEqual(res.get("pr:picallex/picallex#2"), { state: "OPEN", headRefOid: "bbb2222", approvedByMe: true });
+  assert.deepEqual(res.get("pr:picallex/picallex#3"), { state: "OPEN", headRefOid: "ccc3333", approvedByMe: false });
+  assert.equal(res.has("pr:picallex/picallex#4"), false);
 });

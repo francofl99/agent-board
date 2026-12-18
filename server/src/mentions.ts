@@ -25,6 +25,7 @@ import {
 import {
   approvePr,
   blocking,
+  fetchPrStates,
   gateOf,
   ghLogin,
   livePr,
@@ -34,10 +35,12 @@ import {
   prKeyOf,
   prLinksIn,
   prPrompt,
+  prRefOf,
   prUrlOf,
   type PrGate,
   type PrRef,
   type PrReview,
+  type PrStateSnapshot,
 } from "./pr-review.js";
 import { myReaction, searchMessages, slackConfigured, targetOf, type SlackMatch } from "./slack.js";
 
@@ -110,6 +113,9 @@ interface MentionsState {
   // Slack conversations you already answered or reacted to, by thread key: hidden from Bandeja
   // until someone else writes there again. Covers the routine's Slack items too.
   handled: Record<string, Handled>;
+  // PRs known to be merged, closed or already approved on GitHub, by prKeyOf(ref): hidden
+  // from Bandeja so stale inbox.json PRs drop out without waiting for inbox-triage.
+  handledPrs: Record<string, HandledPr>;
   lastIssueScanAt: string;
   // When you last pressed Lanzar autopilot: what was analysed before it and not posted leaves the list.
   lastLaunchAt?: string;
@@ -119,6 +125,14 @@ export interface Handled {
   at: string;
   how: "reply" | "reaction";
   ts: string; // the message it answers: a newer one brings the item back
+}
+
+export type HandledPrReason = "merged" | "closed" | "approved";
+
+export interface HandledPr {
+  at: string;
+  reason: HandledPrReason;
+  headSha: string;
 }
 
 export interface RunLog {
@@ -148,14 +162,27 @@ export interface MentionsStatus {
   threads: MentionThread[];
 }
 
-const EMPTY_STATE: MentionsState = { cursorTs: "", lastTickAt: "", threads: {}, handled: {}, lastIssueScanAt: "" };
+const EMPTY_STATE: MentionsState = {
+  cursorTs: "",
+  lastTickAt: "",
+  threads: {},
+  handled: {},
+  handledPrs: {},
+  lastIssueScanAt: "",
+};
 
 async function loadState(): Promise<MentionsState> {
   const raw = await fs.readFile(STATE_FILE, "utf8").catch(() => "");
   if (raw === "") return structuredClone(EMPTY_STATE);
   try {
     const parsed = JSON.parse(raw) as Partial<MentionsState>;
-    return { ...structuredClone(EMPTY_STATE), ...parsed, threads: parsed.threads ?? {}, handled: parsed.handled ?? {} };
+    return {
+      ...structuredClone(EMPTY_STATE),
+      ...parsed,
+      threads: parsed.threads ?? {},
+      handled: parsed.handled ?? {},
+      handledPrs: parsed.handledPrs ?? {},
+    };
   } catch {
     return structuredClone(EMPTY_STATE);
   }
@@ -499,6 +526,90 @@ export async function handledKeys(): Promise<Set<string>> {
 function prSettled(t: MentionThread): boolean {
   const g = t.pr?.gate;
   return g !== null && g !== undefined && (g.state === "MERGED" || g.state === "CLOSED" || g.reasons.includes("ya lo aprobaste"));
+}
+
+function gateSettledReason(g: PrGate): HandledPrReason | null {
+  if (g.state === "MERGED") return "merged";
+  if (g.state === "CLOSED") return "closed";
+  if (g.reasons.includes("ya lo aprobaste")) return "approved";
+  return null;
+}
+
+export function prHandledReason(snap: PrStateSnapshot): HandledPrReason | null {
+  if (snap.state === "MERGED") return "merged";
+  if (snap.state === "CLOSED") return "closed";
+  if (snap.approvedByMe) return "approved";
+  return null;
+}
+
+export function isPrHandled(url: string, fingerprint: string, handled: Record<string, HandledPr>): boolean {
+  const ref = prRefOf(url);
+  if (ref === null) return false;
+  const h = handled[prKeyOf(ref)];
+  if (h === undefined) return false;
+  if (h.reason === "merged" || h.reason === "closed") return true;
+  // Approved hides the PR while the inbox item still points to the approved head commit.
+  const fp = fingerprint.trim().toLowerCase();
+  const sha = h.headSha.trim().toLowerCase();
+  if (sha !== "" && /^[0-9a-f]{7,40}$/.test(fp)) {
+    return sha.startsWith(fp) || fp.startsWith(sha);
+  }
+  return true;
+}
+
+export async function handledPrs(): Promise<Record<string, HandledPr>> {
+  const s = await loadState();
+  const out: Record<string, HandledPr> = { ...s.handledPrs };
+  // Pre-existing settled DM PR threads also suppress any stale copy in inbox.json.
+  for (const t of Object.values(s.threads)) {
+    if (t.pr?.gate === null || t.pr?.gate === undefined || out[t.key] !== undefined) continue;
+    const reason = gateSettledReason(t.pr.gate);
+    if (reason === null) continue;
+    out[t.key] = { at: t.pr.gate.checkedAt, reason, headSha: t.pr.gate.headSha || t.pr.headSha };
+  }
+  return out;
+}
+
+const PR_GATE_REASON_LABEL: Record<HandledPrReason, string> = {
+  merged: "ya está mergeado",
+  closed: "está cerrado",
+  approved: "ya lo aprobaste",
+};
+
+const PR_SKIP_LABEL: Record<HandledPrReason, string> = {
+  merged: "PR ya mergeado",
+  closed: "PR cerrado",
+  approved: "PR ya aprobado",
+};
+
+function applySettledToThread(th: MentionThread, reason: HandledPrReason, headSha: string, at: string): void {
+  if (th.pr === undefined) return;
+  const state = reason === "merged" ? "MERGED" : reason === "closed" ? "CLOSED" : "OPEN";
+  const label = PR_GATE_REASON_LABEL[reason];
+  const prev = th.pr.gate;
+  const reasons = prev !== null ? (prev.reasons.includes(label) ? prev.reasons : [label, ...prev.reasons]) : [label];
+  th.pr.gate = {
+    ok: false,
+    reasons,
+    checkedAt: at,
+    headSha: headSha || prev?.headSha || th.pr.headSha,
+    author: prev?.author ?? "",
+    state,
+  };
+  if (th.status === "queued" || th.status === "failed") {
+    th.status = "done";
+    th.error = "";
+  }
+}
+
+export async function markPrHandled(ref: PrRef, reason: HandledPrReason, headSha = ""): Promise<void> {
+  const key = prKeyOf(ref);
+  const at = new Date().toISOString();
+  await withState((s) => {
+    s.handledPrs[key] = { at, reason, headSha };
+    const th = s.threads[key];
+    if (th !== undefined) applySettledToThread(th, reason, headSha, at);
+  });
 }
 
 // What the autopilot dispatched, read on every view (a local file) so a paused watcher still shows it.
@@ -966,6 +1077,97 @@ async function markHandled(cfg: MentionsConfig, mine: SlackMatch[], run: RunLog)
   });
 }
 
+const PR_CHECK_LIMIT = 50;
+
+interface InboxPrStub {
+  id?: string;
+  source?: string;
+  url?: string;
+  fingerprint?: string;
+}
+
+// One batched GraphQL call checks every open PR in Bandeja (both inbox.json and mentions.json):
+// merged, closed, or already-approved PRs drop out immediately instead of waiting for inbox-triage.
+export async function markHandledPrs(
+  run: RunLog,
+  fetchStates: (refs: PrRef[]) => Promise<Map<string, PrStateSnapshot>> = fetchPrStates
+): Promise<void> {
+  const s = await loadState();
+  const toCheck = new Map<string, PrRef>();
+  const allInboxPrKeys = new Set<string>();
+  let reportOk = false;
+
+  const raw = await fs.readFile(REPORT_FILE, "utf8").catch(() => "");
+  if (raw !== "") {
+    try {
+      const parsed = JSON.parse(raw) as { items?: InboxPrStub[] };
+      if (Array.isArray(parsed.items)) {
+        reportOk = true;
+        for (const i of parsed.items) {
+          // Notes belong to the board: you close them yourself.
+          if (i.source !== "pr" || typeof i.url !== "string" || (i.id ?? "").startsWith("note:")) continue;
+          const ref = prRefOf(i.url);
+          if (ref === null) continue;
+          const key = prKeyOf(ref);
+          allInboxPrKeys.add(key);
+          if (isPrHandled(i.url, i.fingerprint ?? "", s.handledPrs)) continue;
+          toCheck.set(key, ref);
+        }
+      }
+    } catch {
+      // Mid-write or malformed inbox.json: skip pruning and routine PRs this tick.
+    }
+  }
+
+  const syncLocal: [string, HandledPr][] = [];
+  for (const t of Object.values(s.threads)) {
+    if (t.pr === undefined || prSettled(t) || t.pr.approved !== null) continue;
+    const known = s.handledPrs[t.key];
+    if (known !== undefined && (known.reason === "merged" || known.reason === "closed")) {
+      syncLocal.push([t.key, known]);
+      continue;
+    }
+    if (!toCheck.has(t.key)) toCheck.set(t.key, { repo: t.pr.repo, number: t.pr.number });
+  }
+
+  const refs = [...toCheck.values()].slice(0, PR_CHECK_LIMIT);
+  const states = refs.length > 0 ? await fetchStates(refs) : new Map<string, PrStateSnapshot>();
+  const shouldPrune =
+    reportOk && Object.keys(s.handledPrs).some((k) => !allInboxPrKeys.has(k) && s.threads[k] === undefined);
+
+  if (states.size === 0 && syncLocal.length === 0 && !shouldPrune) return;
+
+  const now = new Date().toISOString();
+  await withState((st) => {
+    for (const [key, known] of syncLocal) {
+      const th = st.threads[key];
+      if (th !== undefined) applySettledToThread(th, known.reason, known.headSha, known.at);
+    }
+    for (const [key, snap] of states) {
+      const reason = prHandledReason(snap);
+      if (reason !== null) {
+        const prev = st.handledPrs[key];
+        st.handledPrs[key] = { at: now, reason, headSha: snap.headRefOid };
+        const th = st.threads[key];
+        if (th !== undefined) applySettledToThread(th, reason, snap.headRefOid, now);
+        if (prev?.reason !== reason || prev?.headSha !== snap.headRefOid) {
+          run.skipped.push({ key, reason: PR_SKIP_LABEL[reason] });
+        }
+      } else if (st.handledPrs[key]?.reason === "approved") {
+        // New commits pushed since approval: let the PR come back.
+        delete st.handledPrs[key];
+      }
+    }
+    if (reportOk) {
+      for (const key of Object.keys(st.handledPrs)) {
+        if (!allInboxPrKeys.has(key) && st.threads[key] === undefined) {
+          delete st.handledPrs[key];
+        }
+      }
+    }
+  });
+}
+
 function prThreadOf(m: SlackMatch, ref: PrRef): MentionThread {
   return {
     key: prKeyOf(ref),
@@ -1183,6 +1385,12 @@ async function refreshPrGates(run: RunLog): Promise<void> {
       const th = st.threads[t.key];
       if (th?.pr === undefined) return;
       th.pr.gate = gate;
+      const settled = gateSettledReason(gate);
+      if (settled !== null) {
+        st.handledPrs[t.key] = { at: gate.checkedAt, reason: settled, headSha: gate.headSha };
+      } else if (st.handledPrs[t.key]?.reason === "approved") {
+        delete st.handledPrs[t.key];
+      }
       if (pr.headSha !== "" && gate.headSha !== pr.headSha && gate.state === "OPEN") {
         th.status = "queued";
         th.queuedAt = new Date().toISOString();
@@ -1202,6 +1410,10 @@ export async function approveThread(itemId: string, text?: string): Promise<{ ok
   await withState((s) => {
     const th = s.threads[t.key];
     if (th?.pr !== undefined) th.pr.gate = displayGate;
+    const settled = gateSettledReason(displayGate);
+    if (settled !== null) {
+      s.handledPrs[t.key] = { at: displayGate.checkedAt, reason: settled, headSha: live.headRefOid };
+    }
   });
   const clickGate = prGateOf(live, myLogin, cfg, {
     reviewedSha: t.pr.review !== null ? t.pr.headSha : undefined,
@@ -1214,6 +1426,7 @@ export async function approveThread(itemId: string, text?: string): Promise<{ ok
   await withState((s) => {
     const th = s.threads[t.key];
     if (th?.pr !== undefined) th.pr.approved = { at, url, text: body };
+    s.handledPrs[t.key] = { at, reason: "approved", headSha: live.headRefOid };
   });
   return { ok: true, url };
 }
@@ -1333,6 +1546,9 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
       s.lastTickAt = run.at;
     });
     await markHandled(cfg, mine, run);
+    await markHandledPrs(run).catch((e: Error) => {
+      run.skipped.push({ key: "prs", reason: `no se pudieron chequear PRs: ${e.message}` });
+    });
     if (cfg.issueReviewEnabled) {
       await scanIssues(cfg, run, trigger === "manual").catch((e: Error) => {
         run.skipped.push({ key: "mirror", reason: `no se pudo leer el sprint: ${e.message}` });

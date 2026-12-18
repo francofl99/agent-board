@@ -1,7 +1,16 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import { CONFIG_DIR } from "./config.js";
-import { autopilotNote, handledKeys, mentionItems, slackKeyOf, type ThreadStatus } from "./mentions.js";
+import {
+  autopilotNote,
+  handledKeys,
+  handledPrs,
+  isPrHandled,
+  mentionItems,
+  slackKeyOf,
+  type HandledPr,
+  type ThreadStatus,
+} from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { prRefOf } from "./pr-review.js";
 import { type Sent, targetOf } from "./slack.js";
@@ -127,10 +136,11 @@ function threadOf(item: InboxItem): string {
 }
 
 export async function loadItems(): Promise<InboxItem[]> {
-  const [report, mentions, handled, note] = await Promise.all([
+  const [report, mentions, handled, resolvedPrs, note] = await Promise.all([
     loadReport(),
     mentionItems().catch(() => []),
     handledKeys().catch(() => new Set<string>()),
+    handledPrs().catch(() => ({}) as Record<string, HandledPr>),
     autopilotNote().catch(() => null),
   ]);
   // The board analyses the sprint itself; the routine's label-based autopilot list would contradict it.
@@ -141,10 +151,15 @@ export async function loadItems(): Promise<InboxItem[]> {
     const k = i.source === "slack" ? slackKeyOf(i.url) : null;
     return k !== null && handled.has(k.key);
   };
+  const settledPr = (i: InboxItem) => i.source === "pr" && isPrHandled(i.url, i.fingerprint, resolvedPrs);
   const rest = report.items.filter(
     (i) =>
       i.id.startsWith("note:") ||
-      (!ids.has(i.id) && !covered.has(threadOf(i)) && !answered(i) && !(boardAutopilot && i.group === "autopilot"))
+      (!ids.has(i.id) &&
+        !covered.has(threadOf(i)) &&
+        !answered(i) &&
+        !settledPr(i) &&
+        !(boardAutopilot && i.group === "autopilot"))
   );
   return [...rest, ...mentions];
 }

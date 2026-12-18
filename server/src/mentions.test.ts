@@ -4,15 +4,18 @@ import { defaultMentionsConfig } from "./config.js";
 import {
   describeEvent,
   inHours,
+  isPrHandled,
   itemOf,
   parseAnalysis,
   plainSlack,
+  prHandledReason,
   sanitizeMentionsPatch,
   skipReason,
   slackKeyOf,
   spentToday,
   statusLine,
   threadKeyOf,
+  type HandledPr,
   type MentionThread,
 } from "./mentions.js";
 import type { SlackMatch } from "./slack.js";
@@ -211,4 +214,25 @@ test("sanitizeMentionsPatch rejects out-of-range budgets, hours and invalid type
   assert.equal(sanitizeMentionsPatch(cfg, { maxDailyUsd: -1 }).ok, false);
   assert.equal(sanitizeMentionsPatch(cfg, { fromHour: 19, toHour: 9 }).ok, false);
   assert.equal(sanitizeMentionsPatch(cfg, { ignoredChannels: "not-an-array" }).ok, false);
+});
+
+test("prHandledReason classifies merged, closed, approved, and still-open PRs", () => {
+  assert.equal(prHandledReason({ state: "MERGED", headRefOid: "abc", approvedByMe: false }), "merged");
+  assert.equal(prHandledReason({ state: "CLOSED", headRefOid: "abc", approvedByMe: false }), "closed");
+  assert.equal(prHandledReason({ state: "OPEN", headRefOid: "abc", approvedByMe: true }), "approved");
+  assert.equal(prHandledReason({ state: "OPEN", headRefOid: "abc", approvedByMe: false }), null);
+});
+
+test("isPrHandled hides merged/closed unconditionally and hides approved until a new commit sha arrives", () => {
+  const handled: Record<string, HandledPr> = {
+    "pr:picallex/picallex#10": { at: "2026-12-18T12:00:00Z", reason: "merged", headSha: "aaaa1111bbbb" },
+    "pr:picallex/picallex#11": { at: "2026-12-18T12:00:00Z", reason: "closed", headSha: "bbbb2222cccc" },
+    "pr:picallex/picallex#12": { at: "2026-12-18T12:00:00Z", reason: "approved", headSha: "189a3b8662aa9999" },
+  };
+  assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/10", "different1234", handled), true);
+  assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/11", "different1234", handled), true);
+  assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/12", "189a3b86", handled), true);
+  assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/12", "deadbeef1234", handled), false);
+  assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/99", "deadbeef1234", handled), false);
+  assert.equal(isPrHandled("https://picallex.slack.com/archives/C1/p1", "123", handled), false);
 });
