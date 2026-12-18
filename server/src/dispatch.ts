@@ -1493,7 +1493,11 @@ function composePrompt(
 export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput): Promise<DispatchRecord> {
   const options = await listDispatchOptions(cfg);
   if (!options.tmuxAvailable) {
-    throw new Error("tmux no está disponible en la Mac");
+    throw new Error(
+      process.platform === "darwin"
+        ? "tmux no está disponible en la Mac"
+        : "tmux no está disponible en este equipo"
+    );
   }
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
     "/opt/homebrew/bin/tmux",

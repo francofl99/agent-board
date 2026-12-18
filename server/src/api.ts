@@ -796,6 +796,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         links,
         attachments,
       });
+      last = null;
       json(res, 201, { ok: true, dispatch });
     } catch (e) {
       json(res, 400, { error: (e as Error).message });
