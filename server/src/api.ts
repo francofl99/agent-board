@@ -35,6 +35,7 @@ import {
   postThread,
   approveThread,
   findThreadByItemId,
+  markPrHandled,
   mentionsStatus,
   onMentionsConfigUpdated,
   readRuns,
@@ -764,6 +765,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const reviewedSha = /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
       const gate = prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
       if (!gate.ok) {
+        if (!item.id.startsWith("note:")) {
+          const settled =
+            pr.state === "MERGED"
+              ? "merged"
+              : pr.state === "CLOSED"
+                ? "closed"
+                : gate.reasons.includes("ya lo aprobaste")
+                  ? "approved"
+                  : null;
+          if (settled !== null) await markPrHandled(ref, settled, pr.headRefOid).catch(() => undefined);
+        }
         json(res, 409, { error: `No se puede aprobar: ${gate.reasons.join(", ")}`, reasons: gate.reasons });
         return;
       }
