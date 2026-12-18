@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { enrichSessionWithTmuxPrompt, parseTmuxInteractivePrompt } from "./dispatch.js";
+import {
+  buildTmuxAttachCommand,
+  enrichSessionWithTmuxPrompt,
+  parseTmuxInteractivePrompt,
+  SAFE_TMUX_TARGET_RE,
+} from "./dispatch.js";
 import type { FleetSession } from "./types.js";
 
 function baseSession(overrides: Partial<FleetSession> = {}): FleetSession {
@@ -185,4 +190,21 @@ test("enrichSessionWithTmuxPrompt flips working session to waiting_input and tra
   const enrichedStep2 = enrichSessionWithTmuxPrompt(multiAskSession, step2Pane);
   assert.equal(enrichedStep2.pendingQuestion?.activeIndex, 1);
   assert.equal(enrichedStep2.pendingQuestion?.questions[1].options[0].description, "Desc completa C");
+});
+
+test("SAFE_TMUX_TARGET_RE and buildTmuxAttachCommand support dispatch sessions and manual tmux panes", () => {
+  assert.equal(SAFE_TMUX_TARGET_RE.test("ab-agy-agent-board-170000"), true);
+  assert.equal(SAFE_TMUX_TARGET_RE.test("3:0.0"), true);
+  assert.equal(SAFE_TMUX_TARGET_RE.test("noxi-work:1.2"), true);
+  assert.equal(SAFE_TMUX_TARGET_RE.test("-bad"), false);
+  assert.equal(SAFE_TMUX_TARGET_RE.test("3; rm -rf /"), false);
+
+  assert.equal(
+    buildTmuxAttachCommand("/usr/bin/tmux", "ab-agy-test-123"),
+    "'/usr/bin/tmux' attach -t 'ab-agy-test-123'"
+  );
+  assert.equal(
+    buildTmuxAttachCommand("/usr/bin/tmux", "3:0.0"),
+    "'/usr/bin/tmux' select-window -t '3:0' \\; select-pane -t '3:0.0' \\; attach -t '3'"
+  );
 });

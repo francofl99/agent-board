@@ -1047,8 +1047,9 @@ export function MobileDispatch() {
 
   const copyTmux = async (session: string) => {
     const clean = displayTmuxName(session);
+    const sessOnly = clean.includes(":") ? clean.slice(0, clean.indexOf(":")) : clean;
     try {
-      await navigator.clipboard.writeText(`tmux attach -t ${clean}`);
+      await navigator.clipboard.writeText(`tmux attach -t ${sessOnly}`);
       setCopiedTmux(session);
       setTimeout(() => setCopiedTmux((cur) => (cur === session ? "" : cur)), 1800);
     } catch {

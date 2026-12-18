@@ -416,11 +416,12 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const tmuxMap = await matchSessionsToTmux(cfg, result.sessions, localDispatches);
     const dispatchByTmux = new Map(localDispatches.map((d) => [d.tmuxSession, d]));
     const localSessions = result.sessions.map((s) => {
-      const tmuxSession = tmuxMap.get(s.id);
-      if (!tmuxSession) return s;
+      const matched = tmuxMap.get(s.id);
+      if (!matched) return s;
+      const { tmuxSession, interactivePrompt } = matched;
       const dispatch = dispatchByTmux.get(tmuxSession);
       const customName = dispatch?.name?.trim();
-      const enriched = enrichSessionWithTmuxPrompt(s, dispatch?.interactivePrompt ?? null);
+      const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
       return { ...enriched, tmuxSession, ...(customName ? { name: customName } : {}) };
     });
 

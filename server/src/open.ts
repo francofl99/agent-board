@@ -205,7 +205,7 @@ export async function openSession(
 
 const SAFE_SSH_HOST_RE = /^[a-zA-Z0-9._@:-]+$/;
 const SAFE_SESSION_ID_RE = /^[a-zA-Z0-9._:-]+$/;
-const SAFE_TMUX_RE = /^ab-[a-z0-9-]+$/;
+const SAFE_TMUX_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::\d+\.\d+)?$/;
 
 export async function openRemoteSession(
   target: OpenTarget,
@@ -249,7 +249,17 @@ export async function attachRemoteTmux(
   if (!SAFE_TMUX_RE.test(rawTmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
-  const remoteCmd = `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; tmux attach -t ${shQuote(rawTmuxSession)}`;
+  const colon = rawTmuxSession.indexOf(":");
+  const attachPart =
+    colon === -1
+      ? `tmux attach -t ${shQuote(rawTmuxSession)}`
+      : (() => {
+          const sess = rawTmuxSession.slice(0, colon);
+          const dot = rawTmuxSession.indexOf(".", colon);
+          const win = dot === -1 ? rawTmuxSession : rawTmuxSession.slice(0, dot);
+          return `tmux select-window -t ${shQuote(win)} \\; select-pane -t ${shQuote(rawTmuxSession)} \\; attach -t ${shQuote(sess)}`;
+        })();
+  const remoteCmd = `export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"; ${attachPart}`;
   const app = await openTerminalTab(os.homedir(), `ssh -t ${shQuote(host)} ${shQuote(remoteCmd)}`);
   return { app, tmuxSession: rawTmuxSession };
 }
