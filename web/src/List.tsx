@@ -10,6 +10,7 @@ import {
 } from "./api";
 import { ago, clock, duration, shortModel, tokens, usd } from "./format";
 import { MessageText } from "./MessageText";
+import { PendingQuestionCard } from "./PendingQuestionCard";
 import { PROVIDER_LABEL, ProviderIcon } from "./ProviderIcon";
 import { QuickReply } from "./QuickReply";
 import {
@@ -59,6 +60,9 @@ type Kind = "wait" | "work";
 const kindOf = (s: Session): Kind => (s.liveStatus === "waiting_input" ? "wait" : "work");
 
 function hint(s: Session, kind: Kind): string {
+  const pq = s.pendingQuestion;
+  const activeQ = pq?.questions[pq.activeIndex ?? 0];
+  if (activeQ?.question) return `? ${firstLine(activeQ.question)}`;
   const running = runningSummary(s);
   if (kind === "work" && running !== "") return `◆ ${running}`;
   return firstLine(plain(lastAgentText(s)));
@@ -104,10 +108,11 @@ function Tail({ s }: { s: Session }) {
 interface SessionInspectorProps {
   s: Session | undefined;
   onDismiss: (s: Session) => void;
+  onRefresh?: () => void;
   onOpenInTime?: (s: Session) => void;
 }
 
-function SessionInspector({ s, onDismiss, onOpenInTime }: SessionInspectorProps) {
+function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInspectorProps) {
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -260,29 +265,42 @@ function SessionInspector({ s, onDismiss, onOpenInTime }: SessionInspectorProps)
       </div>
 
       <div className="md-det-body">
-        {kind === "wait" && waitMessageText !== "" && (
-          <section className="md-wait-box">
-            <div className="md-wait-head">
-              <span className="statusdot waiting_input" />
-              <span>Esperando respuesta</span>
-              {latestWaitEvent?.at && (
-                <span className="mono md-wait-at">{clock(latestWaitEvent.at)}</span>
-              )}
-            </div>
-            <div className="md-wait-text">
-              <MessageText text={waitMessageRaw} onOpenUrl={handleOpenExternalUrl} />
-            </div>
-          </section>
+        {s.pendingQuestion ? (
+          <PendingQuestionCard
+            question={s.pendingQuestion}
+            tmuxSession={s.tmuxSession}
+            onOpenUrl={handleOpenExternalUrl}
+            onAnswered={() => {
+              onRefresh?.();
+              window.setTimeout(() => onRefresh?.(), 900);
+            }}
+          />
+        ) : (
+          kind === "wait" &&
+          waitMessageText !== "" && (
+            <section className="md-wait-box">
+              <div className="md-wait-head">
+                <span className="statusdot waiting_input" />
+                <span>{s.waitingReason || "Esperando respuesta"}</span>
+                {latestWaitEvent?.at && (
+                  <span className="mono md-wait-at">{clock(latestWaitEvent.at)}</span>
+                )}
+              </div>
+              <div className="md-wait-text">
+                <MessageText text={waitMessageRaw} onOpenUrl={handleOpenExternalUrl} />
+              </div>
+            </section>
+          )
         )}
 
-        {s.tmuxSession && (
+        {s.tmuxSession && !s.pendingQuestion && (
           <section className="md-sec">
             <div className="md-sec-head">
               <h4>
                 Responder <span className="mono dim">({s.tmuxSession})</span>
               </h4>
             </div>
-            <QuickReply tmuxSession={s.tmuxSession} />
+            <QuickReply tmuxSession={s.tmuxSession} onSent={() => onRefresh?.()} />
           </section>
         )}
 
@@ -385,9 +403,10 @@ interface RowProps {
   byProject: boolean;
   onSelect: () => void;
   onDismiss: () => void;
+  onRefresh?: () => void;
 }
 
-function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss }: RowProps) {
+function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss, onRefresh }: RowProps) {
   const kind = kindOf(s);
   return (
     <div className={`lrow ${kind}${selected ? " sel" : ""}${open && compact ? " open" : ""}`} data-row={s.id}>
@@ -440,7 +459,18 @@ function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss }: 
       </div>
       {compact && open && (
         <div className="lbody">
-          <Tail s={s} />
+          {s.pendingQuestion ? (
+            <PendingQuestionCard
+              question={s.pendingQuestion}
+              tmuxSession={s.tmuxSession}
+              onAnswered={() => {
+                onRefresh?.();
+                window.setTimeout(() => onRefresh?.(), 900);
+              }}
+            />
+          ) : (
+            <Tail s={s} />
+          )}
           <div className="lside">
             <button onClick={onDismiss}>
               ✓ Lista <kbd>x</kbd>
@@ -620,12 +650,13 @@ interface Props {
   data: FleetResponse | null;
   error: string;
   onDismiss: (s: Session, dismissed: boolean) => void;
+  onRefresh?: () => void;
   onOpenInTime?: (s: Session) => void;
   active?: boolean;
   compact?: boolean;
 }
 
-export function List({ data, error, onDismiss, onOpenInTime, active = true, compact = false }: Props) {
+export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active = true, compact = false }: Props) {
   const [filter, setFilter] = useState("");
   const [selId, setSelId] = useState<string | null>(null);
   const [opened, setOpened] = useState<Record<string, boolean>>({});
@@ -715,6 +746,7 @@ export function List({ data, error, onDismiss, onOpenInTime, active = true, comp
       byProject={byProject}
       onSelect={() => selectRow(s.id)}
       onDismiss={() => markDone(s)}
+      onRefresh={onRefresh}
     />
   );
 
@@ -833,6 +865,7 @@ export function List({ data, error, onDismiss, onOpenInTime, active = true, comp
           <SessionInspector
             s={sel}
             onDismiss={(sess) => markDone(sess)}
+            onRefresh={onRefresh}
             onOpenInTime={onOpenInTime}
           />
         </div>

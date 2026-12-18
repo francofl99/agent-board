@@ -2,6 +2,27 @@ export type LiveStatus = "working" | "waiting_input" | "idle" | "ended";
 export type Provider = "claude" | "codex" | "antigravity" | "opencode";
 export type Client = "cli" | "desktop" | "";
 
+export interface PendingQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface PendingQuestionItem {
+  header?: string;
+  question: string;
+  multiSelect: boolean;
+  options: PendingQuestionOption[];
+}
+
+export interface PendingQuestion {
+  toolUseId?: string;
+  kind: "ask_user" | "prompt";
+  questions: PendingQuestionItem[];
+  activeIndex?: number;
+  allowCustom: boolean;
+  at?: string;
+}
+
 export interface Session {
   id: string;
   name: string;
@@ -9,6 +30,7 @@ export interface Session {
   provider: Provider;
   client: Client;
   liveStatus: LiveStatus;
+  waitingReason?: string;
   pid: number | null;
   projectPath: string | null;
   projectSlug: string;
@@ -24,6 +46,7 @@ export interface Session {
   lastActivity: string;
   pullRequests: string[];
   running: { id: string; name: string; kind: "agent" | "background"; startedAt: string }[];
+  pendingQuestion?: PendingQuestion | null;
   preview: string;
   recentMessages: { role: string; text: string }[];
   filePath: string;

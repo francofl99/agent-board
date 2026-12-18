@@ -34,6 +34,14 @@ function readCollapsed(): boolean {
 function usePoll<T>(load: () => Promise<T>, every: (d: T) => number) {
   const [data, setData] = useState<T | null>(null);
   const [error, setError] = useState("");
+  const refreshNow = useCallback(() => {
+    load()
+      .then((d) => {
+        setData(d);
+        setError("");
+      })
+      .catch((e) => setError((e as Error).message));
+  }, []);
   useEffect(() => {
     let stop = false;
     let timer: number;
@@ -57,7 +65,7 @@ function usePoll<T>(load: () => Promise<T>, every: (d: T) => number) {
       window.clearTimeout(timer);
     };
   }, []);
-  return { data, setData, error };
+  return { data, setData, error, refreshNow };
 }
 
 export function App() {
@@ -227,6 +235,7 @@ export function App() {
                   data={fleet.data}
                   error={fleet.error}
                   onDismiss={dismiss}
+                  onRefresh={fleet.refreshNow}
                   active={pane === "sessions"}
                   compact
                 />
@@ -252,6 +261,7 @@ export function App() {
             data={fleet.data}
             error={fleet.error}
             onDismiss={dismiss}
+            onRefresh={fleet.refreshNow}
             onOpenInTime={openSessionInTime}
           />
         )}

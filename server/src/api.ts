@@ -13,7 +13,9 @@ import {
 } from "./calendar.js";
 import { loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig } from "./config.js";
 import {
+  answerTmuxPrompt,
   attachTmuxDispatch,
+  enrichSessionWithTmuxPrompt,
   killTmuxDispatch,
   launchDispatch,
   listDispatchOptions,
@@ -224,8 +226,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const sessions = result.sessions.map((s) => {
       const tmuxSession = tmuxMap.get(s.id);
       if (!tmuxSession) return s;
-      const customName = dispatchByTmux.get(tmuxSession)?.name?.trim();
-      return { ...s, tmuxSession, ...(customName ? { name: customName } : {}) };
+      const dispatch = dispatchByTmux.get(tmuxSession);
+      const customName = dispatch?.name?.trim();
+      const enriched = enrichSessionWithTmuxPrompt(s, dispatch?.interactivePrompt ?? null);
+      return { ...enriched, tmuxSession, ...(customName ? { name: customName } : {}) };
     });
     json(res, 200, { ...result, sessions, groups, dispatches, refreshMs: cfg.refreshMs });
     return;
@@ -520,11 +524,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
-  const dispatchAction = p.match(/^\/api\/dispatches\/([^/]+)\/(attach|kill|reply|trust)$/);
+  const dispatchAction = p.match(/^\/api\/dispatches\/([^/]+)\/(attach|kill|reply|trust|answer)$/);
   if (dispatchAction !== null && req.method === "POST") {
     const tmuxSession = decodeURIComponent(dispatchAction[1]);
     const action = dispatchAction[2];
     const appCfg = await loadAppConfig();
+    if (action === "answer") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      const body = await readBody(req);
+      try {
+        const answered = await answerTmuxPrompt(appCfg, tmuxSession, {
+          ...(typeof body?.optionIndex === "number" ? { optionIndex: body.optionIndex } : {}),
+          ...(Array.isArray(body?.optionIndices) ? { optionIndices: body.optionIndices } : {}),
+          ...(typeof body?.customText === "string" ? { customText: body.customText } : {}),
+          ...(body?.cancel === true ? { cancel: true } : {}),
+        });
+        last = null;
+        json(res, 200, { ok: true, ...answered });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
+      }
+      return;
+    }
     if (action === "reply") {
       if (!fromBoard(req, cfgPort) && !authedRemote) {
         json(res, 403, { error: "forbidden" });
