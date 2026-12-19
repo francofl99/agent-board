@@ -505,6 +505,30 @@ export async function proxyRemoteDispatchAction(
   };
 }
 
+export async function proxyRemoteSessionResume(
+  remote: RemoteHostConfig,
+  rawSessionId: string
+): Promise<{ dispatch: DispatchRecord; reused: boolean }> {
+  const res = await remoteFetchJson<{ ok: boolean; dispatch: DispatchRecord; reused?: boolean }>(
+    remote.url,
+    remote.token,
+    `/api/sessions/${encodeURIComponent(rawSessionId)}/resume`,
+    {
+      method: "POST",
+      body: "{}",
+    },
+    15_000
+  );
+  const decorated = decorateRemoteDispatch(remote, res.dispatch);
+  return {
+    dispatch: {
+      ...decorated,
+      sessionId: encodeRemoteId(remote.id, rawSessionId),
+    },
+    reused: Boolean(res.reused),
+  };
+}
+
 export interface RemoteHostMetrics {
   id: string;
   name: string;

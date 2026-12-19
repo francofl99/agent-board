@@ -13,6 +13,7 @@ import {
   maskRemote,
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
+  proxyRemoteSessionResume,
   sanitizeRemoteId,
   testRemoteConnection,
   triggerRemotePowerAction,
@@ -337,6 +338,30 @@ async function startMockNode(token: string) {
       return;
     }
 
+    if (u.pathname === "/api/sessions/agy-1/resume" && req.method === "POST") {
+      res.end(
+        JSON.stringify({
+          ok: true,
+          reused: false,
+          dispatch: {
+            id: "d-resume-1",
+            at: "2026-12-19T19:45:00.000Z",
+            provider: "antigravity",
+            environmentId: "dir:/home/franco/Projects/agent-board",
+            environmentName: "agent-board",
+            sessionId: "agy-1",
+            cwd: "/home/franco/Projects/agent-board",
+            tmuxSession: "ab-agy-agent-board-194500",
+            promptPreview: "Sesión reactivada",
+            url: "",
+            alive: true,
+            tmuxState: "running",
+          },
+        })
+      );
+      return;
+    }
+
     if (u.pathname === "/api/node/power" && req.method === "POST") {
       res.writeHead(202, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, action: "suspend", scheduled: true, hostname: "pop-os" }));
@@ -426,6 +451,12 @@ test("remote federation end-to-end against mock node server", async () => {
     assert.ok(Array.isArray(replied.attachments));
     assert.equal((replied.attachments as { name: string }[])[0].name, "shot.png");
     assert.match(String(replied.sentText ?? ""), /shot\.png/);
+
+    const resumed = await proxyRemoteSessionResume(remote, "agy-1");
+    assert.equal(resumed.reused, false);
+    assert.equal(resumed.dispatch.hostId, "pop-os");
+    assert.equal(resumed.dispatch.tmuxSession, "remote:pop-os:ab-agy-agent-board-194500");
+    assert.equal(resumed.dispatch.sessionId, "remote:pop-os:agy-1");
 
     // 5b. Remote power action (suspend)
     const suspended = await triggerRemotePowerAction(remote, "suspend");

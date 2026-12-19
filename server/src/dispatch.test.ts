@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  buildResumeCommand,
   buildTmuxAttachCommand,
   composePrompt,
   enrichSessionWithTmuxPrompt,
@@ -257,4 +258,26 @@ test("saveUploadedAttachments saves files, deduplicates names, and composes prom
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("buildResumeCommand formats safe tmux resume commands for claude, antigravity, and codex", () => {
+  assert.deepEqual(buildResumeCommand("claude", "/usr/local/bin/claude", "sess-123"), [
+    "'/usr/local/bin/claude'",
+    "--permission-mode",
+    "auto",
+    "--resume",
+    "'sess-123'",
+  ]);
+  assert.deepEqual(buildResumeCommand("antigravity", "/home/u/.local/bin/agy", "337d-abc"), [
+    "'/home/u/.local/bin/agy'",
+    "--mode",
+    "auto",
+    "--resume",
+    "'337d-abc'",
+  ]);
+  assert.deepEqual(buildResumeCommand("codex", "/opt/homebrew/bin/codex", "thread-9"), [
+    "'/opt/homebrew/bin/codex'",
+    "resume",
+    "'thread-9'",
+  ]);
 });
