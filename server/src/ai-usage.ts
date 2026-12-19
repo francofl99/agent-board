@@ -333,6 +333,26 @@ async function resolveAgyBin(cfg: AppConfig): Promise<string | null> {
   return "agy";
 }
 
+async function runAgyUsage(bin: string): Promise<string> {
+  const opts = { timeout: 12_000, maxBuffer: 2 * 1024 * 1024 };
+  try {
+    const { stdout } = await run(bin, ["usage", "--json"], opts);
+    return stdout;
+  } catch (e) {
+    const msg = String((e as Error)?.message ?? "");
+    // On Linux systemd user services (e.g. Pop!_OS node), agy checks the desktop keyring unless
+    // SSH_TTY is set, whereas sessions authenticated over SSH store credentials in agy's file backend.
+    if (process.platform === "linux" && !process.env.SSH_TTY && /sign in/i.test(msg)) {
+      const { stdout } = await run(bin, ["usage", "--json"], {
+        ...opts,
+        env: { ...process.env, SSH_TTY: "/dev/pts/0" },
+      });
+      return stdout;
+    }
+    throw e;
+  }
+}
+
 async function fetchAntigravityQuota(cfg: AppConfig, refresh: boolean): Promise<ProviderQuota> {
   const now = Date.now();
   if (agyCache) {
@@ -355,7 +375,7 @@ async function fetchAntigravityQuota(cfg: AppConfig, refresh: boolean): Promise<
       };
     }
     try {
-      const { stdout } = await run(bin, ["usage", "--json"], { timeout: 12_000, maxBuffer: 2 * 1024 * 1024 });
+      const stdout = await runAgyUsage(bin);
       const parsed = parseAgyUsageOutput(stdout);
       if (parsed) {
         agyCache = { at: Date.now(), quota: parsed };
