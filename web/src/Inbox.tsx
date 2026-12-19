@@ -397,6 +397,11 @@ function Row({ item, selected, open, compact, draft, onSelect, onDraft, onDecide
             {MENTION_TAG[item.mention.status]}
           </span>
         )}
+        {item.hostName && (
+          <span className="lhost-pill mono" title={`Procesado en ${item.hostName}`}>
+            {item.hostName}
+          </span>
+        )}
         <span className="iwhere">{item.where}</span>
         <span className="iwho">{item.who}</span>
         <span className="itime">{item.since === "" ? "—" : ago(item.since)}</span>

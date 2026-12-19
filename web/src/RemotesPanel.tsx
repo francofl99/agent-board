@@ -3,6 +3,7 @@ import {
   addRemoteHost,
   deleteRemoteHost,
   getRemotes,
+  suspendRemoteHost,
   testRemoteHost,
   updateRemoteHost,
 } from "./api";
@@ -41,6 +42,7 @@ export function RemotesPanel({ fleetRemotes }: Props) {
   const [error, setError] = useState("");
   const [rowTest, setRowTest] = useState<Record<string, { ok: boolean; text: string }>>({});
   const [rowBusy, setRowBusy] = useState<string>("");
+  const [suspendPrompt, setSuspendPrompt] = useState<RemoteHostItem | null>(null);
 
   const load = () => {
     getRemotes()
@@ -193,6 +195,40 @@ export function RemotesPanel({ fleetRemotes }: Props) {
     }
   };
 
+  const executeSuspend = async (r: RemoteHostItem) => {
+    setSuspendPrompt(null);
+    setRowBusy(r.id);
+    setError("");
+    try {
+      const res = await suspendRemoteHost(r.id);
+      setRowTest((prev) => ({
+        ...prev,
+        [r.id]: {
+          ok: true,
+          text: res.alreadyScheduled ? "Suspensión ya programada" : "Suspensión programada",
+        },
+      }));
+    } catch (e) {
+      setRowTest((prev) => ({
+        ...prev,
+        [r.id]: { ok: false, text: (e as Error).message },
+      }));
+    } finally {
+      setRowBusy("");
+    }
+  };
+
+  const handleSuspendClick = (r: RemoteHostItem) => {
+    const active = r.activeProcesses;
+    const hasActive = Boolean(active && (active.enabled.length > 0 || active.running.length > 0));
+    if (hasActive) {
+      setSuspendPrompt(r);
+      return;
+    }
+    if (!window.confirm(`¿Suspender el servidor "${r.name}"?`)) return;
+    void executeSuspend(r);
+  };
+
   const onlineCount = remotes.filter((r) => (liveById.get(r.id) ?? r.status).online).length;
 
   return (
@@ -214,6 +250,38 @@ export function RemotesPanel({ fleetRemotes }: Props) {
       </div>
 
       {error && <div className="rm-err">{error}</div>}
+
+      {suspendPrompt && (
+        <div className="mn-banner warn">
+          <div className="mn-banner-text">
+            <strong>Atención antes de suspender {suspendPrompt.name}:</strong>{" "}
+            {(() => {
+              const ap = suspendPrompt.activeProcesses;
+              const parts: string[] = [];
+              if (ap && ap.running.length > 0) {
+                parts.push(`corriendo ahora: ${ap.running.map((x) => x.name).join(", ")}`);
+              }
+              if (ap && ap.enabled.length > 0) {
+                parts.push(`procesos activos: ${ap.enabled.map((x) => x.name).join(", ")}`);
+              }
+              return parts.join(" · ");
+            })()}
+            . Si lo suspendés, dejarán de ejecutarse hasta que vuelva a encenderse.
+          </div>
+          <div className="mn-savebar-acts">
+            <button type="button" className="mini-btn" onClick={() => setSuspendPrompt(null)}>
+              Cancelar
+            </button>
+            <button
+              type="button"
+              className="mini-btn danger"
+              onClick={() => void executeSuspend(suspendPrompt)}
+            >
+              Suspender igual
+            </button>
+          </div>
+        </div>
+      )}
 
       <section className="set-card">
         <div className="set-card-head rm-card-head">
@@ -254,6 +322,18 @@ export function RemotesPanel({ fleetRemotes }: Props) {
                       <span className="rm-id mono">{r.id}</span>
                       {r.enabled && st.online && (
                         <span className="rm-badge ok mono">{st.sessionCount} sesiones</span>
+                      )}
+                      {r.activeProcesses && r.activeProcesses.assigned.length > 0 && (
+                        <span
+                          className={`rm-badge mono${r.activeProcesses.enabled.length > 0 ? " ok" : ""}`}
+                          title={
+                            r.activeProcesses.enabled.length > 0
+                              ? `Activos: ${r.activeProcesses.enabled.map((p) => p.name).join(", ")}`
+                              : "Procesos asignados en pausa"
+                          }
+                        >
+                          Procesos: {r.activeProcesses.assigned.map((p) => p.name).join(", ")}
+                        </span>
                       )}
                       {r.enabled && !st.online && st.error && (
                         <span className="rm-badge err" title={st.error}>
@@ -298,6 +378,17 @@ export function RemotesPanel({ fleetRemotes }: Props) {
                     >
                       {r.enabled ? "Pausar" : "Activar"}
                     </button>
+                    {r.enabled && st.online && (
+                      <button
+                        type="button"
+                        className="mini-btn"
+                        disabled={rowBusy === r.id}
+                        onClick={() => handleSuspendClick(r)}
+                        title="Suspender servidor remoto"
+                      >
+                        Suspender
+                      </button>
+                    )}
                     <button
                       type="button"
                       className="mini-btn danger"

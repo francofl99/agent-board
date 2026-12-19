@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MentionsConfig } from "./config.js";
+import { resolveCredentialValue } from "./credentials.js";
 
 const run = promisify(execFile);
 
@@ -177,8 +178,13 @@ export function latestChecks(rollup: StatusCheck[]): StatusCheck[] {
   return [...latest.values()].map((e) => e.check);
 }
 
-function ghEnv(): NodeJS.ProcessEnv {
-  return { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}` };
+async function ghEnv(): Promise<NodeJS.ProcessEnv> {
+  const ghToken = await resolveCredentialValue("GH_TOKEN");
+  return {
+    ...process.env,
+    PATH: `/opt/homebrew/bin:/usr/local/bin:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+    ...(ghToken !== "" ? { GH_TOKEN: ghToken } : {}),
+  };
 }
 
 const MERGEABLE_RETRY_DELAYS_MS = [1000, 1500, 2000];
@@ -196,7 +202,7 @@ async function fetchLivePr(ref: PrRef): Promise<LivePr> {
       "--json",
       "state,isDraft,mergeable,headRefOid,author,statusCheckRollup,reviews",
     ],
-    { env: ghEnv(), timeout: 30_000 }
+    { env: await ghEnv(), timeout: 30_000 }
   );
   return JSON.parse(stdout) as LivePr;
 }
@@ -289,7 +295,7 @@ export function gateOf(
 }
 
 export async function ghLogin(): Promise<string> {
-  const { stdout } = await run("gh", ["api", "user", "-q", ".login"], { env: ghEnv(), timeout: 15_000 });
+  const { stdout } = await run("gh", ["api", "user", "-q", ".login"], { env: await ghEnv(), timeout: 15_000 });
   return stdout.trim();
 }
 
@@ -298,7 +304,7 @@ export async function approvePr(ref: PrRef, body: string): Promise<string> {
   const args = ["pr", "review", String(ref.number), "-R", ref.repo, "--approve"];
   if (trimmed !== "") args.push("--body", trimmed);
   await run("gh", args, {
-    env: ghEnv(),
+    env: await ghEnv(),
     timeout: 30_000,
   });
   return prUrlOf(ref);
@@ -400,7 +406,7 @@ export async function fetchPrStates(refs: PrRef[]): Promise<Map<string, PrStateS
   if (aliases.length === 0) return new Map();
   let stdout = "";
   try {
-    ({ stdout } = await run("gh", ["api", "graphql", "-f", `query=${query}`], { env: ghEnv(), timeout: 30_000 }));
+    ({ stdout } = await run("gh", ["api", "graphql", "-f", `query=${query}`], { env: await ghEnv(), timeout: 30_000 }));
   } catch (e) {
     // GitHub GraphQL returns exit 1 with partial `data` when one PR in a batch is missing/inaccessible.
     const partial = (e as { stdout?: unknown }).stdout;

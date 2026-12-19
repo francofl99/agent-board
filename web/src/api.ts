@@ -1,6 +1,9 @@
 import type {
   CalendarConfigPatch,
   CalendarStatus,
+  CredentialKey,
+  CredentialStatus,
+  CredentialTestResult,
   DetailResponse,
   DispatchAttachmentInput,
   DispatchOptionsResponse,
@@ -8,13 +11,17 @@ import type {
   DispatchRecord,
   EntryOverridePatch,
   FleetResponse,
+  HubCredentialsOverview,
+  HubProcessesOverview,
   InboxResponse,
   InboxStatus,
+  ManagedProcessId,
   ManualEntryInput,
   MentionRun,
   MentionsConfig,
   MentionsResponse,
   MobileSetupInfo,
+  ProcessScheduleConfig,
   RemoteHostItem,
   SentReply,
   SessionOverridePatch,
@@ -204,6 +211,61 @@ export const retryMention = (key: string) =>
   req<{ ok: boolean }>(`/api/mentions/threads/${encodeURIComponent(key)}/retry`, { method: "POST", body: "{}" });
 export const getMentionLog = (key: string) =>
   req<{ log: string }>(`/api/mentions/threads/${encodeURIComponent(key)}/log`);
+
+export const getProcesses = () => req<HubProcessesOverview>("/api/processes");
+export const runProcess = (id: ManagedProcessId) =>
+  req<MentionRun>(`/api/processes/${encodeURIComponent(id)}/run`, { method: "POST", body: "{}" });
+export const saveProcessConfig = (
+  id: ManagedProcessId,
+  patch: { schedule?: Partial<ProcessScheduleConfig>; mentions?: Partial<MentionsConfig> }
+) =>
+  req<{ status: unknown; config: MentionsConfig }>(`/api/processes/${encodeURIComponent(id)}/config`, {
+    method: "PATCH",
+    body: JSON.stringify(patch),
+  });
+export const switchProcessHost = (id: ManagedProcessId, hostId: string, force = false) =>
+  req<HubProcessesOverview>(`/api/processes/${encodeURIComponent(id)}/host`, {
+    method: "POST",
+    body: JSON.stringify({ hostId, force }),
+  });
+export const retryProcessThread = (id: ManagedProcessId, key: string) =>
+  req<{ ok: boolean }>(
+    `/api/processes/${encodeURIComponent(id)}/threads/${encodeURIComponent(key)}/retry`,
+    { method: "POST", body: "{}" }
+  );
+export const getProcessThreadLog = (id: ManagedProcessId, key: string) =>
+  req<{ log: string }>(
+    `/api/processes/${encodeURIComponent(id)}/threads/${encodeURIComponent(key)}/log`
+  );
+export const suspendRemoteHost = (id: string) =>
+  req<{ ok: boolean; scheduled: boolean; alreadyScheduled?: boolean; hostname?: string }>(
+    `/api/remotes/${encodeURIComponent(id)}/power`,
+    { method: "POST", body: JSON.stringify({ action: "suspend" }) }
+  );
+
+export const getCredentials = () => req<HubCredentialsOverview>("/api/credentials");
+
+export const saveHostCredential = (hostId: string, key: CredentialKey, value: string) =>
+  req<CredentialStatus>(`/api/credentials/${encodeURIComponent(hostId)}/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    body: JSON.stringify({ value }),
+  });
+
+export const testHostCredential = (hostId: string, key: CredentialKey) =>
+  req<CredentialTestResult>(
+    `/api/credentials/${encodeURIComponent(hostId)}/${encodeURIComponent(key)}/test`,
+    { method: "POST", body: "{}" }
+  );
+
+export const copyCredential = (key: CredentialKey, fromHostId: string, toHostIds: string[]) =>
+  req<{
+    copied: string[];
+    failed: { hostId: string; error: string }[];
+    overview: HubCredentialsOverview;
+  }>("/api/credentials/copy", {
+    method: "POST",
+    body: JSON.stringify({ key, fromHostId, toHostIds }),
+  });
 export const approvePrFromInbox = (itemId: string, text: string) =>
   req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
     method: "POST",

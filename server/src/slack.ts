@@ -1,20 +1,8 @@
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
+import { resolveCredentialValue } from "./credentials.js";
 
-const run = promisify(execFile);
-const KEYCHAIN_SERVICE = "agent-board-slack";
-
-// SLACK_USER_TOKEN from server/.env wins; otherwise the macOS Keychain, so the token can
-// also live outside any file.
+// Priority: ~/.agent-board/credentials.json → SLACK_USER_TOKEN (server/.env) → macOS Keychain.
 async function userToken(): Promise<string> {
-  const fromEnv = process.env.SLACK_USER_TOKEN?.trim() ?? "";
-  if (fromEnv !== "") return fromEnv;
-  try {
-    const { stdout } = await run("security", ["find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"]);
-    return stdout.trim();
-  } catch {
-    return "";
-  }
+  return resolveCredentialValue("SLACK_USER_TOKEN");
 }
 
 export async function slackConfigured(): Promise<boolean> {

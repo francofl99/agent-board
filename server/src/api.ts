@@ -60,13 +60,33 @@ import {
   maskRemote,
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
+  proxyRemoteInboxApprove,
+  proxyRemoteInboxAutopilot,
+  proxyRemoteMarkSlackHandled,
+  proxyRemotePostCandidates,
+  proxyRemoteProcessConfig,
+  proxyRemoteProcessRun,
   proxyRemoteSessionResume,
+  proxyRemoteSlackSend,
+  proxyRemoteThreadLog,
+  proxyRemoteThreadRetry,
   RemoteFetchError,
   sanitizeRemoteId,
   testRemoteConnection,
   triggerRemotePowerAction,
   validateRemoteUrl,
 } from "./remotes.js";
+import {
+  copyCredentialBetweenHosts,
+  getHubCredentialsOverview,
+  getLocalCredentialsPayload,
+  isCredentialKey,
+  resolveCredentialValue,
+  setHostCredential,
+  setLocalCredential,
+  testHostCredential,
+  testLocalCredential,
+} from "./credentials.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
@@ -78,15 +98,32 @@ import {
   approveThread,
   findThreadByItemId,
   markPrHandled,
+  markSlackHandled,
   mentionsStatus,
   onMentionsConfigUpdated,
+  processInboxData,
   readRuns,
   readSessionLog,
   retryThread,
   sanitizeMentionsPatch,
-  startMentionsWatcher,
+  slackKeyOf,
+  startProcessesWatcher,
   tick,
+  tickProcess,
+  updateWatchRefs,
 } from "./mentions.js";
+import {
+  applyLocalProcessConfig,
+  exportLocalProcessTransfer,
+  getActiveProcessesForRemote,
+  getHubProcessesOverview,
+  getLocalProcessesPayload,
+  getLocalProcessSummary,
+  importLocalProcessTransfer,
+  isManagedProcessId,
+  resolveProcessHost,
+  switchProcessHost,
+} from "./processes.js";
 import { addNote, loadNotes } from "./notes.js";
 import { approvePr, ghLogin, livePr, prGateOf, prRefOf } from "./pr-review.js";
 import { sendReply, slackConfigured, targetOf } from "./slack.js";
@@ -238,7 +275,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (origin && isLocalOrigin(origin, cfgPort)) {
     res.setHeader("access-control-allow-origin", origin);
   }
-  res.setHeader("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
+  res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("access-control-allow-headers", "content-type, authorization");
   if (req.method === "OPTIONS") {
     res.writeHead(204).end();
@@ -392,14 +429,275 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (p === "/api/node/credentials" && req.method === "GET") {
+    json(res, 200, await getLocalCredentialsPayload());
+    return;
+  }
+
+  const nodeCredAction = p.match(/^\/api\/node\/credentials\/([^/]+)(?:\/(test|copy-raw))?$/);
+  if (nodeCredAction !== null) {
+    const rawKey = decodeURIComponent(nodeCredAction[1]);
+    const sub = nodeCredAction[2] ?? "";
+    if (!isCredentialKey(rawKey)) {
+      json(res, 404, { error: `Credencial desconocida: ${rawKey}` });
+      return;
+    }
+    if (sub === "copy-raw" && req.method === "POST") {
+      // Server-to-server only (Tailscale Bearer token); never callable from a browser page.
+      if (!authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      json(res, 200, { value: await resolveCredentialValue(rawKey) });
+      return;
+    }
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    if (sub === "" && req.method === "PUT") {
+      const body = await readBody(req);
+      const val = typeof body?.value === "string" ? body.value : "";
+      json(res, 200, await setLocalCredential(rawKey, val));
+      return;
+    }
+    if (sub === "test" && req.method === "POST") {
+      json(res, 200, await testLocalCredential(rawKey));
+      return;
+    }
+  }
+
+  if (p === "/api/credentials" && req.method === "GET") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can view credentials" });
+      return;
+    }
+    json(res, 200, await getHubCredentialsOverview());
+    return;
+  }
+
+  if (p === "/api/credentials/copy" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can copy credentials" });
+      return;
+    }
+    const body = await readBody(req);
+    const rawKey = typeof body?.key === "string" ? body.key : "";
+    const fromHostId = typeof body?.fromHostId === "string" ? body.fromHostId.trim() : "";
+    const toHostIds = Array.isArray(body?.toHostIds)
+      ? body.toHostIds.filter((x: unknown): x is string => typeof x === "string")
+      : [];
+    if (!isCredentialKey(rawKey) || fromHostId === "" || toHostIds.length === 0) {
+      json(res, 400, { error: "key, fromHostId y toHostIds son requeridos" });
+      return;
+    }
+    try {
+      const out = await copyCredentialBetweenHosts(rawKey, fromHostId, toHostIds);
+      json(res, out.failed.length > 0 && out.copied.length === 0 ? 502 : 200, out);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const hubCredMatch = p.match(/^\/api\/credentials\/([^/]+)\/([^/]+)(?:\/(test))?$/);
+  if (hubCredMatch !== null) {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can manage credentials" });
+      return;
+    }
+    const hostId = decodeURIComponent(hubCredMatch[1]);
+    const rawKey = decodeURIComponent(hubCredMatch[2]);
+    const sub = hubCredMatch[3] ?? "";
+    if (!isCredentialKey(rawKey)) {
+      json(res, 404, { error: `Credencial desconocida: ${rawKey}` });
+      return;
+    }
+    try {
+      if (sub === "" && req.method === "PUT") {
+        const body = await readBody(req);
+        const val = typeof body?.value === "string" ? body.value : "";
+        const status = await setHostCredential(hostId, rawKey, val);
+        json(res, 200, status);
+        return;
+      }
+      if (sub === "test" && req.method === "POST") {
+        const result = await testHostCredential(hostId, rawKey);
+        json(res, 200, result);
+        return;
+      }
+    } catch (e) {
+      const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+      json(res, status, { error: (e as Error).message });
+      return;
+    }
+  }
+
+  if (p === "/api/node/processes" && req.method === "GET") {
+    json(res, 200, await getLocalProcessesPayload());
+    return;
+  }
+
+  if (p === "/api/node/processes/summary" && req.method === "GET") {
+    json(res, 200, await getLocalProcessSummary());
+    return;
+  }
+
+  if (p === "/api/node/processes/watch-refs" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    await updateWatchRefs({
+      ...(Array.isArray(body?.slackUrls) ? { slackUrls: body.slackUrls } : {}),
+      ...(Array.isArray(body?.prRefs) ? { prRefs: body.prRefs } : {}),
+    });
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  if (p === "/api/node/processes/slack/handled" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    if (typeof body?.key === "string" && body.key !== "" && typeof body?.ts === "string") {
+      await markSlackHandled(body.key, body.ts, "reply");
+    }
+    json(res, 200, { ok: true });
+    return;
+  }
+
+  const nodeProcThread = p.match(/^\/api\/node\/processes\/threads\/([^/]+)\/(retry|log)$/);
+  if (nodeProcThread !== null) {
+    const key = decodeURIComponent(nodeProcThread[1]);
+    if (nodeProcThread[2] === "log" && req.method === "GET") {
+      json(res, 200, { log: await readSessionLog(key) });
+      return;
+    }
+    if (nodeProcThread[2] === "retry" && req.method === "POST") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      json(res, (await retryThread(key)) ? 200 : 409, { ok: true });
+      return;
+    }
+  }
+
+  const nodeProcMatch = p.match(/^\/api\/node\/processes\/([^/]+)\/(run|config|export|import|inbox-data)$/);
+  if (nodeProcMatch !== null) {
+    const rawId = decodeURIComponent(nodeProcMatch[1]);
+    const action = nodeProcMatch[2];
+    if (!isManagedProcessId(rawId)) {
+      json(res, 404, { error: `Proceso desconocido: ${rawId}` });
+      return;
+    }
+    if (action === "inbox-data" && req.method === "GET") {
+      json(res, 200, await processInboxData(rawId));
+      return;
+    }
+    if (action === "export" && req.method === "GET") {
+      json(res, 200, await exportLocalProcessTransfer(rawId));
+      return;
+    }
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    if (action === "run" && req.method === "POST") {
+      json(res, 200, await tickProcess(rawId, "manual"));
+      return;
+    }
+    if (action === "config" && req.method === "PATCH") {
+      const body = await readBody(req);
+      const out = await applyLocalProcessConfig(rawId, body ?? {});
+      if (!out.ok) json(res, 400, { error: out.error });
+      else json(res, 200, { status: out.status, config: out.config });
+      return;
+    }
+    if (action === "import" && req.method === "POST") {
+      const body = await readBody(req);
+      const out = await importLocalProcessTransfer(rawId, body ?? {});
+      if (!out.ok) json(res, 400, { error: out.error });
+      else json(res, 200, { status: out.status, config: out.config });
+      return;
+    }
+  }
+
+  if (p === "/api/node/autopilot/post-candidates" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const out = await postCandidates();
+    json(res, out.failed.length > 0 && out.posted.length === 0 ? 409 : 200, out);
+    return;
+  }
+
+  if (p === "/api/node/slack/send" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const target = body?.target;
+    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    if (!target || typeof target.channel !== "string" || text === "") {
+      json(res, 400, { error: "target and text required" });
+      return;
+    }
+    try {
+      const sent = await sendReply(target, text);
+      json(res, 200, sent);
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const nodeInboxAutopilot = p.match(/^\/api\/node\/inbox\/(.+)\/autopilot$/);
+  if (nodeInboxAutopilot !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const out = await postThread(decodeURIComponent(nodeInboxAutopilot[1]));
+    json(res, out.ok ? 200 : 409, out);
+    return;
+  }
+
+  const nodeInboxApprove = p.match(/^\/api\/node\/inbox\/(.+)\/approve$/);
+  if (nodeInboxApprove !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(nodeInboxApprove[1]);
+    const body = await readBody(req);
+    const hasText = typeof body?.text === "string";
+    try {
+      const out = await approveThread(id, hasText ? body.text : undefined);
+      if (out.ok) json(res, 200, out);
+      else json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
   if (p === "/api/remotes" && req.method === "GET") {
     const appCfg = await loadAppConfig();
-    json(res, 200, {
-      remotes: appCfg.remotes.map((r) => ({
+    const remotesWithProcs = await Promise.all(
+      appCfg.remotes.map(async (r) => ({
         ...maskRemote(r),
         status: getCachedRemoteStatus(r),
-      })),
-    });
+        activeProcesses: await getActiveProcessesForRemote(appCfg, r),
+      }))
+    );
+    json(res, 200, { remotes: remotesWithProcs });
     return;
   }
 
@@ -542,6 +840,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const customName = dispatch?.name?.trim();
       const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
       const keepAlive =
+        !s.dismissed &&
         Boolean(dispatch?.sessionId === s.id && dispatch.alive && dispatch.tmuxState === "running") &&
         enriched.liveStatus !== "working" &&
         enriched.liveStatus !== "waiting_input";
@@ -1097,8 +1396,142 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   }
 
   if (p === "/api/slack" && req.method === "GET") {
-    json(res, 200, { configured: await slackConfigured() });
+    const localOk = await slackConfigured();
+    if (localOk) {
+      json(res, 200, { configured: true });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const slackHost = resolveProcessHost(appCfg, "slack");
+    if (!slackHost.isLocal && slackHost.remote) {
+      const overview = await getHubProcessesOverview(appCfg).catch(() => null);
+      const slackProc = overview?.processes.find((x) => x.id === "slack");
+      const tokenCheck = slackProc?.preflight.checks.find((c) => c.id === "slackToken");
+      json(res, 200, { configured: Boolean(slackProc?.hostOnline && tokenCheck?.ok) });
+      return;
+    }
+    json(res, 200, { configured: false });
     return;
+  }
+
+  if (p === "/api/processes" && req.method === "GET") {
+    json(res, 200, await getHubProcessesOverview());
+    return;
+  }
+
+  const hubProcThread = p.match(/^\/api\/processes\/([^/]+)\/threads\/([^/]+)\/(retry|log)$/);
+  if (hubProcThread !== null) {
+    const rawId = decodeURIComponent(hubProcThread[1]);
+    const key = decodeURIComponent(hubProcThread[2]);
+    const action = hubProcThread[3];
+    if (!isManagedProcessId(rawId)) {
+      json(res, 404, { error: `Proceso desconocido: ${rawId}` });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const host = resolveProcessHost(appCfg, rawId);
+    if (action === "log" && req.method === "GET") {
+      try {
+        if (host.isLocal) {
+          json(res, 200, { log: await readSessionLog(key) });
+        } else if (host.remote) {
+          json(res, 200, await proxyRemoteThreadLog(host.remote, key));
+        } else {
+          json(res, 502, { error: `Servidor remoto no disponible: ${host.hostId}` });
+        }
+      } catch (e) {
+        json(res, 502, { error: (e as Error).message });
+      }
+      return;
+    }
+    if (action === "retry" && req.method === "POST") {
+      if (!fromBoard(req, cfgPort)) {
+        json(res, 403, { error: "only the board can retry threads" });
+        return;
+      }
+      try {
+        if (host.isLocal) {
+          json(res, (await retryThread(key)) ? 200 : 409, { ok: true });
+        } else if (host.remote) {
+          json(res, 200, await proxyRemoteThreadRetry(host.remote, key));
+        } else {
+          json(res, 502, { error: `Servidor remoto no disponible: ${host.hostId}` });
+        }
+      } catch (e) {
+        json(res, 502, { error: (e as Error).message });
+      }
+      return;
+    }
+  }
+
+  const hubProcAction = p.match(/^\/api\/processes\/([^/]+)\/(run|config|host)$/);
+  if (hubProcAction !== null) {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can manage processes" });
+      return;
+    }
+    const rawId = decodeURIComponent(hubProcAction[1]);
+    const action = hubProcAction[2];
+    if (!isManagedProcessId(rawId)) {
+      json(res, 404, { error: `Proceso desconocido: ${rawId}` });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const host = resolveProcessHost(appCfg, rawId);
+
+    if (action === "run" && req.method === "POST") {
+      try {
+        if (host.isLocal) {
+          json(res, 200, await tickProcess(rawId, "manual"));
+        } else if (host.remote) {
+          json(res, 200, await proxyRemoteProcessRun(host.remote, rawId));
+        } else {
+          json(res, 502, { error: `Servidor remoto no disponible: ${host.hostId}` });
+        }
+      } catch (e) {
+        json(res, 502, { error: (e as Error).message });
+      }
+      return;
+    }
+
+    if (action === "config" && req.method === "PATCH") {
+      const body = await readBody(req);
+      try {
+        if (host.isLocal) {
+          const out = await applyLocalProcessConfig(rawId, body ?? {});
+          if (!out.ok) json(res, 400, { error: out.error });
+          else json(res, 200, { status: out.status, config: out.config });
+        } else if (host.remote) {
+          const out = await proxyRemoteProcessConfig(host.remote, rawId, body ?? {});
+          json(res, 200, out);
+        } else {
+          json(res, 502, { error: `Servidor remoto no disponible: ${host.hostId}` });
+        }
+      } catch (e) {
+        const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+        json(res, status, { error: (e as Error).message });
+      }
+      return;
+    }
+
+    if (action === "host" && req.method === "POST") {
+      const body = await readBody(req);
+      const targetHostId = typeof body?.hostId === "string" ? body.hostId : "";
+      if (targetHostId === "") {
+        json(res, 400, { error: "hostId requerido" });
+        return;
+      }
+      const result = await switchProcessHost(rawId, targetHostId, { force: body?.force === true });
+      if (!result.ok) {
+        json(res, result.status, {
+          error: result.error,
+          ...(result.preflight ? { preflight: result.preflight } : {}),
+        });
+      } else {
+        json(res, 200, result.overview);
+      }
+      return;
+    }
   }
 
   if (p === "/api/open-link" && req.method === "POST") {
@@ -1121,6 +1554,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     // Writes to Mirror as you, once per candidate: the board's own page only.
     if (!fromBoard(req, cfgPort)) {
       json(res, 403, { error: "only the board can post tasks to the autopilot" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const mirrorHost = resolveProcessHost(appCfg, "mirror");
+    if (!mirrorHost.isLocal && mirrorHost.remote) {
+      try {
+        const out = await proxyRemotePostCandidates(mirrorHost.remote);
+        json(res, out.failed.length > 0 && out.posted.length === 0 ? 409 : 200, out);
+      } catch (e) {
+        json(res, 502, { error: (e as Error).message });
+      }
       return;
     }
     const out = await postCandidates();
@@ -1196,7 +1640,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 403, { error: "only the board can post a task to the autopilot" });
       return;
     }
-    const out = await postThread(decodeURIComponent(post[1]));
+    const itemId = decodeURIComponent(post[1]);
+    const appCfg = await loadAppConfig();
+    const mirrorHost = resolveProcessHost(appCfg, "mirror");
+    if (!mirrorHost.isLocal && mirrorHost.remote) {
+      try {
+        const out = await proxyRemoteInboxAutopilot(mirrorHost.remote, itemId);
+        json(res, out.ok ? 200 : 409, out);
+      } catch (e) {
+        const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+        json(res, status, { error: (e as Error).message });
+      }
+      return;
+    }
+    const out = await postThread(itemId);
     json(res, out.ok ? 200 : 409, out);
     return;
   }
@@ -1213,6 +1670,29 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const hasText = typeof body.text === "string";
     const text = hasText ? body.text : "";
     try {
+      const appCfg = await loadAppConfig();
+      const prsHost = resolveProcessHost(appCfg, "prs");
+      if (!prsHost.isLocal && prsHost.remote) {
+        const item = await findItem(id);
+        if (item?.hostId === prsHost.hostId) {
+          try {
+            const out = await proxyRemoteInboxApprove(prsHost.remote, id, hasText ? text : undefined);
+            if (out.ok) {
+              await saveDecision(id, { status: "done" }).catch(() => undefined);
+              json(res, 200, out);
+            } else {
+              json(res, 409, {
+                error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`,
+                reasons: out.reasons,
+              });
+            }
+          } catch (e) {
+            const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+            json(res, status, { error: (e as Error).message });
+          }
+          return;
+        }
+      }
       const thread = await findThreadByItemId(id);
       if (thread?.pr !== undefined) {
         const out = await approveThread(id, hasText ? text : undefined);
@@ -1238,7 +1718,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         json(res, 409, { error: "No se puede aprobar: ya fue aprobado", reasons: ["ya fue aprobado"] });
         return;
       }
-      const cfg = (await loadAppConfig()).mentions;
+      const cfg = appCfg.mentions;
       const [pr, me] = await Promise.all([livePr(ref), ghLogin()]);
       const reviewedSha = /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
       const gate = prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
@@ -1273,7 +1753,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 403, { error: "only the board can open a session" });
       return;
     }
-    const t = await findThreadByItemId(decodeURIComponent(resume[1]));
+    const itemId = decodeURIComponent(resume[1]);
+    const item = await findItem(itemId);
+    if (item?.hostId && item.mention?.sessionId) {
+      const appCfg = await loadAppConfig();
+      const remote = appCfg.remotes.find((r) => r.id === item.hostId && r.enabled);
+      if (!remote || !remote.sshHost) {
+        json(res, 400, {
+          error: `Configurá sshHost en Ajustes → Servidores remotos para abrir la sesión en ${item.hostName || item.hostId}`,
+        });
+        return;
+      }
+      const target = remoteDefaultTarget("claude", remote.sshHost);
+      if (!target) {
+        json(res, 400, { error: "No hay destino SSH disponible para abrir la sesión remota" });
+        return;
+      }
+      try {
+        const ran = await openRemoteSession(target, remote.sshHost, item.mention.sessionId, "");
+        json(res, 200, { app: ran, sessionId: item.mention.sessionId });
+      } catch (e) {
+        json(res, 502, { error: (e as Error).message });
+      }
+      return;
+    }
+    const t = await findThreadByItemId(itemId);
     if (t === undefined || t.sessionId === "") {
       json(res, 404, { error: "no analysis session for this item" });
       return;
@@ -1305,8 +1809,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return;
     }
     try {
-      const sent = await sendReply(target, text);
+      const appCfg = await loadAppConfig();
+      const slackHost = resolveProcessHost(appCfg, "slack");
+      const localSlackOk = await slackConfigured();
+      const sent =
+        localSlackOk || slackHost.isLocal || !slackHost.remote
+          ? await sendReply(target, text)
+          : await proxyRemoteSlackSend(slackHost.remote, target, text);
       await recordSent(item, sent);
+      const sk = slackKeyOf(item.url);
+      if (sk !== null) {
+        if (slackHost.isLocal) {
+          await markSlackHandled(sk.key, sk.ts, "reply").catch(() => undefined);
+        } else if (slackHost.remote) {
+          await proxyRemoteMarkSlackHandled(slackHost.remote, sk.key, sk.ts).catch(() => undefined);
+        }
+      }
       json(res, 200, sent);
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
@@ -1549,6 +2067,8 @@ cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
 server.listen(cfgPort, "127.0.0.1", () => {
   console.log(`Agent Board${NODE_MODE ? " (node mode)" : ""} → http://127.0.0.1:${cfgPort}`);
   warmTimeCache(cfg, { calendar: !NODE_MODE });
+  // Start per-process watchers in both Hub and Node mode; disabled processes stay completely idle.
+  void startProcessesWatcher();
   if (NODE_MODE) {
     startMetricsSampler();
     void (async () => {
@@ -1566,7 +2086,5 @@ server.listen(cfgPort, "127.0.0.1", () => {
         if (baseUrl) console.log(`  URL luego: ${baseUrl}`);
       }
     })();
-  } else {
-    void startMentionsWatcher();
   }
 });

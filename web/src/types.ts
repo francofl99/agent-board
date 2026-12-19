@@ -72,6 +72,12 @@ export interface RemoteHostStatus {
   lastOkAt?: string;
 }
 
+export interface RemoteActiveProcessesInfo {
+  assigned: { id: ManagedProcessId; name: string }[];
+  enabled: { id: ManagedProcessId; name: string }[];
+  running: { id: ManagedProcessId; name: string }[];
+}
+
 export interface RemoteHostItem {
   id: string;
   name: string;
@@ -81,6 +87,7 @@ export interface RemoteHostItem {
   sshHost: string;
   enabled: boolean;
   status: RemoteHostStatus;
+  activeProcesses?: RemoteActiveProcessesInfo;
 }
 
 export interface FleetResponse {
@@ -182,6 +189,9 @@ export interface InboxItem {
   canSend: boolean;
   canApprove: boolean;
   sent: SentReply | null;
+  processId?: ManagedProcessId;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface SentReply {
@@ -460,6 +470,7 @@ export interface MentionThread {
 
 export interface MentionRun {
   at: string;
+  process?: ManagedProcessId;
   trigger: "auto" | "manual" | "session";
   durationMs: number;
   found: number;
@@ -469,6 +480,88 @@ export interface MentionRun {
   launched: string[];
   finished: { key: string; status: MentionThreadStatus; error?: string }[];
   error: string;
+}
+
+export type ManagedProcessId = "slack" | "prs" | "mirror";
+
+export interface ProcessScheduleConfig {
+  enabled: boolean;
+  intervalSec: number;
+  fromHour: number;
+  toHour: number;
+  days: number[];
+}
+
+export interface PreflightCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  severity: "error" | "warn";
+  detail: string;
+}
+
+export interface ProcessPreflight {
+  ok: boolean;
+  checks: PreflightCheck[];
+}
+
+export interface HubHostInfo {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  platform: string;
+  hostname: string;
+  error?: string;
+  hostSpentToday: number;
+  maxDailyUsd: number;
+  runningTotal: number;
+  preflight?: Record<ManagedProcessId, ProcessPreflight>;
+}
+
+export interface HubProcessView {
+  id: ManagedProcessId;
+  name: string;
+  shortName: string;
+  description: string;
+  hostId: string;
+  hostName: string;
+  hostOnline: boolean;
+  hostError?: string;
+  configured: boolean;
+  preflight: ProcessPreflight;
+  schedule: ProcessScheduleConfig;
+  config: MentionsConfig;
+  paused: boolean;
+  inSchedule: boolean;
+  ticking: boolean;
+  lastTickAt: string;
+  nextTickAt: string;
+  running: number;
+  queued: number;
+  spentToday: number;
+  hostSpentToday: number;
+  threads: MentionThread[];
+  runs: MentionRun[];
+}
+
+export interface ExternalProcessView {
+  id: "triage";
+  name: string;
+  description: string;
+  mode: "external";
+  hostId: "local";
+  hostName: string;
+  generatedAt: string | null;
+  nextRunAt: string | null;
+  itemCount: number;
+  sourcesDown: { source: string; error: string }[];
+}
+
+export interface HubProcessesOverview {
+  hosts: HubHostInfo[];
+  processes: HubProcessView[];
+  external: ExternalProcessView[];
 }
 
 export interface MentionsResponse {
@@ -566,4 +659,54 @@ export interface MobileSetupInfo {
   shareUrl: string;
   serveCommand: string;
   pairUrl: string;
+}
+
+export type CredentialKey =
+  | "SLACK_USER_TOKEN"
+  | "MIRROR_TOKEN"
+  | "GH_TOKEN"
+  | "NOTION_TOKEN"
+  | "SUMMARY_API_KEY";
+export type CredentialSource = "store" | "env" | "file" | "keychain" | "cli" | "none";
+
+export interface CredentialMeta {
+  key: CredentialKey;
+  label: string;
+  provider: string;
+  description: string;
+  placeholder: string;
+  optional: boolean;
+  testable: boolean;
+}
+
+export interface CredentialStatus extends CredentialMeta {
+  configured: boolean;
+  source: CredentialSource;
+  sourceLabel: string;
+  masked: string;
+  fingerprint: string;
+  copyable: boolean;
+  hasStoreOverride: boolean;
+  updatedAt: string;
+}
+
+export interface HubCredentialsHost {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  hostname: string;
+  platform: string;
+  error?: string;
+  credentials: CredentialStatus[];
+}
+
+export interface HubCredentialsOverview {
+  catalog: CredentialMeta[];
+  hosts: HubCredentialsHost[];
+}
+
+export interface CredentialTestResult {
+  ok: boolean;
+  detail: string;
 }

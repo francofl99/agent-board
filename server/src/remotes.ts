@@ -1,9 +1,18 @@
 import type { NodeAiUsagePayload, RemoteNodeAiUsageChunk } from "./ai-usage.js";
-import type { RemoteHostConfig } from "./config.js";
+import type { ManagedProcessId, MentionsConfig, RemoteHostConfig } from "./config.js";
+import type {
+  CredentialKey,
+  CredentialStatus,
+  CredentialTestResult,
+  NodeCredentialsPayload,
+} from "./credentials.js";
 import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
+import type { LocalProcessStatus, ProcessInboxData, RunLog, WatchRefs } from "./mentions.js";
 import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
 import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
 import type { NodePowerAction } from "./power.js";
+import type { NodeProcessesPayload, NodeProcessSummary, ProcessTransferPayload } from "./processes.js";
+import type { Sent, SlackTarget } from "./slack.js";
 import type { FleetSession } from "./types.js";
 
 export class RemoteFetchError extends Error {
@@ -709,4 +718,294 @@ export async function testRemoteConnection(
   } catch (e) {
     return { ok: false, error: (e as Error).message };
   }
+}
+
+export interface RemoteProcessesChunk {
+  id: string;
+  name: string;
+  online: boolean;
+  error?: string;
+  payload?: NodeProcessesPayload;
+}
+
+export async function fetchRemoteProcesses(
+  remote: RemoteHostConfig,
+  timeoutMs = 5000
+): Promise<RemoteProcessesChunk> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, online: false };
+  }
+  try {
+    const payload = await remoteFetchJson<NodeProcessesPayload>(
+      remote.url,
+      remote.token,
+      "/api/node/processes",
+      { method: "GET" },
+      timeoutMs
+    );
+    return { id: remote.id, name: remote.name, online: true, payload };
+  } catch (e) {
+    return { id: remote.id, name: remote.name, online: false, error: (e as Error).message };
+  }
+}
+
+export async function fetchRemoteProcessSummary(
+  remote: RemoteHostConfig,
+  timeoutMs = 3500
+): Promise<NodeProcessSummary | null> {
+  if (!remote.enabled) return null;
+  try {
+    return await remoteFetchJson<NodeProcessSummary>(
+      remote.url,
+      remote.token,
+      "/api/node/processes/summary",
+      { method: "GET" },
+      timeoutMs
+    );
+  } catch {
+    return null;
+  }
+}
+
+export async function proxyRemoteProcessRun(
+  remote: RemoteHostConfig,
+  id: ManagedProcessId
+): Promise<RunLog> {
+  return remoteFetchJson<RunLog>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/${encodeURIComponent(id)}/run`,
+    { method: "POST", body: "{}" },
+    60_000
+  );
+}
+
+export async function proxyRemoteProcessConfig(
+  remote: RemoteHostConfig,
+  id: ManagedProcessId,
+  body: { schedule?: unknown; mentions?: unknown }
+): Promise<{ status: LocalProcessStatus; config: MentionsConfig }> {
+  return remoteFetchJson<{ status: LocalProcessStatus; config: MentionsConfig }>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/${encodeURIComponent(id)}/config`,
+    { method: "PATCH", body: JSON.stringify(body) },
+    8000
+  );
+}
+
+export async function proxyRemoteProcessExport(
+  remote: RemoteHostConfig,
+  id: ManagedProcessId
+): Promise<ProcessTransferPayload> {
+  return remoteFetchJson<ProcessTransferPayload>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/${encodeURIComponent(id)}/export`,
+    { method: "GET" },
+    6000
+  );
+}
+
+export async function proxyRemoteProcessImport(
+  remote: RemoteHostConfig,
+  id: ManagedProcessId,
+  payload: Partial<ProcessTransferPayload>
+): Promise<{ status: LocalProcessStatus; config: MentionsConfig }> {
+  return remoteFetchJson<{ status: LocalProcessStatus; config: MentionsConfig }>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/${encodeURIComponent(id)}/import`,
+    { method: "POST", body: JSON.stringify(payload) },
+    8000
+  );
+}
+
+export async function proxyRemoteThreadRetry(
+  remote: RemoteHostConfig,
+  key: string
+): Promise<{ ok: boolean }> {
+  return remoteFetchJson<{ ok: boolean }>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/threads/${encodeURIComponent(key)}/retry`,
+    { method: "POST", body: "{}" },
+    8000
+  );
+}
+
+export async function proxyRemoteThreadLog(
+  remote: RemoteHostConfig,
+  key: string
+): Promise<{ log: string }> {
+  return remoteFetchJson<{ log: string }>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/threads/${encodeURIComponent(key)}/log`,
+    { method: "GET" },
+    8000
+  );
+}
+
+export async function fetchRemoteProcessInboxData(
+  remote: RemoteHostConfig,
+  id: ManagedProcessId,
+  timeoutMs = 5000
+): Promise<ProcessInboxData> {
+  return remoteFetchJson<ProcessInboxData>(
+    remote.url,
+    remote.token,
+    `/api/node/processes/${encodeURIComponent(id)}/inbox-data`,
+    { method: "GET" },
+    timeoutMs
+  );
+}
+
+export async function pushRemoteWatchRefs(
+  remote: RemoteHostConfig,
+  refs: WatchRefs
+): Promise<void> {
+  await remoteFetchJson<{ ok: boolean }>(
+    remote.url,
+    remote.token,
+    "/api/node/processes/watch-refs",
+    { method: "POST", body: JSON.stringify(refs) },
+    4000
+  );
+}
+
+export async function proxyRemoteMarkSlackHandled(
+  remote: RemoteHostConfig,
+  key: string,
+  ts: string
+): Promise<void> {
+  await remoteFetchJson<{ ok: boolean }>(
+    remote.url,
+    remote.token,
+    "/api/node/processes/slack/handled",
+    { method: "POST", body: JSON.stringify({ key, ts }) },
+    5000
+  );
+}
+
+export async function proxyRemoteInboxApprove(
+  remote: RemoteHostConfig,
+  itemId: string,
+  text?: string
+): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
+  return remoteFetchJson<{ ok: boolean; url?: string; reasons?: string[] }>(
+    remote.url,
+    remote.token,
+    `/api/node/inbox/${encodeURIComponent(itemId)}/approve`,
+    { method: "POST", body: JSON.stringify(text !== undefined ? { text } : {}) },
+    35_000
+  );
+}
+
+export async function proxyRemoteInboxAutopilot(
+  remote: RemoteHostConfig,
+  itemId: string
+): Promise<{ ok: boolean; did?: string[]; error?: string }> {
+  return remoteFetchJson<{ ok: boolean; did?: string[]; error?: string }>(
+    remote.url,
+    remote.token,
+    `/api/node/inbox/${encodeURIComponent(itemId)}/autopilot`,
+    { method: "POST", body: "{}" },
+    30_000
+  );
+}
+
+export async function proxyRemotePostCandidates(
+  remote: RemoteHostConfig
+): Promise<{ posted: string[]; failed: { id: string; error: string }[] }> {
+  return remoteFetchJson<{ posted: string[]; failed: { id: string; error: string }[] }>(
+    remote.url,
+    remote.token,
+    "/api/node/autopilot/post-candidates",
+    { method: "POST", body: "{}" },
+    60_000
+  );
+}
+
+export async function proxyRemoteSlackSend(
+  remote: RemoteHostConfig,
+  target: SlackTarget,
+  text: string
+): Promise<Sent> {
+  return remoteFetchJson<Sent>(
+    remote.url,
+    remote.token,
+    "/api/node/slack/send",
+    { method: "POST", body: JSON.stringify({ target, text }) },
+    15_000
+  );
+}
+
+export interface RemoteCredentialsChunk {
+  id: string;
+  name: string;
+  online: boolean;
+  error?: string;
+  payload?: NodeCredentialsPayload;
+}
+
+export async function fetchRemoteCredentials(
+  remote: RemoteHostConfig,
+  timeoutMs = 5000
+): Promise<RemoteCredentialsChunk> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, online: false };
+  }
+  try {
+    const payload = await remoteFetchJson<NodeCredentialsPayload>(
+      remote.url,
+      remote.token,
+      "/api/node/credentials",
+      { method: "GET" },
+      timeoutMs
+    );
+    return { id: remote.id, name: remote.name, online: true, payload };
+  } catch (e) {
+    return { id: remote.id, name: remote.name, online: false, error: (e as Error).message };
+  }
+}
+
+export async function proxyRemoteSetCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey,
+  value: string
+): Promise<CredentialStatus> {
+  return remoteFetchJson<CredentialStatus>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}`,
+    { method: "PUT", body: JSON.stringify({ value }) },
+    8000
+  );
+}
+
+export async function proxyRemoteTestCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey
+): Promise<CredentialTestResult> {
+  return remoteFetchJson<CredentialTestResult>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}/test`,
+    { method: "POST", body: "{}" },
+    12_000
+  );
+}
+
+export async function proxyRemoteCopyRawCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey
+): Promise<{ value: string }> {
+  return remoteFetchJson<{ value: string }>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}/copy-raw`,
+    { method: "POST", body: "{}" },
+    8000
+  );
 }

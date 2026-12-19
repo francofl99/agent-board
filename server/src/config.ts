@@ -12,6 +12,22 @@ export interface RemoteHostConfig {
   enabled: boolean;
 }
 
+export type ManagedProcessId = "slack" | "prs" | "mirror";
+export const MANAGED_PROCESS_IDS: readonly ManagedProcessId[] = ["slack", "prs", "mirror"];
+
+export interface ProcessScheduleConfig {
+  enabled: boolean;
+  intervalSec: number;
+  fromHour: number;
+  toHour: number;
+  days: number[]; // 0 = Sun, 1 = Mon, ..., 6 = Sat
+}
+
+export interface ProcessesConfig {
+  hosts: Record<ManagedProcessId, string>; // "local" | remoteHost.id
+  schedules: Record<ManagedProcessId, ProcessScheduleConfig>;
+}
+
 export interface AppConfig {
   claudeProjectsDir: string;
   claudeSessionsDir: string; // live process registry
@@ -28,6 +44,7 @@ export interface AppConfig {
   autopilot: Autopilot;
   dispatch: DispatchConfig;
   mentions: MentionsConfig;
+  processes: ProcessesConfig;
   calendar: CalendarConfig;
   remotes: RemoteHostConfig[];
 }
@@ -209,8 +226,114 @@ export function defaultCalendarConfig(): CalendarConfig {
   };
 }
 
+export const WEEKDAYS = [1, 2, 3, 4, 5];
+export const ALL_DAYS = [0, 1, 2, 3, 4, 5, 6];
+
+export function normalizeProcessDays(raw: unknown, fallback: number[] = WEEKDAYS): number[] {
+  if (!Array.isArray(raw)) return [...fallback];
+  const seen = new Set<number>();
+  for (const v of raw) {
+    const n = typeof v === "number" ? Math.round(v) : Number.NaN;
+    if (Number.isInteger(n) && n >= 0 && n <= 6) seen.add(n);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+export function defaultProcessesConfig(mentions: MentionsConfig = defaultMentionsConfig()): ProcessesConfig {
+  const days = mentions.weekdaysOnly ? [...WEEKDAYS] : [...ALL_DAYS];
+  const baseInterval = Math.max(15, Math.round(mentions.intervalSec || 60));
+  const mirrorInterval = Math.max(60, Math.round((mentions.issueIntervalMin || 30) * 60));
+  return {
+    hosts: {
+      slack: "local",
+      prs: "local",
+      mirror: "local",
+    },
+    schedules: {
+      slack: {
+        enabled: Boolean(mentions.enabled),
+        intervalSec: baseInterval,
+        fromHour: mentions.fromHour,
+        toHour: mentions.toHour,
+        days: [...days],
+      },
+      prs: {
+        enabled: Boolean(mentions.enabled && mentions.prReviewEnabled),
+        intervalSec: baseInterval,
+        fromHour: mentions.fromHour,
+        toHour: mentions.toHour,
+        days: [...days],
+      },
+      mirror: {
+        enabled: Boolean(mentions.enabled && mentions.issueReviewEnabled),
+        intervalSec: mirrorInterval,
+        fromHour: mentions.fromHour,
+        toHour: mentions.toHour,
+        days: [...days],
+      },
+    },
+  };
+}
+
+function normalizeSchedule(
+  raw: Partial<ProcessScheduleConfig> | undefined,
+  fallback: ProcessScheduleConfig,
+  minIntervalSec: number
+): ProcessScheduleConfig {
+  if (!raw || typeof raw !== "object") return { ...fallback, days: [...fallback.days] };
+  const fromHour =
+    typeof raw.fromHour === "number" && Number.isFinite(raw.fromHour)
+      ? Math.max(0, Math.min(23, Math.round(raw.fromHour)))
+      : fallback.fromHour;
+  const toHourRaw =
+    typeof raw.toHour === "number" && Number.isFinite(raw.toHour)
+      ? Math.max(1, Math.min(24, Math.round(raw.toHour)))
+      : fallback.toHour;
+  const toHour = toHourRaw > fromHour ? toHourRaw : Math.min(24, fromHour + 1);
+  const intervalSec =
+    typeof raw.intervalSec === "number" && Number.isFinite(raw.intervalSec)
+      ? Math.max(minIntervalSec, Math.round(raw.intervalSec))
+      : fallback.intervalSec;
+  return {
+    enabled: typeof raw.enabled === "boolean" ? raw.enabled : fallback.enabled,
+    intervalSec,
+    fromHour,
+    toHour,
+    days: raw.days !== undefined ? normalizeProcessDays(raw.days, fallback.days) : [...fallback.days],
+  };
+}
+
+function normalizeProcesses(
+  raw: Partial<ProcessesConfig> | undefined,
+  mentions: MentionsConfig
+): ProcessesConfig {
+  const derived = defaultProcessesConfig(mentions);
+  if (!raw || typeof raw !== "object") return derived;
+  const hostsRaw = (raw.hosts && typeof raw.hosts === "object" ? raw.hosts : {}) as Partial<Record<ManagedProcessId, unknown>>;
+  const schedRaw = (raw.schedules && typeof raw.schedules === "object" ? raw.schedules : {}) as Partial<
+    Record<ManagedProcessId, Partial<ProcessScheduleConfig>>
+  >;
+  const hostOf = (id: ManagedProcessId) => {
+    const v = hostsRaw[id];
+    return typeof v === "string" && v.trim() !== "" ? v.trim() : derived.hosts[id];
+  };
+  return {
+    hosts: {
+      slack: hostOf("slack"),
+      prs: hostOf("prs"),
+      mirror: hostOf("mirror"),
+    },
+    schedules: {
+      slack: normalizeSchedule(schedRaw.slack, derived.schedules.slack, 15),
+      prs: normalizeSchedule(schedRaw.prs, derived.schedules.prs, 15),
+      mirror: normalizeSchedule(schedRaw.mirror, derived.schedules.mirror, 60),
+    },
+  };
+}
+
 export function defaultConfig(): AppConfig {
   const home = os.homedir();
+  const mentions = defaultMentionsConfig();
   return {
     claudeProjectsDir: path.join(home, ".claude", "projects"),
     claudeSessionsDir: path.join(home, ".claude", "sessions"),
@@ -226,7 +349,8 @@ export function defaultConfig(): AppConfig {
     linkBrowser: { app: "Brave Browser", profileDirectory: "" },
     autopilot: { cwd: path.join(home, "Projects", "Picallex", "picallex"), command: "claude '/jira-autopilot'" },
     dispatch: defaultDispatchConfig(),
-    mentions: defaultMentionsConfig(),
+    mentions,
+    processes: defaultProcessesConfig(mentions),
     calendar: defaultCalendarConfig(),
     remotes: [],
   };
@@ -273,11 +397,13 @@ export async function loadAppConfig(): Promise<AppConfig> {
   if (raw === "") return defaults;
   try {
     const parsed = JSON.parse(raw) as Partial<AppConfig>;
+    const mentions = { ...defaults.mentions, ...(parsed.mentions ?? {}) };
     return {
       ...defaults,
       ...parsed,
       dispatch: { ...defaults.dispatch, ...(parsed.dispatch ?? {}) },
-      mentions: { ...defaults.mentions, ...(parsed.mentions ?? {}) },
+      mentions,
+      processes: normalizeProcesses(parsed.processes, mentions),
       calendar: { ...defaults.calendar, ...(parsed.calendar ?? {}) },
       remotes: normalizeRemotes(parsed.remotes),
     };
@@ -288,11 +414,23 @@ export async function loadAppConfig(): Promise<AppConfig> {
 
 export async function saveAppConfig(patch: Partial<AppConfig>): Promise<AppConfig> {
   const cur = await loadAppConfig();
+  const nextMentions = { ...cur.mentions, ...(patch.mentions ?? {}) };
+  const mergedProcessesRaw: Partial<ProcessesConfig> = patch.processes
+    ? {
+        hosts: { ...cur.processes.hosts, ...(patch.processes.hosts ?? {}) },
+        schedules: {
+          slack: { ...cur.processes.schedules.slack, ...(patch.processes.schedules?.slack ?? {}) },
+          prs: { ...cur.processes.schedules.prs, ...(patch.processes.schedules?.prs ?? {}) },
+          mirror: { ...cur.processes.schedules.mirror, ...(patch.processes.schedules?.mirror ?? {}) },
+        },
+      }
+    : cur.processes;
   const next: AppConfig = {
     ...cur,
     ...patch,
     dispatch: patch.dispatch ? { ...cur.dispatch, ...patch.dispatch } : cur.dispatch,
-    mentions: { ...cur.mentions, ...(patch.mentions ?? {}) },
+    mentions: nextMentions,
+    processes: normalizeProcesses(mergedProcessesRaw, nextMentions),
     calendar: patch.calendar ? { ...cur.calendar, ...patch.calendar } : cur.calendar,
     remotes: patch.remotes !== undefined ? normalizeRemotes(patch.remotes) : cur.remotes,
   };

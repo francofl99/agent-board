@@ -1,7 +1,16 @@
 import { spawn } from "node:child_process";
 import { createWriteStream, promises as fs } from "node:fs";
 import path from "node:path";
-import { CONFIG_DIR, loadAppConfig, type MentionsConfig } from "./config.js";
+import {
+  CONFIG_DIR,
+  loadAppConfig,
+  MANAGED_PROCESS_IDS,
+  normalizeProcessDays,
+  type ManagedProcessId,
+  type MentionsConfig,
+  type ProcessScheduleConfig,
+} from "./config.js";
+import { resolveCredentialValue } from "./credentials.js";
 import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
   hasAutopilotLabel,
@@ -106,6 +115,16 @@ export interface PrThread extends PrRef {
   approved: { at: string; url: string; text: string } | null;
 }
 
+export interface ProcessRuntimeMeta {
+  lastTickAt: string;
+  cursorTs?: string;
+}
+
+export interface WatchRefs {
+  slackUrls?: string[];
+  prRefs?: { url: string; fingerprint?: string }[];
+}
+
 interface MentionsState {
   cursorTs: string;
   lastTickAt: string;
@@ -119,6 +138,10 @@ interface MentionsState {
   lastIssueScanAt: string;
   // When you last pressed Lanzar autopilot: what was analysed before it and not posted leaves the list.
   lastLaunchAt?: string;
+  // Independent per-process runtime state (cursor & last tick).
+  processMeta?: Partial<Record<ManagedProcessId, ProcessRuntimeMeta>>;
+  // External inbox.json URLs synced from Hub so remote nodes can also settle routine items.
+  watchRefs?: WatchRefs;
 }
 
 export interface Handled {
@@ -137,6 +160,7 @@ export interface HandledPr {
 
 export interface RunLog {
   at: string;
+  process?: ManagedProcessId;
   trigger: "auto" | "manual" | "session";
   durationMs: number;
   found: number;
@@ -162,6 +186,12 @@ export interface MentionsStatus {
   threads: MentionThread[];
 }
 
+export function processOfThread(t: Pick<MentionThread, "issue" | "pr" | "kind">): ManagedProcessId {
+  if (t.issue !== undefined || t.kind === "issue") return "mirror";
+  if (t.pr !== undefined || t.kind === "pr") return "prs";
+  return "slack";
+}
+
 const EMPTY_STATE: MentionsState = {
   cursorTs: "",
   lastTickAt: "",
@@ -169,6 +199,7 @@ const EMPTY_STATE: MentionsState = {
   handled: {},
   handledPrs: {},
   lastIssueScanAt: "",
+  processMeta: {},
 };
 
 async function loadState(): Promise<MentionsState> {
@@ -182,6 +213,7 @@ async function loadState(): Promise<MentionsState> {
       threads: parsed.threads ?? {},
       handled: parsed.handled ?? {},
       handledPrs: parsed.handledPrs ?? {},
+      processMeta: parsed.processMeta ?? {},
     };
   } catch {
     return structuredClone(EMPTY_STATE);
@@ -244,6 +276,12 @@ export function inHours(cfg: MentionsConfig, now = new Date()): boolean {
   if (cfg.weekdaysOnly && (day === 0 || day === 6)) return false;
   const h = now.getHours();
   return h >= cfg.fromHour && h < cfg.toHour;
+}
+
+export function inSchedule(sched: ProcessScheduleConfig, now = new Date()): boolean {
+  if (!sched.days.includes(now.getDay())) return false;
+  const h = now.getHours();
+  return h >= sched.fromHour && h < sched.toHour;
 }
 
 function slackDate(ms: number): string {
@@ -639,13 +677,14 @@ export function turnedDown(issue: IssueThread): boolean {
   return issue.launched === undefined && isPosted(issue) && issue.triage !== undefined && issue.triage.score < AUTOPILOT_MIN_SCORE;
 }
 
-export async function mentionItems(): Promise<InboxItem[]> {
+export async function mentionItems(filterProcess?: ManagedProcessId): Promise<InboxItem[]> {
   const cfg = (await loadAppConfig()).mentions;
   const s = await autopilotView(cfg, await loadState());
   dailyCapHit = spentToday(s) >= cfg.maxDailyUsd ? cfg.maxDailyUsd : null;
   const ignored = new Set(cfg.ignoredUsers.map((u) => u.toLowerCase()));
   quoteMe = cfg.userId;
   return Object.values(s.threads)
+    .filter((t) => filterProcess === undefined || processOfThread(t) === filterProcess)
     // Threads queued before an app was added to ignoredUsers drop out too.
     .filter((t) => !ignored.has(t.who.toLowerCase()))
     .filter((t) =>
@@ -655,13 +694,21 @@ export async function mentionItems(): Promise<InboxItem[]> {
     .map((t, n) => itemOf(t, `C${n + 1}`));
 }
 
-async function appendRun(run: RunLog): Promise<void> {
-  await fs.mkdir(MENTIONS_DIR, { recursive: true });
-  await fs.appendFile(RUNS_FILE, JSON.stringify(run) + "\n");
+function runsFileOf(proc: ManagedProcessId): string {
+  return path.join(MENTIONS_DIR, `runs-${proc}.jsonl`);
 }
 
-export async function readRuns(): Promise<RunLog[]> {
-  const raw = await fs.readFile(RUNS_FILE, "utf8").catch(() => "");
+async function appendRun(run: RunLog): Promise<void> {
+  await fs.mkdir(MENTIONS_DIR, { recursive: true });
+  const line = JSON.stringify(run) + "\n";
+  await fs.appendFile(RUNS_FILE, line);
+  if (run.process !== undefined) {
+    await fs.appendFile(runsFileOf(run.process), line);
+  }
+}
+
+async function readRunsFromFile(file: string): Promise<RunLog[]> {
+  const raw = await fs.readFile(file, "utf8").catch(() => "");
   const out: RunLog[] = [];
   for (const line of raw.split("\n").slice(-MAX_RUNS_RETURNED - 1)) {
     if (line.trim() === "") continue;
@@ -672,6 +719,18 @@ export async function readRuns(): Promise<RunLog[]> {
     }
   }
   return out.reverse();
+}
+
+export async function readRuns(): Promise<RunLog[]> {
+  return readRunsFromFile(RUNS_FILE);
+}
+
+export async function readProcessRuns(proc: ManagedProcessId): Promise<RunLog[]> {
+  const specific = await readRunsFromFile(runsFileOf(proc));
+  if (specific.length > 0) return specific;
+  // Backward compatibility: show legacy combined runs on slack before per-process logs exist.
+  if (proc === "slack") return readRunsFromFile(RUNS_FILE);
+  return [];
 }
 
 export function logFileOf(key: string): string {
@@ -836,6 +895,18 @@ export function parseAnalysis(out: ClaudeResult): Analysis | null {
 }
 
 const live = new Map<string, ReturnType<typeof spawn>>();
+const liveProcess = new Map<string, ManagedProcessId>();
+
+export function runningProcessesSummary(): {
+  liveCount: number;
+  runningByProcess: Record<ManagedProcessId, number>;
+} {
+  const runningByProcess: Record<ManagedProcessId, number> = { slack: 0, prs: 0, mirror: 0 };
+  for (const proc of liveProcess.values()) {
+    runningByProcess[proc] = (runningByProcess[proc] ?? 0) + 1;
+  }
+  return { liveCount: live.size, runningByProcess };
+}
 
 async function runSession(key: string): Promise<void> {
   const cfg = (await loadAppConfig()).mentions;
@@ -860,12 +931,22 @@ async function runSession(key: string): Promise<void> {
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
   log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
+  const [ghToken, mirrorToken] = await Promise.all([
+    resolveCredentialValue("GH_TOKEN"),
+    resolveCredentialValue("MIRROR_TOKEN"),
+  ]);
   const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, issueBody), {
     cwd: cfg.cwd,
-    env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}` },
+    env: {
+      ...process.env,
+      PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+      ...(ghToken !== "" ? { GH_TOKEN: ghToken } : {}),
+      ...(mirrorToken !== "" ? { MIRROR_TOKEN: mirrorToken } : {}),
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.set(key, child);
+  liveProcess.set(key, processOfThread(t));
   // stream-json: one event per line, so the log shows each tool call while it runs and a cut-off
   // session still says where it stopped. The last "result" event carries the analysis.
   let pending = "";
@@ -904,6 +985,7 @@ async function runSession(key: string): Promise<void> {
   });
   clearTimeout(timer);
   live.delete(key);
+  liveProcess.delete(key);
   onLine(pending);
   log.write(`=== salida ${code}\n`);
   log.end();
@@ -948,6 +1030,7 @@ async function runSession(key: string): Promise<void> {
   });
   await appendRun({
     at: new Date().toISOString(),
+    process: processOfThread(t),
     trigger: "session",
     durationMs: Date.now() - Date.parse(t.startedAt),
     found: 0,
@@ -1016,7 +1099,7 @@ interface Pending {
 async function pendingSlack(s: MentionsState): Promise<Pending[]> {
   const out = new Map<string, Pending>();
   for (const t of Object.values(s.threads)) {
-    if (t.pr !== undefined || s.handled[t.key] !== undefined) continue;
+    if (processOfThread(t) !== "slack" || s.handled[t.key] !== undefined) continue;
     out.set(t.key, { key: t.key, channel: t.channel, ts: t.mentionTs });
   }
   const raw = await fs.readFile(REPORT_FILE, "utf8").catch(() => "");
@@ -1030,6 +1113,11 @@ async function pendingSlack(s: MentionsState): Promise<Pending[]> {
     // Notes belong to the board: you close them yourself.
     if (i.source !== "slack" || typeof i.url !== "string" || (i.id ?? "").startsWith("note:")) continue;
     const k = slackKeyOf(i.url);
+    if (k === null || s.handled[k.key] !== undefined || out.has(k.key)) continue;
+    out.set(k.key, { key: k.key, channel: k.key.split(":")[0], ts: k.ts });
+  }
+  for (const url of s.watchRefs?.slackUrls ?? []) {
+    const k = slackKeyOf(url);
     if (k === null || s.handled[k.key] !== undefined || out.has(k.key)) continue;
     out.set(k.key, { key: k.key, channel: k.key.split(":")[0], ts: k.ts });
   }
@@ -1116,6 +1204,18 @@ export async function markHandledPrs(
       }
     } catch {
       // Mid-write or malformed inbox.json: skip pruning and routine PRs this tick.
+    }
+  }
+  if (Array.isArray(s.watchRefs?.prRefs)) {
+    reportOk = true;
+    for (const stub of s.watchRefs.prRefs) {
+      if (typeof stub?.url !== "string") continue;
+      const ref = prRefOf(stub.url);
+      if (ref === null) continue;
+      const key = prKeyOf(ref);
+      allInboxPrKeys.add(key);
+      if (isPrHandled(stub.url, stub.fingerprint ?? "", s.handledPrs)) continue;
+      if (!toCheck.has(key)) toCheck.set(key, ref);
     }
   }
 
@@ -1435,12 +1535,16 @@ function answeredByMe(mine: SlackMatch[], key: string, afterTs: string, cfg: Men
   return mine.some((m) => m.user === cfg.userId && threadKeyOf(m).key === key && Number(m.ts) > Number(afterTs));
 }
 
-let ticking = false;
+const tickingByProcess: Record<ManagedProcessId, boolean> = {
+  slack: false,
+  prs: false,
+  mirror: false,
+};
 
-export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
-  const started = Date.now();
-  const run: RunLog = {
-    at: new Date(started).toISOString(),
+function emptyRun(trigger: "auto" | "manual", proc?: ManagedProcessId): RunLog {
+  return {
+    at: new Date().toISOString(),
+    ...(proc ? { process: proc } : {}),
     trigger,
     durationMs: 0,
     found: 0,
@@ -1451,120 +1555,194 @@ export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
     finished: [],
     error: "",
   };
-  if (ticking) {
+}
+
+async function runSlackTick(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
+  const state = await loadState();
+  const prevCursor = state.processMeta?.slack?.cursorTs || state.cursorTs;
+  const sinceMs =
+    prevCursor !== "" ? Number(prevCursor) * 1000 : started - cfg.lookbackHours * 3_600_000;
+  // after: is exclusive by day, so start the day before and filter by ts below.
+  const after = slackDate(sinceMs - DAY_MS);
+  const [mentions, mine] = await Promise.all([
+    searchMessages(`<@${cfg.userId}> after:${after}`),
+    searchMessages(`from:<@${cfg.userId}> after:${after}`),
+  ]);
+  const fresh = mentions.filter((m) => Number(m.ts) * 1000 > sinceMs - INDEX_LAG_MS);
+  const isNew = (m: SlackMatch) => prevCursor === "" || Number(m.ts) > Number(prevCursor);
+  run.found = fresh.filter(isNew).length;
+  let cursor = prevCursor;
+
+  await withState((s) => {
+    for (const m of fresh.sort((a, b) => Number(a.ts) - Number(b.ts))) {
+      if (cursor === "" || Number(m.ts) > Number(cursor)) cursor = m.ts;
+      const { key, threadTs } = threadKeyOf(m);
+      const reason = skipReason(m, cfg) || (answeredByMe(mine, key, m.ts, cfg) ? "ya respondiste" : "");
+      if (reason !== "") {
+        if (isNew(m)) run.skipped.push({ key, reason });
+        continue;
+      }
+      const prev = s.threads[key];
+      if (prev !== undefined && Number(prev.mentionTs) >= Number(m.ts)) continue;
+      const done = s.handled[key];
+      if (done !== undefined && Number(done.ts) < Number(m.ts)) delete s.handled[key];
+      const base: MentionThread = prev ?? {
+        key,
+        channel: m.channel.id,
+        channelName: m.channel.name,
+        threadTs,
+        mentionTs: m.ts,
+        permalink: m.permalink,
+        who: m.username,
+        text: m.text,
+        status: "queued",
+        queuedAt: "",
+        startedAt: "",
+        finishedAt: "",
+        sessionId: "",
+        costUsd: 0,
+        error: "",
+        result: null,
+      };
+      s.threads[key] = {
+        ...base,
+        mentionTs: m.ts,
+        permalink: m.permalink,
+        who: m.username,
+        text: m.text,
+        // A running analysis finishes on what it read; the new message re-queues it afterwards.
+        status: base.status === "running" ? "running" : "queued",
+        queuedAt: new Date().toISOString(),
+      };
+      (prev === undefined ? run.queued : run.updated).push(key);
+    }
+    for (const t of Object.values(s.threads)) {
+      if (processOfThread(t) !== "slack" || t.status === "done" || t.status === "failed") continue;
+      if (answeredByMe(mine, t.key, t.mentionTs, cfg)) {
+        t.status = "done";
+        t.error = "";
+        run.skipped.push({ key: t.key, reason: "respondiste mientras estaba en cola" });
+      }
+    }
+    const nextCursor = cursor !== "" ? cursor : String(Math.floor(sinceMs / 1000));
+    s.processMeta = {
+      ...(s.processMeta ?? {}),
+      slack: { lastTickAt: run.at, cursorTs: nextCursor },
+    };
+    s.cursorTs = nextCursor;
+    s.lastTickAt = run.at;
+  });
+
+  await markHandled(cfg, mine, run);
+  run.launched = await pump();
+}
+
+async function runPrsTick(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
+  const state = await loadState();
+  const prevCursor = state.processMeta?.prs?.cursorTs || state.cursorTs;
+  const sinceMs =
+    prevCursor !== "" ? Number(prevCursor) * 1000 : started - cfg.lookbackHours * 3_600_000;
+  const after = slackDate(sinceMs - DAY_MS);
+  const hasSlack = await slackConfigured();
+  const prDms = hasSlack
+    ? await searchMessages(`github.com is:dm after:${after}`).catch((e: Error) => {
+        run.skipped.push({ key: "slack-dm", reason: `no se pudieron leer DMs de Slack: ${e.message}` });
+        return [] as SlackMatch[];
+      })
+    : [];
+  const isNew = (m: SlackMatch) => prevCursor === "" || Number(m.ts) > Number(prevCursor);
+  let cursor = prevCursor;
+
+  await withState((s) => {
+    for (const m of prDms.filter((d) => Number(d.ts) * 1000 > sinceMs - INDEX_LAG_MS)) {
+      if (cursor === "" || Number(m.ts) > Number(cursor)) cursor = m.ts;
+      if (m.user === cfg.userId || m.user === "" || m.bot || fromIgnoredUser(m, cfg)) continue;
+      const refs = prLinksIn(m.text, cfg.prRepoOwner);
+      if (refs.length > cfg.prMaxLinksPerMessage) {
+        if (isNew(m)) run.skipped.push({ key: m.channel.id, reason: `${refs.length} PRs en un mensaje: parece un digest` });
+        continue;
+      }
+      for (const ref of refs) {
+        const key = prKeyOf(ref);
+        // One review per PR: a second DM about it does not start another; new commits do (refreshPrGates).
+        if (s.threads[key] !== undefined) continue;
+        s.threads[key] = prThreadOf(m, ref);
+        run.queued.push(key);
+        if (isNew(m)) run.found += 1;
+      }
+    }
+    const nextCursor = cursor !== "" ? cursor : String(Math.floor(sinceMs / 1000));
+    s.processMeta = {
+      ...(s.processMeta ?? {}),
+      prs: { lastTickAt: run.at, cursorTs: nextCursor },
+    };
+    s.lastTickAt = run.at;
+  });
+
+  await markHandledPrs(run).catch((e: Error) => {
+    run.skipped.push({ key: "prs", reason: `no se pudieron chequear PRs: ${e.message}` });
+  });
+  await refreshPrGates(run);
+  run.launched = await pump();
+}
+
+async function runMirrorTick(cfg: MentionsConfig, run: RunLog): Promise<void> {
+  await scanIssues(cfg, run, true);
+  await refreshLaunched(cfg, false).catch(() => undefined);
+  await withState((s) => {
+    s.processMeta = {
+      ...(s.processMeta ?? {}),
+      mirror: { lastTickAt: run.at },
+    };
+    s.lastTickAt = run.at;
+  });
+  run.launched = await pump();
+}
+
+export async function tickProcess(id: ManagedProcessId, trigger: "auto" | "manual"): Promise<RunLog> {
+  const started = Date.now();
+  const run = emptyRun(trigger, id);
+  run.at = new Date(started).toISOString();
+  if (tickingByProcess[id]) {
     run.error = "ya hay una corrida en curso";
     return run;
   }
-  ticking = true;
+  tickingByProcess[id] = true;
   try {
     const cfg = (await loadAppConfig()).mentions;
-    const state = await loadState();
-    const sinceMs =
-      state.cursorTs !== "" ? Number(state.cursorTs) * 1000 : started - cfg.lookbackHours * 3_600_000;
-    // after: is exclusive by day, so start the day before and filter by ts below.
-    const after = slackDate(sinceMs - DAY_MS);
-    const [mentions, mine, prDms] = await Promise.all([
-      searchMessages(`<@${cfg.userId}> after:${after}`),
-      searchMessages(`from:<@${cfg.userId}> after:${after}`),
-      cfg.prReviewEnabled ? searchMessages(`github.com is:dm after:${after}`) : Promise.resolve([]),
-    ]);
-    const fresh = mentions.filter((m) => Number(m.ts) * 1000 > sinceMs - INDEX_LAG_MS);
-    const isNew = (m: SlackMatch) => state.cursorTs === "" || Number(m.ts) > Number(state.cursorTs);
-    run.found = fresh.filter(isNew).length;
-    let cursor = state.cursorTs;
-
-    await withState((s) => {
-      for (const m of fresh.sort((a, b) => Number(a.ts) - Number(b.ts))) {
-        if (cursor === "" || Number(m.ts) > Number(cursor)) cursor = m.ts;
-        const { key, threadTs } = threadKeyOf(m);
-        const reason = skipReason(m, cfg) || (answeredByMe(mine, key, m.ts, cfg) ? "ya respondiste" : "");
-        if (reason !== "") {
-          if (isNew(m)) run.skipped.push({ key, reason });
-          continue;
-        }
-        const prev = s.threads[key];
-        if (prev !== undefined && Number(prev.mentionTs) >= Number(m.ts)) continue;
-        const done = s.handled[key];
-        if (done !== undefined && Number(done.ts) < Number(m.ts)) delete s.handled[key];
-        const base: MentionThread = prev ?? {
-          key,
-          channel: m.channel.id,
-          channelName: m.channel.name,
-          threadTs,
-          mentionTs: m.ts,
-          permalink: m.permalink,
-          who: m.username,
-          text: m.text,
-          status: "queued",
-          queuedAt: "",
-          startedAt: "",
-          finishedAt: "",
-          sessionId: "",
-          costUsd: 0,
-          error: "",
-          result: null,
-        };
-        s.threads[key] = {
-          ...base,
-          mentionTs: m.ts,
-          permalink: m.permalink,
-          who: m.username,
-          text: m.text,
-          // A running analysis finishes on what it read; the new message re-queues it afterwards.
-          status: base.status === "running" ? "running" : "queued",
-          queuedAt: new Date().toISOString(),
-        };
-        (prev === undefined ? run.queued : run.updated).push(key);
-      }
-      for (const m of prDms.filter((d) => Number(d.ts) * 1000 > sinceMs - INDEX_LAG_MS)) {
-        if (cursor === "" || Number(m.ts) > Number(cursor)) cursor = m.ts;
-        if (m.user === cfg.userId || m.user === "" || m.bot || fromIgnoredUser(m, cfg)) continue;
-        const refs = prLinksIn(m.text, cfg.prRepoOwner);
-        if (refs.length > cfg.prMaxLinksPerMessage) {
-          if (isNew(m)) run.skipped.push({ key: m.channel.id, reason: `${refs.length} PRs en un mensaje: parece un digest` });
-          continue;
-        }
-        for (const ref of refs) {
-          const key = prKeyOf(ref);
-          // One review per PR: a second DM about it does not start another; new commits do (refreshPrGates).
-          if (s.threads[key] !== undefined) continue;
-          s.threads[key] = prThreadOf(m, ref);
-          run.queued.push(key);
-          if (isNew(m)) run.found += 1;
-        }
-      }
-      for (const t of Object.values(s.threads)) {
-        if (t.pr !== undefined || t.status === "done" || t.status === "failed") continue;
-        if (answeredByMe(mine, t.key, t.mentionTs, cfg)) {
-          t.status = "done";
-          t.error = "";
-          run.skipped.push({ key: t.key, reason: "respondiste mientras estaba en cola" });
-        }
-      }
-      // Fall back to now when nothing came in, so the window does not keep growing.
-      s.cursorTs = cursor !== "" ? cursor : String(Math.floor(sinceMs / 1000));
-      s.lastTickAt = run.at;
-    });
-    await markHandled(cfg, mine, run);
-    await markHandledPrs(run).catch((e: Error) => {
-      run.skipped.push({ key: "prs", reason: `no se pudieron chequear PRs: ${e.message}` });
-    });
-    if (cfg.issueReviewEnabled) {
-      await scanIssues(cfg, run, trigger === "manual").catch((e: Error) => {
-        run.skipped.push({ key: "mirror", reason: `no se pudo leer el sprint: ${e.message}` });
-      });
-      await refreshLaunched(cfg, false).catch(() => undefined);
-    }
-    if (cfg.prReviewEnabled) await refreshPrGates(run);
-    run.launched = await pump();
+    if (id === "slack") await runSlackTick(cfg, run, started);
+    else if (id === "prs") await runPrsTick(cfg, run, started);
+    else await runMirrorTick(cfg, run);
   } catch (e) {
     run.error = (e as Error).message;
   } finally {
-    ticking = false;
+    tickingByProcess[id] = false;
     run.durationMs = Date.now() - started;
     await appendRun(run).catch(() => undefined);
   }
   return run;
+}
+
+export async function tick(trigger: "auto" | "manual"): Promise<RunLog> {
+  const started = Date.now();
+  const appCfg = await loadAppConfig();
+  const ids: ManagedProcessId[] =
+    trigger === "manual"
+      ? [...MANAGED_PROCESS_IDS]
+      : MANAGED_PROCESS_IDS.filter((id) => appCfg.processes.schedules[id].enabled);
+  const runs = await Promise.all(ids.map((id) => tickProcess(id, trigger)));
+  return {
+    at: new Date(started).toISOString(),
+    trigger,
+    durationMs: Date.now() - started,
+    found: runs.reduce((a, r) => a + r.found, 0),
+    queued: runs.flatMap((r) => r.queued),
+    updated: runs.flatMap((r) => r.updated),
+    skipped: runs.flatMap((r) => r.skipped),
+    launched: runs.flatMap((r) => r.launched),
+    finished: runs.flatMap((r) => r.finished),
+    error: runs.map((r) => r.error).filter(Boolean).join(" · "),
+  };
 }
 
 export async function retryThread(key: string): Promise<boolean> {
@@ -1585,17 +1763,151 @@ export async function findThreadByItemId(itemId: string): Promise<MentionThread 
   return Object.values(s.threads).find((t) => itemIdOf(t) === itemId);
 }
 
-let timer: NodeJS.Timeout | null = null;
-let nextTickAt = "";
+export async function markSlackHandled(
+  key: string,
+  ts: string,
+  how: "reply" | "reaction" = "reply"
+): Promise<void> {
+  const at = new Date().toISOString();
+  await withState((s) => {
+    s.handled[key] = { at, how, ts };
+    const th = s.threads[key];
+    if (th !== undefined && (th.status === "queued" || th.status === "failed")) th.status = "done";
+  });
+}
 
-function schedule(ms: number): void {
-  if (timer !== null) clearTimeout(timer);
-  nextTickAt = new Date(Date.now() + ms).toISOString();
-  timer = setTimeout(async () => {
-    const cfg = (await loadAppConfig()).mentions;
-    if (cfg.enabled && inHours(cfg) && (await slackConfigured())) await tick("auto").catch(() => undefined);
-    schedule(Math.max(15, cfg.intervalSec) * 1000);
+export async function updateWatchRefs(patch: WatchRefs): Promise<void> {
+  await withState((s) => {
+    s.watchRefs = {
+      ...(s.watchRefs ?? {}),
+      ...(patch.slackUrls !== undefined ? { slackUrls: patch.slackUrls } : {}),
+      ...(patch.prRefs !== undefined ? { prRefs: patch.prRefs } : {}),
+    };
+  });
+}
+
+export interface ProcessTransferState {
+  cursorTs?: string;
+  handled?: Record<string, Handled>;
+  handledPrs?: Record<string, HandledPr>;
+  lastIssueScanAt?: string;
+  lastLaunchAt?: string;
+}
+
+export async function exportProcessState(id: ManagedProcessId): Promise<ProcessTransferState> {
+  const s = await loadState();
+  if (id === "slack") {
+    return {
+      cursorTs: s.processMeta?.slack?.cursorTs || s.cursorTs,
+      handled: s.handled,
+    };
+  }
+  if (id === "prs") {
+    return {
+      cursorTs: s.processMeta?.prs?.cursorTs || s.cursorTs,
+      handledPrs: s.handledPrs,
+    };
+  }
+  return {
+    lastIssueScanAt: s.lastIssueScanAt,
+    ...(s.lastLaunchAt ? { lastLaunchAt: s.lastLaunchAt } : {}),
+  };
+}
+
+export async function importProcessState(
+  id: ManagedProcessId,
+  payload: ProcessTransferState
+): Promise<void> {
+  await withState((s) => {
+    if (id === "slack") {
+      if (typeof payload.cursorTs === "string" && payload.cursorTs !== "") {
+        s.processMeta = {
+          ...(s.processMeta ?? {}),
+          slack: { lastTickAt: s.processMeta?.slack?.lastTickAt ?? "", cursorTs: payload.cursorTs },
+        };
+      }
+      if (payload.handled && typeof payload.handled === "object") {
+        s.handled = { ...s.handled, ...payload.handled };
+      }
+      return;
+    }
+    if (id === "prs") {
+      if (typeof payload.cursorTs === "string" && payload.cursorTs !== "") {
+        s.processMeta = {
+          ...(s.processMeta ?? {}),
+          prs: { lastTickAt: s.processMeta?.prs?.lastTickAt ?? "", cursorTs: payload.cursorTs },
+        };
+      }
+      if (payload.handledPrs && typeof payload.handledPrs === "object") {
+        s.handledPrs = { ...s.handledPrs, ...payload.handledPrs };
+      }
+      return;
+    }
+    if (typeof payload.lastIssueScanAt === "string" && payload.lastIssueScanAt !== "") {
+      s.lastIssueScanAt = payload.lastIssueScanAt;
+    }
+    if (typeof payload.lastLaunchAt === "string" && payload.lastLaunchAt !== "") {
+      s.lastLaunchAt = payload.lastLaunchAt;
+    }
+  });
+}
+
+export interface ProcessInboxData {
+  processId: ManagedProcessId;
+  items: InboxItem[];
+  handled: string[];
+  handledPrs: Record<string, HandledPr>;
+  autopilotNote: string | null;
+  cwd: string;
+}
+
+export async function processInboxData(id: ManagedProcessId): Promise<ProcessInboxData> {
+  const appCfg = await loadAppConfig();
+  const [items, s] = await Promise.all([mentionItems(id), loadState()]);
+  const note =
+    id === "mirror" && appCfg.processes.schedules.mirror.enabled
+      ? await autopilotNote().catch(() => null)
+      : id === "mirror"
+        ? await autopilotNote().catch(() => null)
+        : null;
+  return {
+    processId: id,
+    items,
+    handled: id === "slack" ? Object.keys(s.handled) : [],
+    handledPrs: id === "prs" ? await handledPrs() : {},
+    autopilotNote: note,
+    cwd: appCfg.mentions.cwd,
+  };
+}
+
+const timers: Record<ManagedProcessId, NodeJS.Timeout | null> = {
+  slack: null,
+  prs: null,
+  mirror: null,
+};
+const nextTickAtByProcess: Record<ManagedProcessId, string> = {
+  slack: "",
+  prs: "",
+  mirror: "",
+};
+
+function minIntervalOf(id: ManagedProcessId): number {
+  return id === "mirror" ? 60 : 15;
+}
+
+function scheduleProcess(id: ManagedProcessId, ms: number): void {
+  if (timers[id] !== null) clearTimeout(timers[id]!);
+  nextTickAtByProcess[id] = new Date(Date.now() + ms).toISOString();
+  timers[id] = setTimeout(async () => {
+    const appCfg = await loadAppConfig();
+    const sched = appCfg.processes.schedules[id];
+    if (sched.enabled && inSchedule(sched)) {
+      const ready = id === "slack" ? await slackConfigured() : true;
+      if (ready) await tickProcess(id, "auto").catch(() => undefined);
+    }
+    scheduleProcess(id, Math.max(minIntervalOf(id), sched.intervalSec) * 1000);
   }, ms);
+  timers[id].unref();
 }
 
 // A restart kills the child processes: whatever was running goes back to the queue.
@@ -1610,22 +1922,76 @@ export async function startMentionsWatcher(): Promise<void> {
       }
     }
   });
-  const cfg = (await loadAppConfig()).mentions;
-  schedule(Math.max(15, cfg.intervalSec) * 1000);
+  const appCfg = await loadAppConfig();
+  for (const id of MANAGED_PROCESS_IDS) {
+    const sched = appCfg.processes.schedules[id];
+    scheduleProcess(id, Math.max(minIntervalOf(id), sched.intervalSec) * 1000);
+  }
+}
+
+export const startProcessesWatcher = startMentionsWatcher;
+
+export interface LocalProcessStatus {
+  id: ManagedProcessId;
+  schedule: ProcessScheduleConfig;
+  paused: boolean;
+  inSchedule: boolean;
+  ticking: boolean;
+  lastTickAt: string;
+  nextTickAt: string;
+  running: number;
+  queued: number;
+  spentToday: number;
+  hostSpentToday: number;
+  threads: MentionThread[];
+  runs: RunLog[];
+}
+
+export async function localProcessStatus(id: ManagedProcessId): Promise<LocalProcessStatus> {
+  const [appCfg, s, runs] = await Promise.all([loadAppConfig(), loadState(), readProcessRuns(id)]);
+  const sched = appCfg.processes.schedules[id];
+  const allThreads = Object.values(s.threads);
+  const threads = allThreads
+    .filter((t) => processOfThread(t) === id)
+    .sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs));
+  const { runningByProcess } = runningProcessesSummary();
+  const procSpend = spentToday({ threads: Object.fromEntries(threads.map((t) => [t.key, t])) });
+  const lastTickAt =
+    s.processMeta?.[id]?.lastTickAt ||
+    (id === "mirror" ? s.lastIssueScanAt : s.lastTickAt);
+  return {
+    id,
+    schedule: sched,
+    paused: !sched.enabled,
+    inSchedule: inSchedule(sched),
+    ticking: tickingByProcess[id],
+    lastTickAt,
+    nextTickAt: sched.enabled ? nextTickAtByProcess[id] : "",
+    running: runningByProcess[id] ?? 0,
+    queued: threads.filter((t) => t.status === "queued").length,
+    spentToday: procSpend,
+    hostSpentToday: spentToday(s),
+    threads,
+    runs,
+  };
 }
 
 export async function mentionsStatus(): Promise<MentionsStatus> {
-  const cfg = (await loadAppConfig()).mentions;
+  const appCfg = await loadAppConfig();
+  const cfg = appCfg.mentions;
   const s = await loadState();
   const threads = Object.values(s.threads).sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs));
+  const slackSched = appCfg.processes.schedules.slack;
+  const anyEnabled = MANAGED_PROCESS_IDS.some((id) => appCfg.processes.schedules[id].enabled);
+  const anyTicking = MANAGED_PROCESS_IDS.some((id) => tickingByProcess[id]);
   return {
     configured: await slackConfigured(),
     config: cfg,
-    paused: !cfg.enabled,
-    inHours: inHours(cfg),
-    ticking,
+    paused: !anyEnabled,
+    inHours: inSchedule(slackSched),
+    ticking: anyTicking,
     lastTickAt: s.lastTickAt,
-    nextTickAt: cfg.enabled ? nextTickAt : "",
+    nextTickAt: slackSched.enabled ? nextTickAtByProcess.slack : "",
     running: live.size,
     queued: threads.filter((t) => t.status === "queued").length,
     spentToday: spentToday(s),
@@ -1633,8 +1999,79 @@ export async function mentionsStatus(): Promise<MentionsStatus> {
   };
 }
 
+export function rescheduleProcess(id: ManagedProcessId, intervalSec: number): void {
+  scheduleProcess(id, Math.max(minIntervalOf(id), intervalSec) * 1000);
+}
+
 export function rescheduleMentions(intervalSec: number): void {
-  schedule(Math.max(15, intervalSec) * 1000);
+  scheduleProcess("slack", Math.max(15, intervalSec) * 1000);
+  scheduleProcess("prs", Math.max(15, intervalSec) * 1000);
+}
+
+export type SchedulePatchResult =
+  | { ok: true; patch: Partial<ProcessScheduleConfig> }
+  | { ok: false; error: string };
+
+export function sanitizeSchedulePatch(
+  id: ManagedProcessId,
+  cur: ProcessScheduleConfig,
+  raw: unknown
+): SchedulePatchResult {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    return { ok: false, error: "Programación inválida." };
+  }
+  const src = raw as Record<string, unknown>;
+  const patch: Partial<ProcessScheduleConfig> = {};
+  const minInterval = minIntervalOf(id);
+
+  if ("enabled" in src) {
+    if (typeof src.enabled !== "boolean") return { ok: false, error: "El campo enabled debe ser booleano." };
+    patch.enabled = src.enabled;
+  }
+  if ("intervalSec" in src) {
+    if (typeof src.intervalSec !== "number" || !Number.isFinite(src.intervalSec)) {
+      return { ok: false, error: "El intervalo debe ser un número válido." };
+    }
+    const n = Math.round(src.intervalSec);
+    if (n < minInterval) {
+      return {
+        ok: false,
+        error:
+          minInterval >= 60
+            ? `El intervalo mínimo es de ${Math.round(minInterval / 60)} minuto.`
+            : `El intervalo mínimo es de ${minInterval} segundos.`,
+      };
+    }
+    patch.intervalSec = n;
+  }
+  if ("fromHour" in src) {
+    if (typeof src.fromHour !== "number" || !Number.isFinite(src.fromHour)) {
+      return { ok: false, error: "La hora de inicio debe ser un número válido." };
+    }
+    const n = Math.round(src.fromHour);
+    if (n < 0 || n > 23) return { ok: false, error: "La hora de inicio debe estar entre 0 y 23." };
+    patch.fromHour = n;
+  }
+  if ("toHour" in src) {
+    if (typeof src.toHour !== "number" || !Number.isFinite(src.toHour)) {
+      return { ok: false, error: "La hora de fin debe ser un número válido." };
+    }
+    const n = Math.round(src.toHour);
+    if (n < 1 || n > 24) return { ok: false, error: "La hora de fin debe estar entre 1 y 24." };
+    patch.toHour = n;
+  }
+  if ("fromHour" in patch || "toHour" in patch) {
+    const from = patch.fromHour ?? cur.fromHour;
+    const to = patch.toHour ?? cur.toHour;
+    if (from >= to) return { ok: false, error: "La hora de inicio debe ser menor a la hora de fin." };
+  }
+  if ("days" in src) {
+    if (!Array.isArray(src.days)) return { ok: false, error: "Los días activos deben ser una lista." };
+    const days = normalizeProcessDays(src.days, []);
+    if (days.length === 0) return { ok: false, error: "Seleccioná al menos un día activo." };
+    patch.days = days;
+  }
+  return { ok: true, patch };
 }
 
 export type MentionsPatchResult =
@@ -1720,7 +2157,7 @@ export function sanitizeMentionsPatch(cur: MentionsConfig, raw: unknown): Mentio
   }
   if ("issueIntervalMin" in patch) {
     const n = Math.round(patch.issueIntervalMin as number);
-    if (n < 5) return { ok: false, error: "El intervalo del sprint debe ser de al menos 5 minutos." };
+    if (n < 1) return { ok: false, error: "El intervalo del sprint debe ser de al menos 1 minuto." };
     patch.issueIntervalMin = n;
   }
   if ("lookbackHours" in patch) {
@@ -1737,9 +2174,19 @@ export function sanitizeMentionsPatch(cur: MentionsConfig, raw: unknown): Mentio
   return { ok: true, patch: patch as Partial<MentionsConfig> };
 }
 
-export async function onMentionsConfigUpdated(cfg: MentionsConfig): Promise<void> {
-  rescheduleMentions(cfg.intervalSec);
-  if (cfg.enabled && inHours(cfg) && (await slackConfigured())) {
-    void pump().catch(() => undefined);
+export async function onProcessConfigUpdated(id?: ManagedProcessId): Promise<void> {
+  const appCfg = await loadAppConfig();
+  const ids = id ? [id] : [...MANAGED_PROCESS_IDS];
+  for (const p of ids) {
+    const sched = appCfg.processes.schedules[p];
+    rescheduleProcess(p, sched.intervalSec);
+    if (sched.enabled && inSchedule(sched)) {
+      const ready = p === "slack" ? await slackConfigured() : true;
+      if (ready) void pump().catch(() => undefined);
+    }
   }
+}
+
+export async function onMentionsConfigUpdated(_cfg: MentionsConfig): Promise<void> {
+  await onProcessConfigUpdated();
 }

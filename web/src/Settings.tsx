@@ -1,7 +1,8 @@
 import { useEffect, useState } from "react";
 import { getMobileSetup, getSettings, rotateMobileToken } from "./api";
 import { CalendarPanel } from "./CalendarPanel";
-import { MentionsPanel } from "./MentionsPanel";
+import { CredentialsPanel } from "./CredentialsPanel";
+import { ProcessesPanel } from "./ProcessesPanel";
 import { RemotesPanel } from "./RemotesPanel";
 import { AUTO } from "./useTheme";
 import type { FleetResponse, MobileSetupInfo, Settings as AppSettings, Theme } from "./types";
@@ -18,7 +19,7 @@ const SHORTCUTS: [string, string][] = [
   ["Anotar algo para la próxima corrida", "⌘⇧A"],
 ];
 
-type SettingsTab = "mentions" | "appearance" | "integrations" | "mobile" | "remotes" | "system";
+type SettingsTab = "mentions" | "credentials" | "appearance" | "integrations" | "mobile" | "remotes" | "system";
 const TAB_KEY = "agent-board.settingsTab";
 
 function readTab(): SettingsTab {
@@ -26,6 +27,7 @@ function readTab(): SettingsTab {
     const v = localStorage.getItem(TAB_KEY);
     if (
       v === "mentions" ||
+      v === "credentials" ||
       v === "appearance" ||
       v === "integrations" ||
       v === "mobile" ||
@@ -109,8 +111,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
   const navItems: { id: SettingsTab; label: string; desc: string; dot?: "ok"; icon: JSX.Element }[] = [
     {
       id: "mentions",
-      label: "Menciones y bots",
-      desc: "Slack, PRs y sprint",
+      label: "Procesos",
+      desc: "Slack, PRs, Mirror y nodos",
       icon: (
         <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
           <path
@@ -118,6 +120,24 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
             fill="none"
             stroke="currentColor"
             strokeWidth="2"
+            strokeLinejoin="round"
+          />
+        </svg>
+      ),
+    },
+    {
+      id: "credentials",
+      label: "Credenciales",
+      desc: "Tokens por servidor",
+      icon: (
+        <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
+          <circle cx="8" cy="14" r="4.5" fill="none" stroke="currentColor" strokeWidth="2" />
+          <path
+            d="M11.5 11.5 20 3m-3 3 2.5 2.5m-4.5-.5 2 2"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
             strokeLinejoin="round"
           />
         </svg>
@@ -215,7 +235,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
         </nav>
 
         <div className="setpane">
-          {activeTab === "mentions" && <MentionsPanel />}
+          {activeTab === "mentions" && <ProcessesPanel onOpenCredentials={() => setTab("credentials")} />}
+          {activeTab === "credentials" && <CredentialsPanel />}
 
           {activeTab === "appearance" && (
             <div className="set-section">
