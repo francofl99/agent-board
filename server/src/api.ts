@@ -4,6 +4,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { collectLocalAiUsage, mergeAiUsagePayloads } from "./ai-usage.js";
 import {
   createCalendarAuthUrl,
   disconnectCalendar,
@@ -49,6 +50,8 @@ import {
 } from "./power.js";
 import {
   decodeRemoteId,
+  encodeRemoteId,
+  fetchAllRemoteAiUsage,
   fetchAllRemoteFleets,
   fetchAllRemoteMetrics,
   fetchRemoteDetail,
@@ -274,6 +277,34 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (p === "/api/node/metrics" && req.method === "GET") {
     const payload = await getNodeMetrics();
     json(res, 200, payload);
+    return;
+  }
+
+  if (p === "/api/node/ai-usage" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const payload = await collectLocalAiUsage(appCfg, {
+      from: url.searchParams.get("from") ?? undefined,
+      to: url.searchParams.get("to") ?? undefined,
+      refresh: url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true",
+    });
+    json(res, 200, payload);
+    return;
+  }
+
+  if (p === "/api/ai-usage" && req.method === "GET") {
+    const appCfg = await loadAppConfig();
+    const from = url.searchParams.get("from") ?? undefined;
+    const to = url.searchParams.get("to") ?? undefined;
+    const refresh = url.searchParams.get("refresh") === "1" || url.searchParams.get("refresh") === "true";
+    const localOnly = url.searchParams.get("localOnly") === "1" || NODE_MODE;
+    const [local, remotes] = await Promise.all([
+      collectLocalAiUsage(appCfg, { from, to, refresh }),
+      !localOnly && appCfg.remotes.length > 0
+        ? fetchAllRemoteAiUsage(appCfg.remotes, { from, to, refresh })
+        : Promise.resolve([]),
+    ]);
+    const report = mergeAiUsagePayloads(local, remotes, encodeRemoteId);
+    json(res, 200, report);
     return;
   }
 
