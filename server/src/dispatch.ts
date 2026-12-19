@@ -1103,13 +1103,14 @@ export async function replyToTmuxDispatch(
   const bufName = `ab-reply-${tag}`;
   const tmpFile = path.join(DISPATCH_DIR, `.reply-${tag}.txt`);
 
-  // Collapse embedded newlines only if single-line; otherwise paste-buffer delivers verbatim.
+  // Use bracketed paste (-p) so multi-line prompts and attachment blocks are inserted intact
+  // without embedded newlines prematurely triggering Enter in modern CLI TUIs (Claude/Codex/agy).
   await fs.writeFile(tmpFile, finalText, { mode: 0o600 });
   try {
     await run(tmuxBin, ["load-buffer", "-b", bufName, tmpFile]);
-    await run(tmuxBin, ["paste-buffer", "-d", "-b", bufName, "-t", tmuxSession]);
+    await run(tmuxBin, ["paste-buffer", "-p", "-d", "-b", bufName, "-t", tmuxSession]);
     // Brief pause so modern TUIs (Claude/Codex/agy) finish ingesting pasted text before Enter submits.
-    await delay(180);
+    await delay(220);
     await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
   } catch (e) {
     if (attachmentsDir) await fs.rm(attachmentsDir, { recursive: true, force: true }).catch(() => {});
