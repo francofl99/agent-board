@@ -281,3 +281,56 @@ test("buildResumeCommand formats safe tmux resume commands for claude, antigravi
     "'thread-9'",
   ]);
 });
+
+test("parseTmuxInteractivePrompt ignores user numbered-list messages in agy/Claude panes", () => {
+  const agyWorkingPane = [
+    "────────────────────────────────────────────────────────────────────────────────",
+    "> 1. Arreglar el bug de notificaciones",
+    "  2. Revisar el scroll del chat",
+    "",
+    "⠋ Thinking... (esc to cancel)",
+    "────────────────────────────────────────────────────────────────────────────────",
+    ">",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "? for shortcuts                                        auto · Gemini Neon · high",
+  ].join("\n");
+  assert.equal(parseTmuxInteractivePrompt(agyWorkingPane), null);
+
+  const bareNumberedListWithEsc = [
+    "────────────────────────────────────────────────────────────────────────────────",
+    "> 1. Primera tarea",
+    "  2. Segunda tarea",
+    "  Esc to cancel",
+  ].join("\n");
+  assert.equal(parseTmuxInteractivePrompt(bareNumberedListWithEsc), null);
+
+  const spinnerOnly = [
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  Contexto previo",
+    "  ❯ 1. Primera tarea",
+    "    2. Segunda tarea",
+    "  ⠋ Working... (esc to cancel)",
+  ].join("\n");
+  assert.equal(parseTmuxInteractivePrompt(spinnerOnly), null);
+});
+
+test("enrichSessionWithTmuxPrompt ignores pane prompt when options mirror the user's own message", () => {
+  const userListSession = baseSession({
+    lastMessageRole: "user",
+    lastMessage: "Haceme estas dos cosas:\n1. Limpiar caché\n2. Correr tests",
+    pendingQuestion: null,
+  });
+  const fakePanePrompt = parseTmuxInteractivePrompt(
+    [
+      "────────────────────────────────────────────────────────────────────────────────",
+      "  Haceme estas dos cosas:",
+      "  ❯ 1. Limpiar caché",
+      "    2. Correr tests",
+      "  Esc to cancel",
+    ].join("\n")
+  );
+  assert.ok(fakePanePrompt);
+  const out = enrichSessionWithTmuxPrompt(userListSession, fakePanePrompt);
+  assert.equal(out.pendingQuestion, null);
+  assert.equal(out.liveStatus, "working");
+});

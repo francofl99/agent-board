@@ -840,6 +840,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const customName = dispatch?.name?.trim();
       const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
       const keepAlive =
+        !s.dismissed &&
         Boolean(dispatch?.sessionId === s.id && dispatch.alive && dispatch.tmuxState === "running") &&
         enriched.liveStatus !== "working" &&
         enriched.liveStatus !== "waiting_input";

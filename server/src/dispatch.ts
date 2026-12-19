@@ -447,13 +447,13 @@ const SAFE_TMUX_NAME_RE = /^ab-[a-z0-9-]+$/;
 export const SAFE_TMUX_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::\d+\.\d+)?$/;
 const DIVIDER_RE = /^\s*[─━═]{20,}\s*$/;
 const PROMPT_FOOTER_RE =
-  /to navigate|enter to select|enter to confirm|esc to cancel|space to toggle|tab to|to submit/i;
+  /(?:to navigate|enter to select|enter to confirm|space to toggle|tab to|to submit)|^\s*(?:press\s+)?esc\s+to\s+cancel\s*$/i;
 const OPTION_LINE_RE = /^(\s*)([❯›>])?\s*(\d+)\.\s+(?:\[([ xX✓✔])\]\s*)?(.+)$/;
 const ASK_HEADER_RE = /^Ask\s*[·•:\-]\s*(.+)$/i;
 const CUSTOM_OPTION_RE =
   /^(?:Type something else|Other|Chat about this|Tell Claude what to do differently|Write (?:something else|your own|a custom))/i;
 const SUBMIT_OPTION_RE = /^(?:Submit(?: answers)?|Next|Confirm|Done)$/i;
-const IDLE_STATUS_BAR_RE = /Model:\s*\S+.*Context:|auto mode on/i;
+const IDLE_STATUS_BAR_RE = /Model:\s*\S+.*Context:|auto mode on|\?\s*for shortcuts/i;
 
 export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePrompt | null {
   if (!stdout || FINISHED_RE.test(stdout) || TRUST_PROMPT_RE.test(stdout)) return null;
@@ -510,11 +510,13 @@ export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePromp
       if (num === options.length + 1) {
         const label = m[5].trim();
         const checkbox = m[4];
+        // A bare column-0 "> 1. ..." is the CLI user-input prompt, not an indented menu cursor.
+        const focused = Boolean(m[2]) && !(m[2] === ">" && m[1] === "");
         options.push({
           num,
           label,
           description: "",
-          focused: Boolean(m[2]),
+          focused,
           selected: checkbox !== undefined && checkbox.trim() !== "",
           hasCheckbox: checkbox !== undefined,
           isCustom: CUSTOM_OPTION_RE.test(label),
@@ -543,6 +545,7 @@ export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePromp
   }
 
   if (options.length < 2) return null;
+  if (questionLines.length === 0 && header === "") return null;
   const focused = options.find((o) => o.focused);
   if (!focused) return null;
 
@@ -589,7 +592,22 @@ export function enrichSessionWithTmuxPrompt(
 ): FleetSession {
   if (!panePrompt) return session;
 
+  // Guard against echoing the user's own numbered list message as an interactive agent prompt.
   const existing = session.pendingQuestion ?? null;
+  if (!existing && session.lastMessageRole === "user" && session.lastMessage) {
+    const userNorm = normalizeForMatch(session.lastMessage);
+    const selectable = panePrompt.options.filter((o) => !o.isCustom && !o.isSubmit);
+    if (
+      selectable.length >= 2 &&
+      selectable.every((o) => {
+        const lbl = normalizeForMatch(o.label);
+        return lbl !== "" && userNorm.includes(lbl);
+      })
+    ) {
+      return session;
+    }
+  }
+
   let pendingQuestion: PendingQuestion;
 
   if (existing && existing.questions.length > 0) {
@@ -939,34 +957,38 @@ export async function matchSessionsToTmux(
     }
 
     // Pass 2: fallback for providers without PID registry (Codex, Antigravity)
-    // matching provider + cwd (or subpath) + launch window.
-    for (const s of sessions) {
-      if (result.has(s.id)) continue;
-      if (s.liveStatus !== "working" && s.liveStatus !== "waiting_input") continue;
-      const sStart = Date.parse(s.startedAt);
-      if (!Number.isFinite(sStart)) continue;
+    // matching provider + cwd (or subpath) + launch window. Live sessions win first,
+    // followed by idle/dismissed sessions so old dispatches stay linked and never appear as "booting".
+    for (const onlyLive of [true, false]) {
+      for (const s of sessions) {
+        if (result.has(s.id)) continue;
+        const live = s.liveStatus === "working" || s.liveStatus === "waiting_input";
+        if (onlyLive !== live) continue;
+        const sStart = Date.parse(s.startedAt);
+        if (!Number.isFinite(sStart)) continue;
 
-      let best: { d: DispatchRecord; delta: number } | null = null;
-      for (const d of runningDispatches) {
-        if (claimedTmux.has(d.tmuxSession)) continue;
-        if (d.provider !== s.provider) continue;
-        const pathMatches =
-          s.projectPath !== null &&
-          (s.projectPath === d.cwd || s.projectPath.startsWith(d.cwd + "/"));
-        if (!pathMatches) continue;
-        const dStart = Date.parse(d.at);
-        if (!Number.isFinite(dStart)) continue;
-        const diff = sStart - dStart;
-        if (diff < -60_000 || diff > 30 * 60_000) continue;
-        const delta = Math.abs(diff);
-        if (best === null || delta < best.delta) best = { d, delta };
-      }
-      if (best !== null) {
-        result.set(s.id, {
-          tmuxSession: best.d.tmuxSession,
-          interactivePrompt: best.d.interactivePrompt ?? null,
-        });
-        claimedTmux.add(best.d.tmuxSession);
+        let best: { d: DispatchRecord; delta: number } | null = null;
+        for (const d of runningDispatches) {
+          if (claimedTmux.has(d.tmuxSession)) continue;
+          if (d.provider !== s.provider) continue;
+          const pathMatches =
+            s.projectPath !== null &&
+            (s.projectPath === d.cwd || s.projectPath.startsWith(d.cwd + "/"));
+          if (!pathMatches) continue;
+          const dStart = Date.parse(d.at);
+          if (!Number.isFinite(dStart)) continue;
+          const diff = sStart - dStart;
+          if (diff < -60_000 || diff > 30 * 60_000) continue;
+          const delta = Math.abs(diff);
+          if (best === null || delta < best.delta) best = { d, delta };
+        }
+        if (best !== null) {
+          result.set(s.id, {
+            tmuxSession: best.d.tmuxSession,
+            interactivePrompt: best.d.interactivePrompt ?? null,
+          });
+          claimedTmux.add(best.d.tmuxSession);
+        }
       }
     }
   }
