@@ -72,6 +72,12 @@ export interface RemoteHostStatus {
   lastOkAt?: string;
 }
 
+export interface RemoteActiveProcessesInfo {
+  assigned: { id: ManagedProcessId; name: string }[];
+  enabled: { id: ManagedProcessId; name: string }[];
+  running: { id: ManagedProcessId; name: string }[];
+}
+
 export interface RemoteHostItem {
   id: string;
   name: string;
@@ -81,6 +87,7 @@ export interface RemoteHostItem {
   sshHost: string;
   enabled: boolean;
   status: RemoteHostStatus;
+  activeProcesses?: RemoteActiveProcessesInfo;
 }
 
 export interface FleetResponse {
@@ -182,6 +189,9 @@ export interface InboxItem {
   canSend: boolean;
   canApprove: boolean;
   sent: SentReply | null;
+  processId?: ManagedProcessId;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface SentReply {
@@ -460,6 +470,7 @@ export interface MentionThread {
 
 export interface MentionRun {
   at: string;
+  process?: ManagedProcessId;
   trigger: "auto" | "manual" | "session";
   durationMs: number;
   found: number;
@@ -469,6 +480,88 @@ export interface MentionRun {
   launched: string[];
   finished: { key: string; status: MentionThreadStatus; error?: string }[];
   error: string;
+}
+
+export type ManagedProcessId = "slack" | "prs" | "mirror";
+
+export interface ProcessScheduleConfig {
+  enabled: boolean;
+  intervalSec: number;
+  fromHour: number;
+  toHour: number;
+  days: number[];
+}
+
+export interface PreflightCheck {
+  id: string;
+  label: string;
+  ok: boolean;
+  severity: "error" | "warn";
+  detail: string;
+}
+
+export interface ProcessPreflight {
+  ok: boolean;
+  checks: PreflightCheck[];
+}
+
+export interface HubHostInfo {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  platform: string;
+  hostname: string;
+  error?: string;
+  hostSpentToday: number;
+  maxDailyUsd: number;
+  runningTotal: number;
+  preflight?: Record<ManagedProcessId, ProcessPreflight>;
+}
+
+export interface HubProcessView {
+  id: ManagedProcessId;
+  name: string;
+  shortName: string;
+  description: string;
+  hostId: string;
+  hostName: string;
+  hostOnline: boolean;
+  hostError?: string;
+  configured: boolean;
+  preflight: ProcessPreflight;
+  schedule: ProcessScheduleConfig;
+  config: MentionsConfig;
+  paused: boolean;
+  inSchedule: boolean;
+  ticking: boolean;
+  lastTickAt: string;
+  nextTickAt: string;
+  running: number;
+  queued: number;
+  spentToday: number;
+  hostSpentToday: number;
+  threads: MentionThread[];
+  runs: MentionRun[];
+}
+
+export interface ExternalProcessView {
+  id: "triage";
+  name: string;
+  description: string;
+  mode: "external";
+  hostId: "local";
+  hostName: string;
+  generatedAt: string | null;
+  nextRunAt: string | null;
+  itemCount: number;
+  sourcesDown: { source: string; error: string }[];
+}
+
+export interface HubProcessesOverview {
+  hosts: HubHostInfo[];
+  processes: HubProcessView[];
+  external: ExternalProcessView[];
 }
 
 export interface MentionsResponse {

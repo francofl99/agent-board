@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { getMobileSetup, getSettings, rotateMobileToken } from "./api";
 import { CalendarPanel } from "./CalendarPanel";
-import { MentionsPanel } from "./MentionsPanel";
+import { ProcessesPanel } from "./ProcessesPanel";
 import { RemotesPanel } from "./RemotesPanel";
 import { AUTO } from "./useTheme";
 import type { FleetResponse, MobileSetupInfo, Settings as AppSettings, Theme } from "./types";
@@ -109,8 +109,8 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
   const navItems: { id: SettingsTab; label: string; desc: string; dot?: "ok"; icon: JSX.Element }[] = [
     {
       id: "mentions",
-      label: "Menciones y bots",
-      desc: "Slack, PRs y sprint",
+      label: "Procesos",
+      desc: "Slack, PRs, Mirror y nodos",
       icon: (
         <svg width="15" height="15" viewBox="0 0 24 24" aria-hidden="true">
           <path
@@ -215,7 +215,7 @@ export function Settings({ themes, themesDir, themeId, onPickTheme, fleet }: Pro
         </nav>
 
         <div className="setpane">
-          {activeTab === "mentions" && <MentionsPanel />}
+          {activeTab === "mentions" && <ProcessesPanel />}
 
           {activeTab === "appearance" && (
             <div className="set-section">

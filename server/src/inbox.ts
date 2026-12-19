@@ -1,18 +1,23 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
-import { CONFIG_DIR } from "./config.js";
 import {
-  autopilotNote,
-  handledKeys,
-  handledPrs,
+  CONFIG_DIR,
+  loadAppConfig,
+  MANAGED_PROCESS_IDS,
+  type ManagedProcessId,
+  type RemoteHostConfig,
+} from "./config.js";
+import {
   isPrHandled,
-  mentionItems,
+  processInboxData,
   slackKeyOf,
   type HandledPr,
+  type ProcessInboxData,
   type ThreadStatus,
 } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { prRefOf } from "./pr-review.js";
+import { fetchRemoteProcessInboxData, pushRemoteWatchRefs } from "./remotes.js";
 import { type Sent, targetOf } from "./slack.js";
 
 // The inbox-triage routine writes the report; the board only ever writes decisions.
@@ -68,6 +73,10 @@ export interface InboxItem {
     // Mirror task items only: can be posted to the autopilot.
     canPost?: boolean;
   };
+  // Set when the item came from a managed process (and hostId/hostName when running on a remote node).
+  processId?: ManagedProcessId;
+  hostId?: string;
+  hostName?: string;
 }
 
 export interface InboxReport {
@@ -135,14 +144,119 @@ function threadOf(item: InboxItem): string {
   return t === null ? "" : `${t.channel}:${t.threadTs}`;
 }
 
-export async function loadItems(): Promise<InboxItem[]> {
-  const [report, mentions, handled, resolvedPrs, note] = await Promise.all([
-    loadReport(),
-    mentionItems().catch(() => []),
-    handledKeys().catch(() => new Set<string>()),
-    handledPrs().catch(() => ({}) as Record<string, HandledPr>),
-    autopilotNote().catch(() => null),
-  ]);
+const PROCESS_SOURCE_LABEL: Record<ManagedProcessId, string> = {
+  slack: "Slack",
+  prs: "PRs",
+  mirror: "Mirror",
+};
+
+// Track the last inbox.json snapshot pushed as watchRefs to each remote host so we don't spam POSTs.
+const lastPushedWatchKey = new Map<string, string>();
+
+function syncWatchRefsToRemote(
+  remote: RemoteHostConfig,
+  procId: ManagedProcessId,
+  report: InboxReport
+): void {
+  if (procId !== "slack" && procId !== "prs") return;
+  const sig = `${remote.id}:${procId}:${report.generatedAt ?? ""}:${report.items.length}`;
+  if (lastPushedWatchKey.get(`${remote.id}:${procId}`) === sig) return;
+  lastPushedWatchKey.set(`${remote.id}:${procId}`, sig);
+  if (procId === "slack") {
+    const slackUrls = report.items
+      .filter((i) => i.source === "slack" && !i.id.startsWith("note:") && i.url !== "")
+      .map((i) => i.url);
+    void pushRemoteWatchRefs(remote, { slackUrls }).catch(() => {
+      lastPushedWatchKey.delete(`${remote.id}:${procId}`);
+    });
+  } else {
+    const prRefs = report.items
+      .filter((i) => i.source === "pr" && !i.id.startsWith("note:") && i.url !== "")
+      .map((i) => ({ url: i.url, fingerprint: i.fingerprint }));
+    void pushRemoteWatchRefs(remote, { prRefs }).catch(() => {
+      lastPushedWatchKey.delete(`${remote.id}:${procId}`);
+    });
+  }
+}
+
+interface FederatedInboxData {
+  report: InboxReport;
+  items: InboxItem[];
+  autopilotNote: string | null;
+  sourcesDown: { source: string; error: string }[];
+}
+
+async function fetchProcessSlice(
+  procId: ManagedProcessId,
+  hostId: string,
+  remotes: RemoteHostConfig[],
+  report: InboxReport
+): Promise<{
+  data: ProcessInboxData | null;
+  hostId?: string;
+  hostName?: string;
+  error?: { source: string; error: string };
+}> {
+  if (hostId === "" || hostId === "local") {
+    const data = await processInboxData(procId).catch(() => null);
+    return { data };
+  }
+  const remote = remotes.find((r) => r.id === hostId && r.enabled);
+  if (!remote) {
+    return {
+      data: null,
+      error: {
+        source: `${PROCESS_SOURCE_LABEL[procId]} (${hostId})`,
+        error: "Servidor remoto deshabilitado o eliminado",
+      },
+    };
+  }
+  syncWatchRefsToRemote(remote, procId, report);
+  try {
+    const data = await fetchRemoteProcessInboxData(remote, procId);
+    return { data, hostId: remote.id, hostName: remote.name };
+  } catch (e) {
+    return {
+      data: null,
+      error: {
+        source: `${PROCESS_SOURCE_LABEL[procId]} (${remote.name})`,
+        error: (e as Error).message,
+      },
+    };
+  }
+}
+
+async function loadFederated(): Promise<FederatedInboxData> {
+  const [cfg, report] = await Promise.all([loadAppConfig(), loadReport()]);
+  const slices = await Promise.all(
+    MANAGED_PROCESS_IDS.map((id) =>
+      fetchProcessSlice(id, cfg.processes.hosts[id] || "local", cfg.remotes, report)
+    )
+  );
+
+  const byId = new Map(MANAGED_PROCESS_IDS.map((id, i) => [id, slices[i]]));
+  const mentions: InboxItem[] = [];
+  const extraDown: { source: string; error: string }[] = [];
+  let labelIndex = 1;
+
+  for (const id of MANAGED_PROCESS_IDS) {
+    const slice = byId.get(id)!;
+    if (slice.error) extraDown.push(slice.error);
+    if (!slice.data) continue;
+    for (const item of slice.data.items) {
+      mentions.push({
+        ...item,
+        label: `C${labelIndex++}`,
+        processId: id,
+        ...(slice.hostId ? { hostId: slice.hostId, hostName: slice.hostName } : {}),
+      });
+    }
+  }
+
+  const handled = new Set<string>(byId.get("slack")?.data?.handled ?? []);
+  const resolvedPrs: Record<string, HandledPr> = byId.get("prs")?.data?.handledPrs ?? {};
+  const note = byId.get("mirror")?.data?.autopilotNote ?? null;
+
   // The board analyses the sprint itself; the routine's label-based autopilot list would contradict it.
   const boardAutopilot = note !== null;
   const covered = new Set(mentions.map(threadOf).filter((k) => k !== ""));
@@ -161,7 +275,17 @@ export async function loadItems(): Promise<InboxItem[]> {
         !settledPr(i) &&
         !(boardAutopilot && i.group === "autopilot"))
   );
-  return [...rest, ...mentions];
+
+  return {
+    report,
+    items: [...rest, ...mentions],
+    autopilotNote: note,
+    sourcesDown: [...report.sourcesDown, ...extraDown],
+  };
+}
+
+export async function loadItems(): Promise<InboxItem[]> {
+  return (await loadFederated()).items;
 }
 
 export const loadDecisions = () => readJson<Record<string, Decision>>(DECISIONS_FILE, {});
@@ -243,12 +367,13 @@ function closedToday(note: Note): boolean {
 }
 
 export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">; items: InboxView[] }> {
-  const [{ items: _routineItems, ...report }, items, decisions, notes] = await Promise.all([
-    loadReport(),
-    loadItems(),
+  const [fed, decisions, notes] = await Promise.all([
+    loadFederated(),
     loadDecisions(),
     loadNotes(),
   ]);
+  const { items: _routineItems, ...report } = fed.report;
+  const items = fed.items;
   const now = Date.now();
   const enriched = new Map(items.filter((i) => i.id.startsWith(NOTE_PREFIX)).map((i) => [i.id, i]));
   const pinned = notes
@@ -271,8 +396,11 @@ export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">;
         noteText: "",
       };
     });
-  const note = await autopilotNote().catch(() => null);
-  const shown = note === null ? report : { ...report, notes: { ...report.notes, autopilot: note } };
+  const shown = {
+    ...report,
+    sourcesDown: fed.sourcesDown,
+    notes: fed.autopilotNote === null ? report.notes : { ...report.notes, autopilot: fed.autopilotNote },
+  };
   return { report: shown, items: [...pinned, ...regular] };
 }
 
