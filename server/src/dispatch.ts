@@ -1025,17 +1025,41 @@ export async function matchSessionsToTmux(
 
 const delay = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+export interface SavedDispatchAttachment {
+  path: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+}
+
+export interface ReplyTmuxDispatchResult {
+  tmuxSession: string;
+  sentAt: string;
+  sentText?: string;
+  attachments?: { name: string; mimeType?: string; size: number; path: string }[];
+}
+
 export async function replyToTmuxDispatch(
   cfg: AppConfig,
   tmuxSession: string,
-  text: string
-): Promise<{ tmuxSession: string; sentAt: string }> {
+  text: string,
+  rawAttachments?: DispatchAttachmentInput[]
+): Promise<ReplyTmuxDispatchResult> {
   if (!SAFE_TMUX_TARGET_RE.test(tmuxSession)) {
     throw new Error("Nombre de sesión tmux inválido");
   }
   const cleanText = text.trim();
-  if (!cleanText) throw new Error("Escribí un mensaje para enviar");
+  const incomingAttachments = Array.isArray(rawAttachments)
+    ? rawAttachments.filter((a) => a && typeof a.dataBase64 === "string" && a.dataBase64 !== "")
+    : [];
+  if (!cleanText && incomingAttachments.length === 0) {
+    throw new Error("Escribí un mensaje o adjuntá un archivo");
+  }
   if (cleanText.length > 16_000) throw new Error("El mensaje es demasiado largo");
+  if (incomingAttachments.length > MAX_ATTACHMENTS) {
+    throw new Error(`Máximo ${MAX_ATTACHMENTS} archivos adjuntos por mensaje`);
+  }
 
   const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
     "/opt/homebrew/bin/tmux",
@@ -1057,24 +1081,59 @@ export async function replyToTmuxDispatch(
   }
 
   await fs.mkdir(DISPATCH_DIR, { recursive: true, mode: 0o700 });
-  const tag = crypto.randomBytes(4).toString("hex");
+  const tag = `${Date.now().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  let attachmentsDir = "";
+  let savedAttachments: SavedDispatchAttachment[] = [];
+  if (incomingAttachments.length > 0) {
+    attachmentsDir = path.join(DISPATCH_DIR, `reply-${tag}-files`);
+    savedAttachments = await saveUploadedAttachments(incomingAttachments, attachmentsDir);
+    pruneOldReplyAttachmentDirs().catch(() => {});
+  }
+
+  const finalText = composePrompt(
+    cleanText,
+    [],
+    savedAttachments.map((a) => a.path)
+  );
+  if (!finalText) {
+    if (attachmentsDir) await fs.rm(attachmentsDir, { recursive: true, force: true }).catch(() => {});
+    throw new Error("Escribí un mensaje o adjuntá un archivo");
+  }
+
   const bufName = `ab-reply-${tag}`;
   const tmpFile = path.join(DISPATCH_DIR, `.reply-${tag}.txt`);
 
-  // Collapse embedded newlines only if single-line; otherwise paste-buffer delivers verbatim.
-  await fs.writeFile(tmpFile, cleanText, { mode: 0o600 });
+  // Use bracketed paste (-p) so multi-line prompts and attachment blocks are inserted intact
+  // without embedded newlines prematurely triggering Enter in modern CLI TUIs (Claude/Codex/agy).
+  await fs.writeFile(tmpFile, finalText, { mode: 0o600 });
   try {
     await run(tmuxBin, ["load-buffer", "-b", bufName, tmpFile]);
-    await run(tmuxBin, ["paste-buffer", "-d", "-b", bufName, "-t", tmuxSession]);
+    await run(tmuxBin, ["paste-buffer", "-p", "-d", "-b", bufName, "-t", tmuxSession]);
+    // Brief pause so modern TUIs (Claude/Codex/agy) finish ingesting pasted text before Enter submits.
+    await delay(220);
+    await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
+  } catch (e) {
+    if (attachmentsDir) await fs.rm(attachmentsDir, { recursive: true, force: true }).catch(() => {});
+    throw e;
   } finally {
     await fs.unlink(tmpFile).catch(() => {});
   }
 
-  // Brief pause so modern TUIs (Claude/Codex/agy) finish ingesting pasted text before Enter submits.
-  await delay(180);
-  await run(tmuxBin, ["send-keys", "-t", tmuxSession, "Enter"]);
-
-  return { tmuxSession, sentAt: new Date().toISOString() };
+  return {
+    tmuxSession,
+    sentAt: new Date().toISOString(),
+    ...(savedAttachments.length > 0
+      ? {
+          sentText: finalText,
+          attachments: savedAttachments.map(({ name, mimeType, size, path: filePath }) => ({
+            name,
+            ...(mimeType ? { mimeType } : {}),
+            size,
+            path: filePath,
+          })),
+        }
+      : {}),
+  };
 }
 
 export async function respondToTmuxTrust(
@@ -1460,10 +1519,82 @@ function isImageAttachment(filePath: string, mimeType?: string): boolean {
 }
 
 const MAX_ATTACHMENTS = 6;
-const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
-const MAX_TOTAL_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_TOTAL_ATTACHMENT_BYTES = 50 * 1024 * 1024;
+const REPLY_ATTACHMENT_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-function composePrompt(
+let lastReplyAttachmentPruneMs = 0;
+async function pruneOldReplyAttachmentDirs(): Promise<void> {
+  const now = Date.now();
+  if (now - lastReplyAttachmentPruneMs < 60 * 60 * 1000) return;
+  lastReplyAttachmentPruneMs = now;
+  const entries = await fs.readdir(DISPATCH_DIR, { withFileTypes: true }).catch(() => []);
+  const cutoff = now - REPLY_ATTACHMENT_TTL_MS;
+  await Promise.all(
+    entries
+      .filter((e) => e.isDirectory() && e.name.startsWith("reply-") && e.name.endsWith("-files"))
+      .map(async (e) => {
+        const full = path.join(DISPATCH_DIR, e.name);
+        const st = await fs.stat(full).catch(() => null);
+        if (st && st.mtimeMs < cutoff) {
+          await fs.rm(full, { recursive: true, force: true }).catch(() => {});
+        }
+      })
+  );
+}
+
+export async function saveUploadedAttachments(
+  rawAttachments: DispatchAttachmentInput[],
+  attachmentsDir: string
+): Promise<SavedDispatchAttachment[]> {
+  if (rawAttachments.length > MAX_ATTACHMENTS) {
+    throw new Error(`Máximo ${MAX_ATTACHMENTS} archivos adjuntos por mensaje`);
+  }
+  const saved: SavedDispatchAttachment[] = [];
+  let totalBytes = 0;
+  const usedNames = new Set<string>();
+  let createdDir = false;
+  try {
+    for (let i = 0; i < rawAttachments.length; i++) {
+      const att = rawAttachments[i];
+      if (!att || typeof att.dataBase64 !== "string" || att.dataBase64 === "") continue;
+      const b64 = att.dataBase64.replace(/^data:[^;]+;base64,/, "");
+      const buf = Buffer.from(b64, "base64");
+      if (buf.length === 0) continue;
+      if (buf.length > MAX_ATTACHMENT_BYTES) {
+        throw new Error(`El archivo "${att.name}" supera el máximo de 25 MB`);
+      }
+      totalBytes += buf.length;
+      if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+        throw new Error("Los adjuntos superan el máximo total de 50 MB");
+      }
+      if (!createdDir) {
+        await fs.mkdir(attachmentsDir, { recursive: true, mode: 0o700 });
+        createdDir = true;
+      }
+      let safeName = sanitizeFilename(att.name, i);
+      if (usedNames.has(safeName.toLowerCase())) safeName = `${i + 1}-${safeName}`;
+      usedNames.add(safeName.toLowerCase());
+      const dest = path.join(attachmentsDir, safeName);
+      await fs.writeFile(dest, buf, { mode: 0o600 });
+      saved.push({
+        path: dest,
+        name: safeName,
+        mimeType: typeof att.mimeType === "string" ? att.mimeType.trim().slice(0, 120) : "",
+        size: buf.length,
+        isImage: isImageAttachment(dest, att.mimeType),
+      });
+    }
+    return saved;
+  } catch (e) {
+    if (createdDir) {
+      await fs.rm(attachmentsDir, { recursive: true, force: true }).catch(() => {});
+    }
+    throw e;
+  }
+}
+
+export function composePrompt(
   prompt: string,
   links: string[],
   attachmentPaths: string[]
@@ -1546,35 +1677,11 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
 
   // Persist any uploaded attachments into a dedicated per-dispatch folder.
   let attachmentsDir = "";
-  const savedAttachments: { path: string; name: string; isImage: boolean }[] = [];
+  let savedAttachments: SavedDispatchAttachment[] = [];
   if (rawAttachments.length > 0) {
     attachmentsDir = path.join(DISPATCH_DIR, `${dispatchId}-files`);
-    await fs.mkdir(attachmentsDir, { recursive: true, mode: 0o700 });
-    let totalBytes = 0;
-    const usedNames = new Set<string>();
-    for (let i = 0; i < rawAttachments.length; i++) {
-      const att = rawAttachments[i];
-      if (!att || typeof att.dataBase64 !== "string" || att.dataBase64 === "") continue;
-      const b64 = att.dataBase64.replace(/^data:[^;]+;base64,/, "");
-      const buf = Buffer.from(b64, "base64");
-      if (buf.length > MAX_ATTACHMENT_BYTES) {
-        throw new Error(`El archivo "${att.name}" supera el máximo de 10 MB`);
-      }
-      totalBytes += buf.length;
-      if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-        throw new Error("Los adjuntos superan el máximo total de 25 MB");
-      }
-      let safeName = sanitizeFilename(att.name, i);
-      if (usedNames.has(safeName)) safeName = `${i + 1}-${safeName}`;
-      usedNames.add(safeName);
-      const dest = path.join(attachmentsDir, safeName);
-      await fs.writeFile(dest, buf, { mode: 0o600 });
-      savedAttachments.push({
-        path: dest,
-        name: safeName,
-        isImage: isImageAttachment(dest, att.mimeType),
-      });
-    }
+    savedAttachments = await saveUploadedAttachments(rawAttachments, attachmentsDir);
+    if (savedAttachments.length === 0) attachmentsDir = "";
   }
 
   const fullPrompt = composePrompt(

@@ -317,7 +317,23 @@ async function startMockNode(token: string) {
     }
 
     if (u.pathname === "/api/dispatches/ab-agy-agent-board-190000/reply" && req.method === "POST") {
-      res.end(JSON.stringify({ ok: true, tmuxSession: "ab-agy-agent-board-190000", sentAt: "2026-12-18T19:21:00.000Z" }));
+      const parsed = typeof body === "string" ? JSON.parse(body) : ((body ?? {}) as Record<string, unknown>);
+      const atts = Array.isArray(parsed.attachments)
+        ? parsed.attachments.map((a: { name: string; mimeType?: string }) => ({
+            name: a.name,
+            mimeType: a.mimeType,
+            size: 4,
+            path: `/home/franco/.config/agent-board/dispatches/reply-1-files/${a.name}`,
+          }))
+        : undefined;
+      res.end(
+        JSON.stringify({
+          ok: true,
+          tmuxSession: "ab-agy-agent-board-190000",
+          sentAt: "2026-12-18T19:21:00.000Z",
+          ...(atts ? { sentText: `${String(parsed.text ?? "")}\n\nArchivos adjuntos:\n- ${atts[0].path}`, attachments: atts } : {}),
+        })
+      );
       return;
     }
 
@@ -404,8 +420,12 @@ test("remote federation end-to-end against mock node server", async () => {
 
     const replied = await proxyRemoteDispatchAction(remote, "ab-agy-agent-board-190000", "reply", {
       text: "Avanza",
+      attachments: [{ name: "shot.png", mimeType: "image/png", dataBase64: "iVBORw==" }],
     });
     assert.equal(replied.tmuxSession, "remote:pop-os:ab-agy-agent-board-190000");
+    assert.ok(Array.isArray(replied.attachments));
+    assert.equal((replied.attachments as { name: string }[])[0].name, "shot.png");
+    assert.match(String(replied.sentText ?? ""), /shot\.png/);
 
     // 5b. Remote power action (suspend)
     const suspended = await triggerRemotePowerAction(remote, "suspend");

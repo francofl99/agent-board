@@ -478,7 +478,7 @@ export async function proxyRemoteDispatchLaunch(
       method: "POST",
       body: JSON.stringify(input),
     },
-    15_000
+    30_000
   );
   return decorateRemoteDispatch(remote, res.dispatch);
 }
@@ -497,7 +497,7 @@ export async function proxyRemoteDispatchAction(
       method: "POST",
       body: JSON.stringify(body ?? {}),
     },
-    10_000
+    action === "reply" ? 30_000 : 10_000
   );
   return {
     ...res,

@@ -958,8 +958,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       const body = await readBody(req);
       const text = typeof body?.text === "string" ? body.text : "";
+      const attachments = Array.isArray(body?.attachments) ? body.attachments : undefined;
       try {
-        const sent = await replyToTmuxDispatch(appCfg, tmuxSession, text);
+        const sent = await replyToTmuxDispatch(appCfg, tmuxSession, text, attachments);
         last = null;
         json(res, 200, { ok: true, ...sent });
       } catch (e) {
