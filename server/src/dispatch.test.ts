@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
+import { promises as fs } from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { test } from "node:test";
 import {
   buildTmuxAttachCommand,
+  composePrompt,
   enrichSessionWithTmuxPrompt,
   parseTmuxInteractivePrompt,
   SAFE_TMUX_TARGET_RE,
+  saveUploadedAttachments,
 } from "./dispatch.js";
 import type { FleetSession } from "./types.js";
 
@@ -207,4 +212,49 @@ test("SAFE_TMUX_TARGET_RE and buildTmuxAttachCommand support dispatch sessions a
     buildTmuxAttachCommand("/usr/bin/tmux", "3:0.0"),
     "'/usr/bin/tmux' select-window -t '3:0' \\; select-pane -t '3:0.0' \\; attach -t '3'"
   );
+});
+
+test("saveUploadedAttachments saves files, deduplicates names, and composes prompt", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-att-test-"));
+  const targetDir = path.join(tmpDir, "reply-files");
+  try {
+    const pngBytes = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3]);
+    const pdfBytes = Buffer.from("%PDF-1.4 sample");
+    const saved = await saveUploadedAttachments(
+      [
+        { name: "../captura.png", mimeType: "image/png", dataBase64: `data:image/png;base64,${pngBytes.toString("base64")}` },
+        { name: "captura.png", mimeType: "image/png", dataBase64: pngBytes.toString("base64") },
+        { name: "spec.pdf", mimeType: "application/pdf", dataBase64: pdfBytes.toString("base64") },
+      ],
+      targetDir
+    );
+    assert.equal(saved.length, 3);
+    assert.equal(saved[0].name, "captura.png");
+    assert.equal(saved[1].name, "2-captura.png");
+    assert.equal(saved[0].isImage, true);
+    assert.equal(saved[2].isImage, false);
+    assert.deepEqual(await fs.readFile(saved[0].path), pngBytes);
+    assert.deepEqual(await fs.readFile(saved[2].path), pdfBytes);
+
+    const promptOnlyAtts = composePrompt("", [], saved.map((a) => a.path));
+    assert.match(promptOnlyAtts, /Archivos adjuntos/);
+    assert.ok(promptOnlyAtts.includes(saved[0].path));
+
+    const promptWithText = composePrompt("Mirá esto", [], [saved[0].path]);
+    assert.ok(promptWithText.startsWith("Mirá esto\n\nArchivos adjuntos"));
+
+    await assert.rejects(
+      () =>
+        saveUploadedAttachments(
+          Array.from({ length: 7 }, (_, i) => ({
+            name: `f${i}.txt`,
+            dataBase64: Buffer.from("x").toString("base64"),
+          })),
+          path.join(tmpDir, "too-many")
+        ),
+      /Máximo 6 archivos adjuntos/
+    );
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });
