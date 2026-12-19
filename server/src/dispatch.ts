@@ -73,6 +73,7 @@ export interface DispatchRecord {
   environmentId: string;
   environmentName: string;
   name?: string;
+  sessionId?: string;
   cwd: string;
   tmuxSession: string;
   promptPreview: string;
@@ -909,9 +910,23 @@ export async function matchSessionsToTmux(
 
   // --- Dispatches launched by Agent Board (ab-*) ---
   if (runningDispatches.length > 0) {
+    // Pass 0: exact sessionId match (for resumed sessions linked explicitly).
+    for (const s of sessions) {
+      const direct = runningDispatches.find(
+        (d) => !claimedTmux.has(d.tmuxSession) && d.sessionId === s.id
+      );
+      if (direct) {
+        result.set(s.id, {
+          tmuxSession: direct.tmuxSession,
+          interactivePrompt: direct.interactivePrompt ?? null,
+        });
+        claimedTmux.add(direct.tmuxSession);
+      }
+    }
+
     // Pass 1: exact PID match (Claude CLI registers its live PID).
     for (const s of sessions) {
-      if (s.pid === null) continue;
+      if (result.has(s.id) || s.pid === null) continue;
       for (const [tmuxSession, pids] of dispatchPids.entries()) {
         const d = runningByTmux.get(tmuxSession);
         if (!d) continue;
@@ -1785,6 +1800,171 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
 
   await fs.appendFile(HISTORY_FILE, JSON.stringify(record) + "\n", { mode: 0o600 });
   return record;
+}
+
+export interface ResumeSessionInput {
+  id: string;
+  provider: string;
+  projectPath: string | null;
+  title?: string;
+  name?: string;
+}
+
+export function buildResumeCommand(
+  provider: DispatchProvider,
+  binary: string,
+  sessionId: string
+): string[] {
+  if (provider === "antigravity") {
+    return [shQuote(binary), "--mode", "auto", "--resume", shQuote(sessionId)];
+  }
+  if (provider === "claude") {
+    return [shQuote(binary), "--permission-mode", "auto", "--resume", shQuote(sessionId)];
+  }
+  return [shQuote(binary), "resume", shQuote(sessionId)];
+}
+
+async function resolveProviderBinary(cfg: AppConfig, provider: DispatchProvider): Promise<string | null> {
+  const d = cfg.dispatch;
+  const home = os.homedir();
+  if (provider === "antigravity") {
+    return resolveBinary(d.antigravityBin, [
+      path.join(home, ".local", "bin", "agy"),
+      "/Applications/Gemini.app/Contents/Helpers/agy",
+      "/Applications/Antigravity.app/Contents/Helpers/agy",
+      "/usr/local/bin/agy",
+      "/usr/bin/agy",
+    ]);
+  }
+  if (provider === "claude") {
+    return resolveBinary(d.claudeBin, [
+      path.join(home, ".local", "bin", "claude"),
+      "/opt/homebrew/bin/claude",
+      "/usr/local/bin/claude",
+      "/usr/bin/claude",
+    ]);
+  }
+  return resolveBinary(d.codexBin, [
+    path.join(home, ".local", "bin", "codex"),
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex",
+    "/Applications/Codex.app/Contents/Resources/codex",
+    "/opt/homebrew/bin/codex",
+    "/usr/local/bin/codex",
+    "/usr/bin/codex",
+  ]);
+}
+
+export async function resumeSessionInTmux(
+  cfg: AppConfig,
+  session: ResumeSessionInput
+): Promise<{ dispatch: DispatchRecord; reused: boolean }> {
+  const provider = session.provider as DispatchProvider;
+  if (!["antigravity", "claude", "codex"].includes(provider)) {
+    throw new Error(`Proveedor no soportado para reactivar en tmux: ${session.provider}`);
+  }
+  const sessionId = String(session.id ?? "").trim();
+  if (!sessionId || !/^[\w.-]{1,200}$/.test(sessionId)) {
+    throw new Error("ID de sesión inválido");
+  }
+
+  const tmuxBin = await resolveBinary(cfg.dispatch.tmuxBin, [
+    "/opt/homebrew/bin/tmux",
+    "/usr/local/bin/tmux",
+    "/usr/bin/tmux",
+  ]);
+  if (!tmuxBin) {
+    throw new Error(
+      process.platform === "darwin"
+        ? "tmux no está disponible en la Mac"
+        : "tmux no está disponible en este equipo"
+    );
+  }
+
+  // Reuse an already-alive tmux dispatch explicitly linked to this sessionId.
+  const liveDispatches = await listLiveDispatches(cfg);
+  const existing = liveDispatches.find(
+    (d) =>
+      d.alive &&
+      d.tmuxState !== "finished" &&
+      d.tmuxState !== "ended" &&
+      d.sessionId === sessionId
+  );
+  if (existing) {
+    return { dispatch: existing, reused: true };
+  }
+
+  const binary = await resolveProviderBinary(cfg, provider);
+  if (!binary) {
+    const label = provider === "antigravity" ? "Antigravity" : provider === "claude" ? "Claude Code" : "Codex";
+    throw new Error(`No se encontró el binario CLI de ${label}`);
+  }
+
+  const cwd =
+    session.projectPath && (await dirExists(session.projectPath))
+      ? session.projectPath
+      : os.homedir();
+  const envName = path.basename(cwd) || cwd;
+  const sessionName = (session.name || session.title || "").trim().slice(0, 120);
+
+  const now = new Date();
+  const dispatchId = `${now.getTime().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
+  const tmuxSlug = slugify(sessionName || envName);
+  const tmuxSession = `ab-${provider === "antigravity" ? "agy" : provider}-${tmuxSlug}-${timeStampTag(now)}`;
+
+  await fs.mkdir(DISPATCH_DIR, { recursive: true, mode: 0o700 });
+  const scriptFile = path.join(DISPATCH_DIR, `${dispatchId}.sh`);
+  const argv = buildResumeCommand(provider, binary, sessionId);
+
+  const shellBin =
+    (await resolveBinary(process.env.SHELL ?? "", ["/bin/zsh", "/usr/bin/zsh", "/bin/bash", "/usr/bin/bash", "/bin/sh"])) ??
+    "/bin/sh";
+  const isZsh = path.basename(shellBin) === "zsh";
+  const isBash = path.basename(shellBin) === "bash";
+  const nodeBinDir = path.dirname(process.execPath);
+  const rcLines = isZsh
+    ? [
+        '[ -f "$HOME/.zprofile" ] && source "$HOME/.zprofile" 2>/dev/null || true',
+        '[ -f "$HOME/.zshrc" ] && source "$HOME/.zshrc" 2>/dev/null || true',
+      ]
+    : isBash
+      ? [
+          '[ -f "$HOME/.profile" ] && source "$HOME/.profile" 2>/dev/null || true',
+          '[ -f "$HOME/.bashrc" ] && source "$HOME/.bashrc" 2>/dev/null || true',
+        ]
+      : ['[ -f "$HOME/.profile" ] && . "$HOME/.profile" 2>/dev/null || true'];
+  const scriptLines = [
+    `#!${shellBin}`,
+    `export PATH=${shQuote(nodeBinDir)}:"$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"`,
+    ...rcLines,
+    `cd ${shQuote(cwd)} || exit 1`,
+    argv.join(" "),
+    'code=$?',
+    'echo ""',
+    'echo "[agent-board] Sesión finalizada (exit $code). Presioná Enter o cerrá tmux."',
+    isZsh || isBash ? `exec ${shQuote(shellBin)} -l` : `exec ${shQuote(shellBin)}`,
+  ];
+
+  await fs.writeFile(scriptFile, scriptLines.join("\n") + "\n", { mode: 0o700 });
+  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", cwd, shellBin, scriptFile]);
+
+  const record: DispatchRecord = {
+    id: dispatchId,
+    at: now.toISOString(),
+    provider,
+    environmentId: `dir:${cwd}`,
+    environmentName: envName,
+    ...(sessionName ? { name: sessionName } : {}),
+    sessionId,
+    cwd,
+    tmuxSession,
+    promptPreview: "Sesión reactivada",
+    url: "",
+    alive: true,
+    tmuxState: "running",
+  };
+
+  await fs.appendFile(HISTORY_FILE, JSON.stringify(record) + "\n", { mode: 0o600 });
+  return { dispatch: record, reused: false };
 }
 
 export async function readTailscaleSetup(cfg: AppConfig): Promise<TailscaleSetupInfo> {

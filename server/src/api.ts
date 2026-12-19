@@ -25,6 +25,7 @@ import {
   readTailscaleSetup,
   replyToTmuxDispatch,
   respondToTmuxTrust,
+  resumeSessionInTmux,
   type DispatchHostOptions,
   type DispatchProvider,
 } from "./dispatch.js";
@@ -56,6 +57,7 @@ import {
   maskRemote,
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
+  proxyRemoteSessionResume,
   RemoteFetchError,
   sanitizeRemoteId,
   testRemoteConnection,
@@ -508,7 +510,16 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const dispatch = dispatchByTmux.get(tmuxSession);
       const customName = dispatch?.name?.trim();
       const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
-      return { ...enriched, tmuxSession, ...(customName ? { name: customName } : {}) };
+      const keepAlive =
+        Boolean(dispatch?.sessionId === s.id && dispatch.alive && dispatch.tmuxState === "running") &&
+        enriched.liveStatus !== "working" &&
+        enriched.liveStatus !== "waiting_input";
+      return {
+        ...enriched,
+        ...(keepAlive ? { status: "waiting_user" as const, liveStatus: "waiting_input" as const } : {}),
+        tmuxSession,
+        ...(customName ? { name: customName } : {}),
+      };
     });
 
     const remoteSessions = remoteFleet.sessions.map((s) => {
@@ -1381,6 +1392,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return;
       }
 
+      if (action === "/resume" && req.method === "POST") {
+        if (!fromBoard(req, cfgPort) && !authedRemote) {
+          json(res, 403, { error: "forbidden" });
+          return;
+        }
+        try {
+          const resumed = await proxyRemoteSessionResume(remote, remoteRef.rawId);
+          await saveUserData(id, { dismissedAt: "" }).catch(() => {});
+          const cached = lastRemoteSessions.get(id);
+          if (cached) {
+            lastRemoteSessions.set(id, {
+              ...cached,
+              dismissed: false,
+              dismissedAt: "",
+              tmuxSession: resumed.dispatch.tmuxSession,
+            });
+          }
+          last = null;
+          json(res, 200, { ok: true, ...resumed });
+        } catch (e) {
+          json(res, 400, { error: (e as Error).message });
+        }
+        return;
+      }
+
       if (action === "/reveal" && req.method === "POST") {
         const sess = lastRemoteSessions.get(id);
         json(res, 400, {
@@ -1436,6 +1472,25 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         json(res, 200, { ok: true, ran });
       } catch (e) {
         json(res, 500, { ok: false, error: (e as Error).message });
+      }
+      return;
+    }
+
+    if (action === "/resume" && req.method === "POST") {
+      if (!fromBoard(req, cfgPort) && !authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      const appCfg = await loadAppConfig();
+      try {
+        const resumed = await resumeSessionInTmux(appCfg, s);
+        if (s.dismissed) {
+          await saveUserData(s.id, { dismissedAt: "" }).catch(() => {});
+        }
+        last = null;
+        json(res, 200, { ok: true, ...resumed });
+      } catch (e) {
+        json(res, 400, { error: (e as Error).message });
       }
       return;
     }
