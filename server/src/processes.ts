@@ -13,6 +13,7 @@ import {
   type ProcessScheduleConfig,
   type RemoteHostConfig,
 } from "./config.js";
+import { onCredentialChanged, resolveCredentialValue } from "./credentials.js";
 import { loadReport } from "./inbox.js";
 import {
   exportProcessState,
@@ -169,6 +170,10 @@ async function checkFileExists(filePath: string): Promise<boolean> {
 let ghAuthCache: { at: number; ok: boolean; detail: string } | null = null;
 const GH_AUTH_TTL_MS = 20_000;
 
+onCredentialChanged((key) => {
+  if (key === "GH_TOKEN") ghAuthCache = null;
+});
+
 async function checkGhAuth(): Promise<{ ok: boolean; detail: string }> {
   if (ghAuthCache !== null && Date.now() - ghAuthCache.at < GH_AUTH_TTL_MS) {
     return { ok: ghAuthCache.ok, detail: ghAuthCache.detail };
@@ -178,8 +183,12 @@ async function checkGhAuth(): Promise<{ ok: boolean; detail: string }> {
     ghAuthCache = { at: Date.now(), ok: false, detail: "CLI `gh` no encontrado en PATH" };
     return { ok: false, detail: ghAuthCache.detail };
   }
+  const ghToken = await resolveCredentialValue("GH_TOKEN");
   try {
-    const { stdout } = await run("gh", ["api", "user", "-q", ".login"], { env: cliEnv(), timeout: 4000 });
+    const { stdout } = await run("gh", ["api", "user", "-q", ".login"], {
+      env: { ...cliEnv(), ...(ghToken !== "" ? { GH_TOKEN: ghToken } : {}) },
+      timeout: 4000,
+    });
     const login = stdout.trim();
     ghAuthCache = {
       at: Date.now(),
@@ -187,7 +196,7 @@ async function checkGhAuth(): Promise<{ ok: boolean; detail: string }> {
       detail: login !== "" ? `Autenticado como @${login}` : "gh sin sesión activa",
     };
   } catch {
-    ghAuthCache = { at: Date.now(), ok: false, detail: "gh sin autenticar (corré `gh auth login`)" };
+    ghAuthCache = { at: Date.now(), ok: false, detail: "gh sin autenticar (corré `gh auth login` o cargá GH_TOKEN)" };
   }
   return { ok: ghAuthCache.ok, detail: ghAuthCache.detail };
 }
@@ -215,7 +224,7 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
     label: "Token de Slack",
     ok: slackOk,
     severity: "error",
-    detail: slackOk ? "SLACK_USER_TOKEN configurado" : "Falta SLACK_USER_TOKEN en server/.env o Llavero",
+    detail: slackOk ? "SLACK_USER_TOKEN configurado" : "Falta SLACK_USER_TOKEN (configuralo en Ajustes → Credenciales)",
   };
   const slackCheckWarn: PreflightCheck = {
     id: "slackToken",

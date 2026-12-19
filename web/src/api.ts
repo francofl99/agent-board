@@ -1,6 +1,9 @@
 import type {
   CalendarConfigPatch,
   CalendarStatus,
+  CredentialKey,
+  CredentialStatus,
+  CredentialTestResult,
   DetailResponse,
   DispatchAttachmentInput,
   DispatchOptionsResponse,
@@ -8,6 +11,7 @@ import type {
   DispatchRecord,
   EntryOverridePatch,
   FleetResponse,
+  HubCredentialsOverview,
   HubProcessesOverview,
   InboxResponse,
   InboxStatus,
@@ -238,6 +242,30 @@ export const suspendRemoteHost = (id: string) =>
     `/api/remotes/${encodeURIComponent(id)}/power`,
     { method: "POST", body: JSON.stringify({ action: "suspend" }) }
   );
+
+export const getCredentials = () => req<HubCredentialsOverview>("/api/credentials");
+
+export const saveHostCredential = (hostId: string, key: CredentialKey, value: string) =>
+  req<CredentialStatus>(`/api/credentials/${encodeURIComponent(hostId)}/${encodeURIComponent(key)}`, {
+    method: "PUT",
+    body: JSON.stringify({ value }),
+  });
+
+export const testHostCredential = (hostId: string, key: CredentialKey) =>
+  req<CredentialTestResult>(
+    `/api/credentials/${encodeURIComponent(hostId)}/${encodeURIComponent(key)}/test`,
+    { method: "POST", body: "{}" }
+  );
+
+export const copyCredential = (key: CredentialKey, fromHostId: string, toHostIds: string[]) =>
+  req<{
+    copied: string[];
+    failed: { hostId: string; error: string }[];
+    overview: HubCredentialsOverview;
+  }>("/api/credentials/copy", {
+    method: "POST",
+    body: JSON.stringify({ key, fromHostId, toHostIds }),
+  });
 export const approvePrFromInbox = (itemId: string, text: string) =>
   req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
     method: "POST",

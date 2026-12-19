@@ -2572,3 +2572,34 @@ button.tm-proj-pill:hover { border-color: var(--line2); background: var(--bg3); 
 }
 .proc-day:hover { border-color: var(--acc); color: var(--txt); }
 .proc-day.on { background: var(--acc); border-color: var(--acc); color: var(--acc-ink); }
+
+/* Settings: Credentials panel ------------------------------------------- */
+.cred-list { display: flex; flex-direction: column; }
+.cred-row {
+  display: flex; flex-direction: column; gap: 8px;
+  padding: 11px 14px; border-top: 1px solid var(--line);
+}
+.cred-row.offline { opacity: 0.7; }
+.cred-row-top {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+}
+.cred-host-info { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 220px; }
+.cred-host-line { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.cred-mask { font-size: 11.5px; color: var(--dim); }
+.cred-sync {
+  font-size: 10.5px; padding: 1px 6px; border-radius: 5px;
+  border: 1px solid var(--line); background: var(--bg2); color: var(--dim);
+}
+.cred-sync.ok { color: var(--ok-ink); background: var(--ok-row); border-color: var(--ok-line); }
+.cred-sync.diff { color: var(--wait-ink); background: var(--wait-row); border-color: var(--wait-line); }
+.cred-acts { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.cred-edit {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  padding-top: 2px;
+}
+.cred-edit input {
+  flex: 1; min-width: 220px; height: 32px; padding: 0 10px;
+  border-radius: 7px; border: 1px solid var(--line2);
+  background: var(--bg2); color: var(--txt); font-size: 12.5px; outline: none;
+}
+.cred-edit input:focus { border-color: var(--acc); }

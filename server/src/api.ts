@@ -76,6 +76,17 @@ import {
   triggerRemotePowerAction,
   validateRemoteUrl,
 } from "./remotes.js";
+import {
+  copyCredentialBetweenHosts,
+  getHubCredentialsOverview,
+  getLocalCredentialsPayload,
+  isCredentialKey,
+  resolveCredentialValue,
+  setHostCredential,
+  setLocalCredential,
+  testHostCredential,
+  testLocalCredential,
+} from "./credentials.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
@@ -264,7 +275,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (origin && isLocalOrigin(origin, cfgPort)) {
     res.setHeader("access-control-allow-origin", origin);
   }
-  res.setHeader("access-control-allow-methods", "GET,POST,PATCH,DELETE,OPTIONS");
+  res.setHeader("access-control-allow-methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
   res.setHeader("access-control-allow-headers", "content-type, authorization");
   if (req.method === "OPTIONS") {
     res.writeHead(204).end();
@@ -416,6 +427,110 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     });
     json(res, 200, payload);
     return;
+  }
+
+  if (p === "/api/node/credentials" && req.method === "GET") {
+    json(res, 200, await getLocalCredentialsPayload());
+    return;
+  }
+
+  const nodeCredAction = p.match(/^\/api\/node\/credentials\/([^/]+)(?:\/(test|copy-raw))?$/);
+  if (nodeCredAction !== null) {
+    const rawKey = decodeURIComponent(nodeCredAction[1]);
+    const sub = nodeCredAction[2] ?? "";
+    if (!isCredentialKey(rawKey)) {
+      json(res, 404, { error: `Credencial desconocida: ${rawKey}` });
+      return;
+    }
+    if (sub === "copy-raw" && req.method === "POST") {
+      // Server-to-server only (Tailscale Bearer token); never callable from a browser page.
+      if (!authedRemote) {
+        json(res, 403, { error: "forbidden" });
+        return;
+      }
+      json(res, 200, { value: await resolveCredentialValue(rawKey) });
+      return;
+    }
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    if (sub === "" && req.method === "PUT") {
+      const body = await readBody(req);
+      const val = typeof body?.value === "string" ? body.value : "";
+      json(res, 200, await setLocalCredential(rawKey, val));
+      return;
+    }
+    if (sub === "test" && req.method === "POST") {
+      json(res, 200, await testLocalCredential(rawKey));
+      return;
+    }
+  }
+
+  if (p === "/api/credentials" && req.method === "GET") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can view credentials" });
+      return;
+    }
+    json(res, 200, await getHubCredentialsOverview());
+    return;
+  }
+
+  if (p === "/api/credentials/copy" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can copy credentials" });
+      return;
+    }
+    const body = await readBody(req);
+    const rawKey = typeof body?.key === "string" ? body.key : "";
+    const fromHostId = typeof body?.fromHostId === "string" ? body.fromHostId.trim() : "";
+    const toHostIds = Array.isArray(body?.toHostIds)
+      ? body.toHostIds.filter((x: unknown): x is string => typeof x === "string")
+      : [];
+    if (!isCredentialKey(rawKey) || fromHostId === "" || toHostIds.length === 0) {
+      json(res, 400, { error: "key, fromHostId y toHostIds son requeridos" });
+      return;
+    }
+    try {
+      const out = await copyCredentialBetweenHosts(rawKey, fromHostId, toHostIds);
+      json(res, out.failed.length > 0 && out.copied.length === 0 ? 502 : 200, out);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const hubCredMatch = p.match(/^\/api\/credentials\/([^/]+)\/([^/]+)(?:\/(test))?$/);
+  if (hubCredMatch !== null) {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can manage credentials" });
+      return;
+    }
+    const hostId = decodeURIComponent(hubCredMatch[1]);
+    const rawKey = decodeURIComponent(hubCredMatch[2]);
+    const sub = hubCredMatch[3] ?? "";
+    if (!isCredentialKey(rawKey)) {
+      json(res, 404, { error: `Credencial desconocida: ${rawKey}` });
+      return;
+    }
+    try {
+      if (sub === "" && req.method === "PUT") {
+        const body = await readBody(req);
+        const val = typeof body?.value === "string" ? body.value : "";
+        const status = await setHostCredential(hostId, rawKey, val);
+        json(res, 200, status);
+        return;
+      }
+      if (sub === "test" && req.method === "POST") {
+        const result = await testHostCredential(hostId, rawKey);
+        json(res, 200, result);
+        return;
+      }
+    } catch (e) {
+      const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+      json(res, status, { error: (e as Error).message });
+      return;
+    }
   }
 
   if (p === "/api/node/processes" && req.method === "GET") {

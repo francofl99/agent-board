@@ -1,5 +1,11 @@
 import type { NodeAiUsagePayload, RemoteNodeAiUsageChunk } from "./ai-usage.js";
 import type { ManagedProcessId, MentionsConfig, RemoteHostConfig } from "./config.js";
+import type {
+  CredentialKey,
+  CredentialStatus,
+  CredentialTestResult,
+  NodeCredentialsPayload,
+} from "./credentials.js";
 import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
 import type { LocalProcessStatus, ProcessInboxData, RunLog, WatchRefs } from "./mentions.js";
 import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
@@ -932,5 +938,74 @@ export async function proxyRemoteSlackSend(
     "/api/node/slack/send",
     { method: "POST", body: JSON.stringify({ target, text }) },
     15_000
+  );
+}
+
+export interface RemoteCredentialsChunk {
+  id: string;
+  name: string;
+  online: boolean;
+  error?: string;
+  payload?: NodeCredentialsPayload;
+}
+
+export async function fetchRemoteCredentials(
+  remote: RemoteHostConfig,
+  timeoutMs = 5000
+): Promise<RemoteCredentialsChunk> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, online: false };
+  }
+  try {
+    const payload = await remoteFetchJson<NodeCredentialsPayload>(
+      remote.url,
+      remote.token,
+      "/api/node/credentials",
+      { method: "GET" },
+      timeoutMs
+    );
+    return { id: remote.id, name: remote.name, online: true, payload };
+  } catch (e) {
+    return { id: remote.id, name: remote.name, online: false, error: (e as Error).message };
+  }
+}
+
+export async function proxyRemoteSetCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey,
+  value: string
+): Promise<CredentialStatus> {
+  return remoteFetchJson<CredentialStatus>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}`,
+    { method: "PUT", body: JSON.stringify({ value }) },
+    8000
+  );
+}
+
+export async function proxyRemoteTestCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey
+): Promise<CredentialTestResult> {
+  return remoteFetchJson<CredentialTestResult>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}/test`,
+    { method: "POST", body: "{}" },
+    12_000
+  );
+}
+
+export async function proxyRemoteCopyRawCredential(
+  remote: RemoteHostConfig,
+  key: CredentialKey
+): Promise<{ value: string }> {
+  return remoteFetchJson<{ value: string }>(
+    remote.url,
+    remote.token,
+    `/api/node/credentials/${encodeURIComponent(key)}/copy-raw`,
+    { method: "POST", body: "{}" },
+    8000
   );
 }

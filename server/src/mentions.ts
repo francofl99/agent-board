@@ -10,6 +10,7 @@ import {
   type MentionsConfig,
   type ProcessScheduleConfig,
 } from "./config.js";
+import { resolveCredentialValue } from "./credentials.js";
 import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
   hasAutopilotLabel,
@@ -930,9 +931,14 @@ async function runSession(key: string): Promise<void> {
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
   log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
+  const ghToken = await resolveCredentialValue("GH_TOKEN");
   const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, issueBody), {
     cwd: cfg.cwd,
-    env: { ...process.env, PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}` },
+    env: {
+      ...process.env,
+      PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
+      ...(ghToken !== "" ? { GH_TOKEN: ghToken } : {}),
+    },
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.set(key, child);

@@ -660,3 +660,48 @@ export interface MobileSetupInfo {
   serveCommand: string;
   pairUrl: string;
 }
+
+export type CredentialKey = "SLACK_USER_TOKEN" | "GH_TOKEN" | "NOTION_TOKEN" | "SUMMARY_API_KEY";
+export type CredentialSource = "store" | "env" | "keychain" | "cli" | "none";
+
+export interface CredentialMeta {
+  key: CredentialKey;
+  label: string;
+  provider: string;
+  description: string;
+  placeholder: string;
+  optional: boolean;
+  testable: boolean;
+}
+
+export interface CredentialStatus extends CredentialMeta {
+  configured: boolean;
+  source: CredentialSource;
+  sourceLabel: string;
+  masked: string;
+  fingerprint: string;
+  copyable: boolean;
+  hasStoreOverride: boolean;
+  updatedAt: string;
+}
+
+export interface HubCredentialsHost {
+  id: string;
+  name: string;
+  isLocal: boolean;
+  online: boolean;
+  hostname: string;
+  platform: string;
+  error?: string;
+  credentials: CredentialStatus[];
+}
+
+export interface HubCredentialsOverview {
+  catalog: CredentialMeta[];
+  hosts: HubCredentialsHost[];
+}
+
+export interface CredentialTestResult {
+  ok: boolean;
+  detail: string;
+}

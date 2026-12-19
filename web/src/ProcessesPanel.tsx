@@ -464,7 +464,7 @@ function TagListEditor({
   );
 }
 
-export function ProcessesPanel() {
+export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () => void } = {}) {
   const [overview, setOverview] = useState<HubProcessesOverview | null>(null);
   const [selectedId, setSelectedId] = useState<ManagedProcessId>("slack");
   const [subTab, setSubTab] = useState<SubTab>("config");
@@ -959,6 +959,11 @@ export function ProcessesPanel() {
               })()}
             </div>
             <div className="mn-savebar-acts">
+              {onOpenCredentials && (
+                <button type="button" className="mini-btn primary" onClick={onOpenCredentials}>
+                  Credenciales
+                </button>
+              )}
               <button type="button" className="mini-btn" onClick={() => setSwitchBlocked(null)}>
                 Cancelar
               </button>
