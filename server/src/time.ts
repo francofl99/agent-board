@@ -37,7 +37,7 @@ export type TimeProvider = Provider | "manual" | "calendar";
 // Cached per-file transcript summary with compressed 1-minute micro-spans.
 // Keeping micro-spans allows instant re-clustering at any idle gap (5m..60m)
 // without re-reading gigabytes of transcripts.
-interface CachedTranscript {
+export interface CachedTranscript {
   filePath: string;
   provider: "claude" | "codex" | "antigravity";
   slug: string;
@@ -214,21 +214,21 @@ export function localDayKey(ms: number): string {
   return `${y}-${m}-${day}`;
 }
 
-function parseLocalDayStart(ymd: string): number | null {
+export function parseLocalDayStart(ymd: string): number | null {
   const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 0, 0, 0, 0);
   return Number.isFinite(d.getTime()) ? d.getTime() : null;
 }
 
-function parseLocalDayEnd(ymd: string): number | null {
+export function parseLocalDayEnd(ymd: string): number | null {
   const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
   if (!m) return null;
   const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 23, 59, 59, 999);
   return Number.isFinite(d.getTime()) ? d.getTime() : null;
 }
 
-function listLocalDays(fromMs: number, toMs: number): string[] {
+export function listLocalDays(fromMs: number, toMs: number): string[] {
   const out: string[] = [];
   const cur = new Date(fromMs);
   cur.setHours(0, 0, 0, 0);
@@ -241,7 +241,7 @@ function listLocalDays(fromMs: number, toMs: number): string[] {
   return out;
 }
 
-function splitIntervalByLocalDay(startMs: number, endMs: number): { date: string; startMs: number; endMs: number }[] {
+export function splitIntervalByLocalDay(startMs: number, endMs: number): { date: string; startMs: number; endMs: number }[] {
   const out: { date: string; startMs: number; endMs: number }[] = [];
   let cursor = startMs;
   while (cursor < endMs) {
@@ -302,7 +302,7 @@ function normalizeSpans(spans: [number, number][]): [number, number][] {
   return merged;
 }
 
-function clusterSpans(spans: [number, number][], gapMs: number, nowMs: number): [number, number][] {
+export function clusterSpans(spans: [number, number][], gapMs: number, nowMs: number): [number, number][] {
   if (spans.length === 0) return [];
   const blocks: [number, number][] = [[spans[0][0], spans[0][1]]];
   for (let i = 1; i < spans.length; i++) {
@@ -895,7 +895,7 @@ async function runPool<T>(items: T[], concurrency: number, fn: (item: T) => Prom
   await Promise.all(workers);
 }
 
-async function scanTranscripts(cfg: AppConfig, force = false): Promise<CachedTranscript[]> {
+export async function scanTranscripts(cfg: AppConfig, force = false): Promise<CachedTranscript[]> {
   const cache = await loadDiskCache();
   if (!force && lastScanAt > 0 && Date.now() - lastScanAt < TIME_SCAN_TTL_MS) {
     return [...cache.values()];
@@ -963,7 +963,7 @@ export function warmTimeCache(cfg: AppConfig, opts: { calendar?: boolean } = {})
 // Report Builder (Clockify-style aggregation)
 // ---------------------------------------------------------------------------
 
-function resolveSessionMeta(
+export function resolveSessionMeta(
   t: CachedTranscript,
   liveClaude: Awaited<ReturnType<typeof scanLiveClaude>>,
   codexIndex: Awaited<ReturnType<typeof readCodexIndex>>,

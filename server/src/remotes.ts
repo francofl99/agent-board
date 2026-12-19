@@ -1,3 +1,4 @@
+import type { NodeAiUsagePayload, RemoteNodeAiUsageChunk } from "./ai-usage.js";
 import type { RemoteHostConfig } from "./config.js";
 import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
 import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
@@ -583,6 +584,55 @@ export async function fetchAllRemoteMetrics(
   const enabled = remotes.filter((r) => r.enabled);
   if (enabled.length === 0) return [];
   return Promise.all(enabled.map((r) => fetchRemoteMetrics(r)));
+}
+
+export async function fetchRemoteAiUsage(
+  remote: RemoteHostConfig,
+  params: { from?: string; to?: string; refresh?: boolean },
+  timeoutMs = 15_000
+): Promise<RemoteNodeAiUsageChunk> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, online: false };
+  }
+  const qs = new URLSearchParams();
+  if (params.from) qs.set("from", params.from);
+  if (params.to) qs.set("to", params.to);
+  if (params.refresh) qs.set("refresh", "1");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  try {
+    const data = await remoteFetchJson<NodeAiUsagePayload>(
+      remote.url,
+      remote.token,
+      `/api/node/ai-usage${suffix}`,
+      { method: "GET" },
+      timeoutMs
+    );
+    if (!data || !data.summary) {
+      return { id: remote.id, name: remote.name, online: false, error: "respuesta inválida de ai-usage" };
+    }
+    return {
+      id: remote.id,
+      name: remote.name,
+      online: true,
+      payload: data,
+    };
+  } catch (e) {
+    return {
+      id: remote.id,
+      name: remote.name,
+      online: false,
+      error: (e as Error).message,
+    };
+  }
+}
+
+export async function fetchAllRemoteAiUsage(
+  remotes: RemoteHostConfig[],
+  params: { from?: string; to?: string; refresh?: boolean }
+): Promise<RemoteNodeAiUsageChunk[]> {
+  const enabled = remotes.filter((r) => r.enabled);
+  if (enabled.length === 0) return [];
+  return Promise.all(enabled.map((r) => fetchRemoteAiUsage(r, params)));
 }
 
 export interface RemotePowerResult {
