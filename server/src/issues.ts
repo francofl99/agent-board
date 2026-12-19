@@ -3,6 +3,7 @@ import { promises as fs } from "node:fs";
 import path from "node:path";
 import { promisify } from "node:util";
 import type { MentionsConfig } from "./config.js";
+import { resolveCredentialValue } from "./credentials.js";
 
 const run = promisify(execFile);
 
@@ -32,16 +33,18 @@ export interface IssueReview {
   summary: string;
 }
 
-function env(): NodeJS.ProcessEnv {
+async function env(): Promise<NodeJS.ProcessEnv> {
+  const mirrorToken = await resolveCredentialValue("MIRROR_TOKEN");
   return {
     ...process.env,
     PATH: `${process.env.HOME}/.local/bin:/opt/homebrew/bin:${path.dirname(process.execPath)}:${process.env.PATH ?? ""}`,
+    ...(mirrorToken !== "" ? { MIRROR_TOKEN: mirrorToken } : {}),
   };
 }
 
 // Reads only, except postIssue: the token belongs to Franco, so every write is his click.
 async function mirror(cfg: MentionsConfig, args: string[]): Promise<string> {
-  const { stdout } = await run(cfg.mirrorBin, args, { env: env(), timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
+  const { stdout } = await run(cfg.mirrorBin, args, { env: await env(), timeout: 30_000, maxBuffer: 8 * 1024 * 1024 });
   return stdout;
 }
 

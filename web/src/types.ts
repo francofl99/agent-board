@@ -661,8 +661,13 @@ export interface MobileSetupInfo {
   pairUrl: string;
 }
 
-export type CredentialKey = "SLACK_USER_TOKEN" | "GH_TOKEN" | "NOTION_TOKEN" | "SUMMARY_API_KEY";
-export type CredentialSource = "store" | "env" | "keychain" | "cli" | "none";
+export type CredentialKey =
+  | "SLACK_USER_TOKEN"
+  | "MIRROR_TOKEN"
+  | "GH_TOKEN"
+  | "NOTION_TOKEN"
+  | "SUMMARY_API_KEY";
+export type CredentialSource = "store" | "env" | "file" | "keychain" | "cli" | "none";
 
 export interface CredentialMeta {
   key: CredentialKey;

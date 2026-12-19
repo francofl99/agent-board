@@ -114,7 +114,7 @@ test("copyCredentialBetweenHosts syncs secrets server-to-server without leaking 
       send(200, {
         hostname: "pop-os",
         platform: "linux",
-        credentials: ["SLACK_USER_TOKEN", "GH_TOKEN", "NOTION_TOKEN", "SUMMARY_API_KEY"].map(statusFor),
+        credentials: ["SLACK_USER_TOKEN", "MIRROR_TOKEN", "GH_TOKEN", "NOTION_TOKEN", "SUMMARY_API_KEY"].map(statusFor),
       });
       return;
     }

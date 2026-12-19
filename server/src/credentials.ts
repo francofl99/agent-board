@@ -14,16 +14,22 @@ import {
 
 const run = promisify(execFile);
 
-export type CredentialKey = "SLACK_USER_TOKEN" | "GH_TOKEN" | "NOTION_TOKEN" | "SUMMARY_API_KEY";
+export type CredentialKey =
+  | "SLACK_USER_TOKEN"
+  | "MIRROR_TOKEN"
+  | "GH_TOKEN"
+  | "NOTION_TOKEN"
+  | "SUMMARY_API_KEY";
 
 export const CREDENTIAL_KEYS: readonly CredentialKey[] = [
   "SLACK_USER_TOKEN",
+  "MIRROR_TOKEN",
   "GH_TOKEN",
   "NOTION_TOKEN",
   "SUMMARY_API_KEY",
 ];
 
-export type CredentialSource = "store" | "env" | "keychain" | "cli" | "none";
+export type CredentialSource = "store" | "env" | "file" | "keychain" | "cli" | "none";
 
 export interface CredentialMeta {
   key: CredentialKey;
@@ -43,6 +49,16 @@ export const CREDENTIAL_CATALOG: Record<CredentialKey, CredentialMeta> = {
     description:
       "Necesario para buscar menciones, leer PRs pasados por DM y responder desde Bandeja (scopes: search:read, chat:write, reactions:read).",
     placeholder: "xoxp-…",
+    optional: false,
+    testable: true,
+  },
+  MIRROR_TOKEN: {
+    key: "MIRROR_TOKEN",
+    label: "Mirror (Access Token)",
+    provider: "Mirror",
+    description:
+      "Usado por el CLI `mirror` para escanear tareas del sprint y postular candidatas al autopilot (Read & write en work y docs).",
+    placeholder: "Token de mirror.picallex.com › Settings › Access tokens",
     optional: false,
     testable: true,
   },
@@ -115,6 +131,7 @@ interface CredentialsFile {
 }
 
 const SLACK_KEYCHAIN_SERVICE = "agent-board-slack";
+const MIRROR_KEYCHAIN_SERVICE = "mirror-token";
 
 export function isCredentialKey(raw: string): raw is CredentialKey {
   return (CREDENTIAL_KEYS as readonly string[]).includes(raw);
@@ -244,6 +261,33 @@ export async function resolveCredential(
     }
   }
 
+  if (key === "MIRROR_TOKEN") {
+    if (!process.env.AGENT_BOARD_DIR?.trim()) {
+      const fileToken = (
+        await fs.readFile(path.join(os.homedir(), ".config", "mirror", "token"), "utf8").catch(() => "")
+      ).trim();
+      if (fileToken !== "") {
+        return {
+          value: fileToken,
+          source: "file",
+          sourceLabel: "~/.config/mirror/token",
+          updatedAt: "",
+          hasStoreOverride: false,
+        };
+      }
+    }
+    const kc = await readMacKeychain(MIRROR_KEYCHAIN_SERVICE);
+    if (kc !== "") {
+      return {
+        value: kc,
+        source: "keychain",
+        sourceLabel: "Llavero macOS",
+        updatedAt: "",
+        hasStoreOverride: false,
+      };
+    }
+  }
+
   if (key === "GH_TOKEN" && opts.probeCli) {
     const login = await checkGhCliLogin();
     if (login !== "") {
@@ -341,6 +385,34 @@ export async function testLocalCredential(key: CredentialKey): Promise<Credentia
       return { ok: true, detail: `Válido · ${who || "conectado"}${scopeMsg}` };
     } catch (e) {
       return { ok: false, detail: `Error conectando con Slack: ${(e as Error).message}` };
+    }
+  }
+
+  if (key === "MIRROR_TOKEN") {
+    const token = await resolveCredentialValue("MIRROR_TOKEN");
+    if (token === "") return { ok: false, detail: "Sin token de Mirror configurado." };
+    const base = (process.env.MIRROR_URL?.trim() || "https://mirror.picallex.com").replace(/\/+$/, "");
+    try {
+      const r = await fetch(`${base}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${token}`,
+          "content-type": "application/json",
+          accept: "application/json, text/event-stream",
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!r.ok) return { ok: false, detail: `Mirror rechazó el token (HTTP ${r.status})` };
+      const body = (await r.json()) as {
+        error?: { message?: string };
+        result?: { tools?: unknown[] };
+      };
+      if (body.error) return { ok: false, detail: `Mirror: ${body.error.message ?? "error"}` };
+      const count = Array.isArray(body.result?.tools) ? body.result.tools.length : 0;
+      return { ok: true, detail: `Válido · ${base}${count > 0 ? ` (${count} tools)` : ""}` };
+    } catch (e) {
+      return { ok: false, detail: `Error conectando con Mirror: ${(e as Error).message}` };
     }
   }
 

@@ -402,7 +402,7 @@ export function CredentialsPanel() {
             (permisos <span className="mono">0600</span>, fuera de git) y tienen prioridad sobre{" "}
             <span className="mono">server/.env</span> y el Llavero de macOS, con efecto inmediato.
             <br />
-            <b>Claude CLI</b> y <b>Mirror</b> usan autenticación OAuth local por terminal (<span className="mono">claude login</span>); su estado en cada servidor se verifica en <b>Ajustes → Procesos</b>.
+            <b>Claude CLI</b> usa autenticación OAuth local por terminal (<span className="mono">claude login</span>); su estado en cada servidor se verifica en <b>Ajustes → Procesos</b>.
           </p>
         </div>
       </section>

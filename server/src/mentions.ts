@@ -931,13 +931,17 @@ async function runSession(key: string): Promise<void> {
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
   log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
-  const ghToken = await resolveCredentialValue("GH_TOKEN");
+  const [ghToken, mirrorToken] = await Promise.all([
+    resolveCredentialValue("GH_TOKEN"),
+    resolveCredentialValue("MIRROR_TOKEN"),
+  ]);
   const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, issueBody), {
     cwd: cfg.cwd,
     env: {
       ...process.env,
       PATH: `${path.dirname(process.execPath)}:${process.env.HOME}/.local/bin:/opt/homebrew/bin:${process.env.PATH ?? ""}`,
       ...(ghToken !== "" ? { GH_TOKEN: ghToken } : {}),
+      ...(mirrorToken !== "" ? { MIRROR_TOKEN: mirrorToken } : {}),
     },
     stdio: ["ignore", "pipe", "pipe"],
   });

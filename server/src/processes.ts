@@ -203,13 +203,14 @@ async function checkGhAuth(): Promise<{ ok: boolean; detail: string }> {
 
 export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMap> {
   const m = cfg.mentions;
-  const [claude, slackOk, gh, repoOk, skillOk, mirror] = await Promise.all([
+  const [claude, slackOk, gh, repoOk, skillOk, mirror, mirrorToken] = await Promise.all([
     checkExecutable(m.claudeBin, "claude"),
     slackConfigured(),
     checkGhAuth(),
     checkDirExists(m.cwd),
     m.prReviewSkill.trim() !== "" ? checkFileExists(m.prReviewSkill) : Promise.resolve(true),
     checkExecutable(m.mirrorBin, "mirror"),
+    resolveCredentialValue("MIRROR_TOKEN"),
   ]);
 
   const claudeCheck: PreflightCheck = {
@@ -268,6 +269,16 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
     severity: "error",
     detail: mirror.ok ? mirror.resolved : `No se encontró \`mirror\` (esperado en ${m.mirrorBin})`,
   };
+  const mirrorTokenCheck: PreflightCheck = {
+    id: "mirrorToken",
+    label: "Token de Mirror",
+    ok: mirrorToken !== "",
+    severity: "error",
+    detail:
+      mirrorToken !== ""
+        ? "MIRROR_TOKEN configurado"
+        : "Falta MIRROR_TOKEN (configuralo o copialo desde Mac en Ajustes → Credenciales)",
+  };
 
   const build = (checks: PreflightCheck[]): ProcessPreflight => ({
     ok: checks.every((c) => c.ok || c.severity === "warn"),
@@ -277,7 +288,7 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
   return {
     slack: build([claudeCheck, slackCheckErr, repoCheck]),
     prs: build([claudeCheck, ghCheck, repoCheck, slackCheckWarn, skillCheck]),
-    mirror: build([claudeCheck, mirrorCheck, repoCheck]),
+    mirror: build([claudeCheck, mirrorCheck, mirrorTokenCheck, repoCheck]),
   };
 }
 
