@@ -2,7 +2,17 @@ import type { RemoteHostConfig } from "./config.js";
 import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
 import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
 import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
+import type { NodePowerAction } from "./power.js";
 import type { FleetSession } from "./types.js";
+
+export class RemoteFetchError extends Error {
+  status?: number;
+  constructor(message: string, status?: number) {
+    super(message);
+    this.name = "RemoteFetchError";
+    this.status = status;
+  }
+}
 
 const REMOTE_PREFIX = "remote:";
 
@@ -178,9 +188,9 @@ async function remoteFetchJson<T>(
       /* ignore */
     }
     if (res.status === 401) {
-      throw new Error("Token inválido o faltante (401)");
+      throw new RemoteFetchError("Token inválido o faltante (401)", 401);
     }
-    throw new Error(msg);
+    throw new RemoteFetchError(msg, res.status);
   }
 
   return (await res.json()) as T;
@@ -549,6 +559,47 @@ export async function fetchAllRemoteMetrics(
   const enabled = remotes.filter((r) => r.enabled);
   if (enabled.length === 0) return [];
   return Promise.all(enabled.map((r) => fetchRemoteMetrics(r)));
+}
+
+export interface RemotePowerResult {
+  ok: true;
+  remoteId: string;
+  remoteName: string;
+  action: NodePowerAction;
+  scheduled: boolean;
+  alreadyScheduled?: boolean;
+  hostname?: string;
+}
+
+export async function triggerRemotePowerAction(
+  remote: RemoteHostConfig,
+  action: NodePowerAction
+): Promise<RemotePowerResult> {
+  const res = await remoteFetchJson<{
+    ok?: boolean;
+    action?: NodePowerAction;
+    scheduled?: boolean;
+    alreadyScheduled?: boolean;
+    hostname?: string;
+  }>(
+    remote.url,
+    remote.token,
+    "/api/node/power",
+    {
+      method: "POST",
+      body: JSON.stringify({ action }),
+    },
+    6000
+  );
+  return {
+    ok: true,
+    remoteId: remote.id,
+    remoteName: remote.name,
+    action: res.action ?? action,
+    scheduled: res.scheduled !== false,
+    ...(res.alreadyScheduled ? { alreadyScheduled: true } : {}),
+    ...(res.hostname ? { hostname: res.hostname } : {}),
+  };
 }
 
 export async function testRemoteConnection(

@@ -15,6 +15,7 @@ import {
   proxyRemoteDispatchLaunch,
   sanitizeRemoteId,
   testRemoteConnection,
+  triggerRemotePowerAction,
   validateRemoteUrl,
 } from "./remotes.js";
 
@@ -320,6 +321,12 @@ async function startMockNode(token: string) {
       return;
     }
 
+    if (u.pathname === "/api/node/power" && req.method === "POST") {
+      res.writeHead(202, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, action: "suspend", scheduled: true, hostname: "pop-os" }));
+      return;
+    }
+
     res.writeHead(404);
     res.end(JSON.stringify({ error: "not found" }));
   });
@@ -399,6 +406,15 @@ test("remote federation end-to-end against mock node server", async () => {
       text: "Avanza",
     });
     assert.equal(replied.tmuxSession, "remote:pop-os:ab-agy-agent-board-190000");
+
+    // 5b. Remote power action (suspend)
+    const suspended = await triggerRemotePowerAction(remote, "suspend");
+    assert.equal(suspended.ok, true);
+    assert.equal(suspended.remoteId, "pop-os");
+    assert.equal(suspended.action, "suspend");
+    assert.equal(suspended.scheduled, true);
+    assert.equal(suspended.hostname, "pop-os");
+    assert.ok(mock.requests.some((r) => r.method === "POST" && r.url === "/api/node/power"));
 
     // 6. Disabled remote returns empty without hitting network
     const disabled = await fetchRemoteFleet({ ...remote, enabled: false });

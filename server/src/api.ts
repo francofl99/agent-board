@@ -42,6 +42,11 @@ import {
   type OpenTarget,
 } from "./open.js";
 import {
+  checkNodeSuspendSupport,
+  parseNodePowerAction,
+  scheduleNodePowerAction,
+} from "./power.js";
+import {
   decodeRemoteId,
   fetchAllRemoteFleets,
   fetchAllRemoteMetrics,
@@ -51,8 +56,10 @@ import {
   maskRemote,
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
+  RemoteFetchError,
   sanitizeRemoteId,
   testRemoteConnection,
+  triggerRemotePowerAction,
   validateRemoteUrl,
 } from "./remotes.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
@@ -268,10 +275,74 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (p === "/api/node/power" && req.method === "POST") {
+    if (!NODE_MODE) {
+      json(res, 403, { error: "El control de energía solo está habilitado en modo nodo" });
+      return;
+    }
+    const body = await readBody(req);
+    const action = parseNodePowerAction(body?.action);
+    if (!action) {
+      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend)" });
+      return;
+    }
+    const check = await checkNodeSuspendSupport();
+    if (!check.ok) {
+      json(res, check.status, { error: check.error ?? "No se puede suspender este servidor" });
+      return;
+    }
+    const scheduled = scheduleNodePowerAction(action);
+    json(res, 202, {
+      ok: true,
+      action,
+      scheduled: scheduled.scheduled,
+      ...(scheduled.alreadyScheduled ? { alreadyScheduled: true } : {}),
+      hostname: os.hostname(),
+    });
+    return;
+  }
+
   if (p === "/api/remotes/metrics" && req.method === "GET") {
     const appCfg = await loadAppConfig();
     const remotes = await fetchAllRemoteMetrics(appCfg.remotes);
     json(res, 200, { remotes });
+    return;
+  }
+
+  const remotePowerMatch = p.match(/^\/api\/remotes\/([^/]+)\/power$/);
+  if (remotePowerMatch !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can control remote power" });
+      return;
+    }
+    const remoteId = decodeURIComponent(remotePowerMatch[1]);
+    const body = await readBody(req);
+    const action = parseNodePowerAction(body?.action);
+    if (!action) {
+      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend)" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const remote = appCfg.remotes.find((r) => r.id === remoteId);
+    if (!remote) {
+      json(res, 404, { error: "Servidor remoto no encontrado" });
+      return;
+    }
+    if (!remote.enabled) {
+      json(res, 400, { error: "El servidor remoto está deshabilitado" });
+      return;
+    }
+    try {
+      const result = await triggerRemotePowerAction(remote, action);
+      last = null;
+      json(res, 202, result);
+    } catch (e) {
+      const status =
+        e instanceof RemoteFetchError && e.status && [400, 401, 403, 404, 501].includes(e.status)
+          ? e.status
+          : 502;
+      json(res, status, { error: (e as Error).message });
+    }
     return;
   }
 

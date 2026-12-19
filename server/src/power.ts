@@ -1,0 +1,159 @@
+import { execFile } from "node:child_process";
+
+export type NodePowerAction = "suspend";
+
+export interface ExecOutput {
+  stdout: string;
+  stderr: string;
+}
+
+export type ExecRunner = (
+  file: string,
+  args: string[],
+  timeoutMs: number
+) => Promise<ExecOutput>;
+
+export interface PowerCheckResult {
+  ok: boolean;
+  status: number;
+  error?: string;
+}
+
+export interface SchedulePowerResult {
+  scheduled: boolean;
+  alreadyScheduled: boolean;
+}
+
+const DEFAULT_DELAY_MS = 350;
+const DEDUPE_WINDOW_MS = 5000;
+
+let pendingUntilMs = 0;
+
+function defaultRun(file: string, args: string[], timeoutMs: number): Promise<ExecOutput> {
+  return new Promise((resolve, reject) => {
+    execFile(file, args, { timeout: timeoutMs }, (err, stdout, stderr) => {
+      if (err) {
+        const msg = stderr?.trim() || err.message;
+        reject(new Error(msg));
+        return;
+      }
+      resolve({ stdout: String(stdout ?? ""), stderr: String(stderr ?? "") });
+    });
+  });
+}
+
+export function parseNodePowerAction(raw: unknown): NodePowerAction | null {
+  if (typeof raw !== "string") return null;
+  const clean = raw.trim().toLowerCase();
+  return clean === "suspend" ? "suspend" : null;
+}
+
+export function parseLogindCapability(stdout: string): string | null {
+  const m = stdout.match(/"([^"]+)"/);
+  return m ? m[1].trim().toLowerCase() : null;
+}
+
+export async function checkNodeSuspendSupport(opts?: {
+  platform?: NodeJS.Platform;
+  run?: ExecRunner;
+}): Promise<PowerCheckResult> {
+  const platform = opts?.platform ?? process.platform;
+  const run = opts?.run ?? defaultRun;
+
+  if (platform === "darwin") {
+    return { ok: true, status: 200 };
+  }
+
+  if (platform !== "linux") {
+    return {
+      ok: false,
+      status: 501,
+      error: `Suspensión no soportada en ${platform}`,
+    };
+  }
+
+  try {
+    const out = await run(
+      "busctl",
+      [
+        "call",
+        "org.freedesktop.login1",
+        "/org/freedesktop/login1",
+        "org.freedesktop.login1.Manager",
+        "CanSuspend",
+      ],
+      2500
+    );
+    const cap = parseLogindCapability(out.stdout);
+    if (cap === "yes") return { ok: true, status: 200 };
+    if (cap === "challenge") {
+      return {
+        ok: false,
+        status: 403,
+        error: "Suspender requiere permisos sin contraseña (polkit) en este servidor",
+      };
+    }
+    if (cap === "no" || cap === "na") {
+      return {
+        ok: false,
+        status: 501,
+        error: "Este servidor no soporta suspensión",
+      };
+    }
+  } catch {
+    // Fallback below if busctl isn't available.
+  }
+
+  try {
+    await run("systemctl", ["--version"], 2000);
+    return { ok: true, status: 200 };
+  } catch {
+    return {
+      ok: false,
+      status: 501,
+      error: "No se encontró systemctl en este servidor",
+    };
+  }
+}
+
+export function scheduleNodePowerAction(
+  action: NodePowerAction,
+  opts?: {
+    delayMs?: number;
+    platform?: NodeJS.Platform;
+    run?: ExecRunner;
+    onError?: (err: Error) => void;
+    nowMs?: number;
+  }
+): SchedulePowerResult {
+  const now = opts?.nowMs ?? Date.now();
+  if (now < pendingUntilMs) {
+    return { scheduled: true, alreadyScheduled: true };
+  }
+
+  const delayMs = Math.max(0, opts?.delayMs ?? DEFAULT_DELAY_MS);
+  const platform = opts?.platform ?? process.platform;
+  const run = opts?.run ?? defaultRun;
+  const onError =
+    opts?.onError ?? ((err: Error) => console.error(`[power] ${action} failed: ${err.message}`));
+
+  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + 1000);
+
+  const timer = setTimeout(() => {
+    const cmd: [string, string[]] =
+      platform === "darwin"
+        ? ["pmset", ["sleepnow"]]
+        : ["systemctl", ["suspend", "--no-ask-password"]];
+    void run(cmd[0], cmd[1], 10_000).catch((err) => {
+      pendingUntilMs = 0;
+      onError(err instanceof Error ? err : new Error(String(err)));
+    });
+  }, delayMs);
+  timer.unref?.();
+
+  return { scheduled: true, alreadyScheduled: false };
+}
+
+export function _resetPowerScheduleForTests(): void {
+  pendingUntilMs = 0;
+}
