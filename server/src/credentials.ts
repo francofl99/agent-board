@@ -17,6 +17,7 @@ const run = promisify(execFile);
 export type CredentialKey =
   | "SLACK_USER_TOKEN"
   | "MIRROR_TOKEN"
+  | "GMAIL_OAUTH_JSON"
   | "GH_TOKEN"
   | "NOTION_TOKEN"
   | "SUMMARY_API_KEY";
@@ -24,6 +25,7 @@ export type CredentialKey =
 export const CREDENTIAL_KEYS: readonly CredentialKey[] = [
   "SLACK_USER_TOKEN",
   "MIRROR_TOKEN",
+  "GMAIL_OAUTH_JSON",
   "GH_TOKEN",
   "NOTION_TOKEN",
   "SUMMARY_API_KEY",
@@ -59,6 +61,16 @@ export const CREDENTIAL_CATALOG: Record<CredentialKey, CredentialMeta> = {
     description:
       "Usado por el CLI `mirror` para escanear tareas del sprint y postular candidatas al autopilot (Read & write en work y docs).",
     placeholder: "Token de mirror.picallex.com › Settings › Access tokens",
+    optional: false,
+    testable: true,
+  },
+  GMAIL_OAUTH_JSON: {
+    key: "GMAIL_OAUTH_JSON",
+    label: "Gmail (OAuth solo lectura)",
+    provider: "Gmail",
+    description:
+      "Credencial OAuth (`gmail.readonly`) para leer mails relevantes y alertas de infra en Mac o Noxi sin depender de Claude Desktop.",
+    placeholder: '{"clientId":"…","clientSecret":"…","refreshToken":"…"}',
     optional: false,
     testable: true,
   },
@@ -152,6 +164,19 @@ function cliEnv(extra?: Record<string, string>): NodeJS.ProcessEnv {
 export function maskSecret(raw: string): string {
   const v = raw.trim();
   if (v === "") return "";
+  if (v.startsWith("{")) {
+    try {
+      const parsed = JSON.parse(v) as { accountEmail?: unknown; refreshToken?: unknown };
+      if (typeof parsed.accountEmail === "string" && parsed.accountEmail.trim() !== "") {
+        return parsed.accountEmail.trim();
+      }
+      if (typeof parsed.refreshToken === "string" && parsed.refreshToken.trim() !== "") {
+        return `oauth:••••${parsed.refreshToken.trim().slice(-4)}`;
+      }
+    } catch {
+      /* fall through */
+    }
+  }
   if (v.length <= 10) return "••••••••";
   const prefix = v.slice(0, Math.min(5, v.indexOf("-") > 0 && v.indexOf("-") <= 6 ? v.indexOf("-") + 1 : 4));
   const suffix = v.slice(-4);
@@ -413,6 +438,48 @@ export async function testLocalCredential(key: CredentialKey): Promise<Credentia
       return { ok: true, detail: `Válido · ${base}${count > 0 ? ` (${count} tools)` : ""}` };
     } catch (e) {
       return { ok: false, detail: `Error conectando con Mirror: ${(e as Error).message}` };
+    }
+  }
+
+  if (key === "GMAIL_OAUTH_JSON") {
+    const raw = await resolveCredentialValue("GMAIL_OAUTH_JSON");
+    if (raw === "") return { ok: false, detail: "Sin credencial de Gmail configurada." };
+    let parsed: { clientId?: string; clientSecret?: string; refreshToken?: string };
+    try {
+      parsed = JSON.parse(raw) as { clientId?: string; clientSecret?: string; refreshToken?: string };
+    } catch {
+      return { ok: false, detail: "JSON de OAuth inválido." };
+    }
+    if (!parsed.clientId || !parsed.refreshToken) {
+      return { ok: false, detail: "Faltan clientId o refreshToken en GMAIL_OAUTH_JSON." };
+    }
+    try {
+      const tokenRes = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "content-type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams({
+          client_id: parsed.clientId,
+          ...(parsed.clientSecret ? { client_secret: parsed.clientSecret } : {}),
+          refresh_token: parsed.refreshToken,
+          grant_type: "refresh_token",
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      const tokenBody = (await tokenRes.json()) as { access_token?: string; error?: string; error_description?: string };
+      if (!tokenRes.ok || !tokenBody.access_token) {
+        return { ok: false, detail: `Google OAuth: ${tokenBody.error_description ?? tokenBody.error ?? `HTTP ${tokenRes.status}`}` };
+      }
+      const profRes = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/profile", {
+        headers: { authorization: `Bearer ${tokenBody.access_token}` },
+        signal: AbortSignal.timeout(8000),
+      });
+      const prof = (await profRes.json()) as { emailAddress?: string; error?: { message?: string } };
+      if (!profRes.ok) {
+        return { ok: false, detail: `Gmail API: ${prof.error?.message ?? `HTTP ${profRes.status}`}` };
+      }
+      return { ok: true, detail: `Válido · ${prof.emailAddress ?? "Gmail conectado"} (solo lectura)` };
+    } catch (e) {
+      return { ok: false, detail: `Error conectando con Gmail: ${(e as Error).message}` };
     }
   }
 

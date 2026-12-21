@@ -45,7 +45,7 @@ type SubTab = "config" | "activity";
 type ThreadFilter = "all" | MentionThreadStatus;
 
 interface ProcessDraft {
-  intervalVal: string; // seconds for slack/prs, minutes for mirror
+  intervalVal: string; // minutes for mirror/mail, seconds for slack/prs/notes
   fromHour: string;
   toHour: string;
   days: number[];
@@ -61,9 +61,15 @@ interface ProcessDraft {
   extraInstructions: string;
   prRepoOwner: string;
   prMaxLinksPerMessage: string;
+  prReviewRequestedEnabled: boolean;
+  prMaxReviewsPerTick: string;
   prReviewSkill: string;
   issueQuery: string;
   mirrorBin: string;
+  mirrorUpdatesEnabled: boolean;
+  mirrorDueWindowDays: string;
+  mailLookbackDays: string;
+  mailIgnoredSenders: string[];
 }
 
 interface FieldErrors {
@@ -76,7 +82,12 @@ interface FieldErrors {
   maxDailyUsd?: string;
   sessionTimeoutMin?: string;
   prMaxLinksPerMessage?: string;
+  prMaxReviewsPerTick?: string;
+  mirrorDueWindowDays?: string;
+  mailLookbackDays?: string;
 }
+
+const usesMinutes = (id: ManagedProcessId) => id === "mirror" || id === "mail";
 
 const NO_AUTOFILL = {
   autoComplete: "off",
@@ -173,7 +184,7 @@ function draftFromProcess(p: HubProcessView): ProcessDraft {
   const c = p.config;
   const s = p.schedule;
   return {
-    intervalVal: p.id === "mirror" ? String(Math.max(1, Math.round(s.intervalSec / 60))) : String(s.intervalSec),
+    intervalVal: usesMinutes(p.id) ? String(Math.max(1, Math.round(s.intervalSec / 60))) : String(s.intervalSec),
     fromHour: String(s.fromHour),
     toHour: String(s.toHour),
     days: [...s.days],
@@ -189,9 +200,15 @@ function draftFromProcess(p: HubProcessView): ProcessDraft {
     extraInstructions: c.extraInstructions,
     prRepoOwner: c.prRepoOwner,
     prMaxLinksPerMessage: String(c.prMaxLinksPerMessage),
+    prReviewRequestedEnabled: c.prReviewRequestedEnabled !== false,
+    prMaxReviewsPerTick: String(c.prMaxReviewsPerTick ?? 3),
     prReviewSkill: c.prReviewSkill,
     issueQuery: c.issueQuery,
     mirrorBin: c.mirrorBin,
+    mirrorUpdatesEnabled: c.mirrorUpdatesEnabled !== false,
+    mirrorDueWindowDays: String(c.mirrorDueWindowDays ?? 14),
+    mailLookbackDays: String(c.mailLookbackDays ?? 3),
+    mailIgnoredSenders: [...(c.mailIgnoredSenders ?? [])],
   };
 }
 
@@ -205,8 +222,10 @@ function validateProcessDraft(
 } {
   const errors: FieldErrors = {};
   const intervalNum = parseNumeric(d.intervalVal);
-  if (id === "mirror") {
+  if (usesMinutes(id)) {
     if (!Number.isFinite(intervalNum) || intervalNum < 1) errors.intervalVal = "Mínimo 1 min";
+  } else if (id === "notes") {
+    if (!Number.isFinite(intervalNum) || intervalNum < 30) errors.intervalVal = "Mínimo 30 seg";
   } else {
     if (!Number.isFinite(intervalNum) || intervalNum < 15) errors.intervalVal = "Mínimo 15 seg";
   }
@@ -236,13 +255,25 @@ function validateProcessDraft(
   if (!Number.isFinite(sessionTimeoutMin) || sessionTimeoutMin < 1) errors.sessionTimeoutMin = "Mínimo 1 min";
 
   const prMaxLinks = parseNumeric(d.prMaxLinksPerMessage);
-  if (id === "prs" && (!Number.isFinite(prMaxLinks) || prMaxLinks < 1)) {
-    errors.prMaxLinksPerMessage = "Mínimo 1";
+  const prMaxReviews = parseNumeric(d.prMaxReviewsPerTick);
+  if (id === "prs") {
+    if (!Number.isFinite(prMaxLinks) || prMaxLinks < 1) errors.prMaxLinksPerMessage = "Mínimo 1";
+    if (!Number.isFinite(prMaxReviews) || prMaxReviews < 1 || prMaxReviews > 20) {
+      errors.prMaxReviewsPerTick = "Entre 1 y 20";
+    }
+  }
+  const mirrorDueDays = parseNumeric(d.mirrorDueWindowDays);
+  if (id === "mirror" && (!Number.isFinite(mirrorDueDays) || mirrorDueDays < 1 || mirrorDueDays > 90)) {
+    errors.mirrorDueWindowDays = "1 a 90 días";
+  }
+  const mailLookback = parseNumeric(d.mailLookbackDays);
+  if (id === "mail" && (!Number.isFinite(mailLookback) || mailLookback < 1 || mailLookback > 14)) {
+    errors.mailLookbackDays = "1 a 14 días";
   }
 
   if (Object.keys(errors).length > 0) return { errors, schedule: null, mentions: null };
 
-  const intervalSec = id === "mirror" ? Math.round(intervalNum) * 60 : Math.round(intervalNum);
+  const intervalSec = usesMinutes(id) ? Math.round(intervalNum) * 60 : Math.round(intervalNum);
   const mentions: Partial<MentionsConfig> = {
     maxConcurrent: Math.round(maxConcurrent),
     maxBudgetUsd: roundUsd(maxBudgetUsd),
@@ -262,6 +293,8 @@ function validateProcessDraft(
       ? {
           prRepoOwner: d.prRepoOwner.trim(),
           prMaxLinksPerMessage: Math.round(prMaxLinks),
+          prReviewRequestedEnabled: d.prReviewRequestedEnabled,
+          prMaxReviewsPerTick: Math.round(prMaxReviews),
           prReviewSkill: d.prReviewSkill.trim(),
         }
       : {}),
@@ -269,6 +302,14 @@ function validateProcessDraft(
       ? {
           issueQuery: d.issueQuery.trim(),
           mirrorBin: d.mirrorBin.trim(),
+          mirrorUpdatesEnabled: d.mirrorUpdatesEnabled,
+          mirrorDueWindowDays: Math.round(mirrorDueDays),
+        }
+      : {}),
+    ...(id === "mail"
+      ? {
+          mailLookbackDays: Math.round(mailLookback),
+          mailIgnoredSenders: d.mailIgnoredSenders,
         }
       : {}),
   };
@@ -289,9 +330,11 @@ function isProcessDraftDirty(
   p: HubProcessView,
   d: ProcessDraft,
   pendingChannels: string,
-  pendingUsers: string
+  pendingUsers: string,
+  pendingSenders: string
 ): boolean {
   if (p.id === "slack" && (pendingChannels.trim() !== "" || pendingUsers.trim() !== "")) return true;
+  if (p.id === "mail" && pendingSenders.trim() !== "") return true;
   const base = draftFromProcess(p);
   const numDiff = (a: string, b: string, usd = false) => {
     const na = parseNumeric(a);
@@ -317,10 +360,18 @@ function isProcessDraftDirty(
         !sameStringList(d.ignoredUsers, base.ignoredUsers))) ||
     (p.id === "prs" &&
       (d.prRepoOwner.trim() !== base.prRepoOwner.trim() ||
+        d.prReviewRequestedEnabled !== base.prReviewRequestedEnabled ||
+        numDiff(d.prMaxReviewsPerTick, base.prMaxReviewsPerTick) ||
         numDiff(d.prMaxLinksPerMessage, base.prMaxLinksPerMessage) ||
         d.prReviewSkill.trim() !== base.prReviewSkill.trim())) ||
     (p.id === "mirror" &&
-      (d.issueQuery.trim() !== base.issueQuery.trim() || d.mirrorBin.trim() !== base.mirrorBin.trim()))
+      (d.issueQuery.trim() !== base.issueQuery.trim() ||
+        d.mirrorBin.trim() !== base.mirrorBin.trim() ||
+        d.mirrorUpdatesEnabled !== base.mirrorUpdatesEnabled ||
+        numDiff(d.mirrorDueWindowDays, base.mirrorDueWindowDays))) ||
+    (p.id === "mail" &&
+      (numDiff(d.mailLookbackDays, base.mailLookbackDays) ||
+        !sameStringList(d.mailIgnoredSenders, base.mailIgnoredSenders)))
   );
 }
 
@@ -476,6 +527,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
   const [draft, setDraft] = useState<ProcessDraft | null>(null);
   const [pendingChannels, setPendingChannels] = useState("");
   const [pendingUsers, setPendingUsers] = useState("");
+  const [pendingSenders, setPendingSenders] = useState("");
 
   const [error, setError] = useState("");
   const [feedback, setFeedback] = useState("");
@@ -543,6 +595,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
     setSelectedId(id);
     setPendingChannels("");
     setPendingUsers("");
+    setPendingSenders("");
     setSwitchBlocked(null);
     setLog(null);
     setOpenRun(null);
@@ -553,8 +606,8 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
 
   const dirty = useMemo(() => {
     if (!selected || !draft) return false;
-    return isProcessDraftDirty(selected, draft, pendingChannels, pendingUsers);
-  }, [selected, draft, pendingChannels, pendingUsers]);
+    return isProcessDraftDirty(selected, draft, pendingChannels, pendingUsers, pendingSenders);
+  }, [selected, draft, pendingChannels, pendingUsers, pendingSenders]);
 
   dirtyRef.current = dirty;
 
@@ -572,10 +625,12 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
         ...draft,
         ignoredChannels: mergeTags(draft.ignoredChannels, pendingChannels),
         ignoredUsers: mergeTags(draft.ignoredUsers, pendingUsers),
+        mailIgnoredSenders: mergeTags(draft.mailIgnoredSenders, pendingSenders),
       };
       setDraft(nextDraft);
       setPendingChannels("");
       setPendingUsers("");
+      setPendingSenders("");
 
       const check = validateProcessDraft(selected.id, nextDraft);
       if (!check.schedule || !check.mentions) {
@@ -600,7 +655,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
         setSaving(false);
       }
     },
-    [selected, draft, saving, pendingChannels, pendingUsers, flashFeedback, load]
+    [selected, draft, saving, pendingChannels, pendingUsers, pendingSenders, flashFeedback, load]
   );
 
   useEffect(() => {
@@ -742,7 +797,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
     Number.isFinite(parsedTo) &&
     parsedFrom < parsedTo &&
     draft.days.length > 0
-      ? `Corre cada ${selected.id === "mirror" ? `${Math.round(parsedInterval)} min` : `${Math.round(parsedInterval)}s`} · ${formatDays(draft.days)} de ${formatHour(Math.round(parsedFrom))} a ${formatHour(Math.round(parsedTo))}`
+      ? `Corre cada ${usesMinutes(selected.id) ? `${Math.round(parsedInterval)} min` : `${Math.round(parsedInterval)}s`} · ${formatDays(draft.days)} de ${formatHour(Math.round(parsedFrom))} a ${formatHour(Math.round(parsedTo))}`
       : "";
 
   return (
@@ -1110,10 +1165,16 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
               <MetricInput
                 id="proc-interval"
                 label="Revisar cada"
-                hint={selected.id === "mirror" ? "Mínimo 1 minuto." : "Mínimo 15 segundos."}
+                hint={
+                  usesMinutes(selected.id)
+                    ? "Mínimo 1 minuto."
+                    : selected.id === "notes"
+                      ? "Mínimo 30 segundos."
+                      : "Mínimo 15 segundos."
+                }
                 value={draft.intervalVal}
                 onChange={(v) => patchDraft("intervalVal", v)}
-                suffix={selected.id === "mirror" ? "min" : "seg"}
+                suffix={usesMinutes(selected.id) ? "min" : "seg"}
                 error={validation.errors.intervalVal}
               />
               <MetricInput
@@ -1187,7 +1248,11 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                   ? "Filtros de Slack e indicaciones"
                   : selected.id === "prs"
                     ? "Opciones de PRs y Reviews"
-                    : "Opciones de Mirror y Sprint"}
+                    : selected.id === "mirror"
+                      ? "Opciones de Mirror (Sprint y Novedades)"
+                      : selected.id === "mail"
+                        ? "Opciones de Gmail y Alertas"
+                        : "Opciones de Notas (⌘⇧A)"}
               </h3>
               <p>Parámetros específicos de este proceso en {selected.hostName}.</p>
             </div>
@@ -1242,7 +1307,29 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
 
             {selected.id === "prs" && (
               <>
-                <div className="mn-grid2">
+                <div className="mn-toggle-row compact">
+                  <div className="mn-toggle-copy">
+                    <label htmlFor="proc-pr-requested" className="mn-toggle-title">
+                      Buscar PRs con review pedida en GitHub
+                    </label>
+                    <span className="mn-fhint">
+                      Usa <span className="mono">review-requested=@me</span> y solo trae PRs listos (no draft, CI verde y mergeable).
+                    </span>
+                  </div>
+                  <button
+                    id="proc-pr-requested"
+                    type="button"
+                    role="switch"
+                    aria-checked={draft.prReviewRequestedEnabled}
+                    aria-label="Buscar PRs con review pedida en GitHub"
+                    className={`mn-switch${draft.prReviewRequestedEnabled ? " on" : ""}`}
+                    onClick={() => patchDraft("prReviewRequestedEnabled", !draft.prReviewRequestedEnabled)}
+                  >
+                    <span className="mn-switch-thumb" />
+                  </button>
+                </div>
+                <div className="mn-divider" />
+                <div className="mn-grid3">
                   <MetricInput
                     id="proc-pr-owner"
                     label="Owner de GitHub"
@@ -1252,9 +1339,18 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                     textMode
                   />
                   <MetricInput
+                    id="proc-pr-maxreviews"
+                    label="Máx. reviews por corrida"
+                    hint="Prioriza los PRs listos más viejos (1–20)."
+                    value={draft.prMaxReviewsPerTick}
+                    onChange={(v) => patchDraft("prMaxReviewsPerTick", v)}
+                    suffix="PRs"
+                    error={validation.errors.prMaxReviewsPerTick}
+                  />
+                  <MetricInput
                     id="proc-pr-maxlinks"
                     label="Máx. PRs por DM"
-                    hint="Más links que esto en un mensaje se ignora como digest."
+                    hint="Más links que esto se ignora como digest."
                     value={draft.prMaxLinksPerMessage}
                     onChange={(v) => patchDraft("prMaxLinksPerMessage", v)}
                     suffix="PRs"
@@ -1274,9 +1370,31 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
 
             {selected.id === "mirror" && (
               <>
+                <div className="mn-toggle-row compact">
+                  <div className="mn-toggle-copy">
+                    <label htmlFor="proc-mirror-updates" className="mn-toggle-title">
+                      Incluir novedades y vencimientos
+                    </label>
+                    <span className="mn-fhint">
+                      Escanea menciones, comentarios, asignaciones, cambios de estado y tareas próximas a vencer.
+                    </span>
+                  </div>
+                  <button
+                    id="proc-mirror-updates"
+                    type="button"
+                    role="switch"
+                    aria-checked={draft.mirrorUpdatesEnabled}
+                    aria-label="Incluir novedades y vencimientos"
+                    className={`mn-switch${draft.mirrorUpdatesEnabled ? " on" : ""}`}
+                    onClick={() => patchDraft("mirrorUpdatesEnabled", !draft.mirrorUpdatesEnabled)}
+                  >
+                    <span className="mn-switch-thumb" />
+                  </button>
+                </div>
+                <div className="mn-divider" />
                 <div className="mn-f">
                   <label htmlFor="proc-issue-query" className="mn-flabel">
-                    Query LQL del sprint
+                    Query LQL del sprint (Autopilot)
                   </label>
                   <textarea
                     id="proc-issue-query"
@@ -1287,12 +1405,49 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                     {...NO_AUTOFILL}
                   />
                 </div>
-                <MetricInput
-                  id="proc-mirror-bin"
-                  label={`Binario mirror (en ${selected.hostName})`}
-                  value={draft.mirrorBin}
-                  onChange={(v) => patchDraft("mirrorBin", v)}
-                  textMode
+                <div className="mn-grid2">
+                  <MetricInput
+                    id="proc-mirror-bin"
+                    label={`Binario mirror (en ${selected.hostName})`}
+                    value={draft.mirrorBin}
+                    onChange={(v) => patchDraft("mirrorBin", v)}
+                    textMode
+                  />
+                  <MetricInput
+                    id="proc-mirror-due"
+                    label="Ventana de vencimientos"
+                    hint="Avisar tareas que vencen en los próximos N días."
+                    value={draft.mirrorDueWindowDays}
+                    onChange={(v) => patchDraft("mirrorDueWindowDays", v)}
+                    suffix="días"
+                    error={validation.errors.mirrorDueWindowDays}
+                  />
+                </div>
+              </>
+            )}
+
+            {selected.id === "mail" && (
+              <>
+                <div className="mn-grid2">
+                  <MetricInput
+                    id="proc-mail-lookback"
+                    label="Ventana de búsqueda"
+                    hint="Cuántos días hacia atrás revisar en Gmail (1–14)."
+                    value={draft.mailLookbackDays}
+                    onChange={(v) => patchDraft("mailLookbackDays", v)}
+                    suffix="días"
+                    error={validation.errors.mailLookbackDays}
+                  />
+                </div>
+                <TagListEditor
+                  id="proc-mail-ignored"
+                  label="Remitentes o dominios ignorados"
+                  hint="Emails o dominios adicionales a descartar (GitHub, Mirror, Jira, Slack y newsletters ya se filtran solos)."
+                  placeholder="Ej: noreply@ejemplo.com, banco.com"
+                  items={draft.mailIgnoredSenders}
+                  pending={pendingSenders}
+                  onPendingChange={setPendingSenders}
+                  onChange={(next) => patchDraft("mailIgnoredSenders", next)}
                 />
               </>
             )}
@@ -1398,6 +1553,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                     setDraft(draftFromProcess(selected));
                     setPendingChannels("");
                     setPendingUsers("");
+                    setPendingSenders("");
                     setError("");
                   }}
                   disabled={saving}

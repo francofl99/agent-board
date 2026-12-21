@@ -14,6 +14,7 @@ import {
   type RemoteHostConfig,
 } from "./config.js";
 import { onCredentialChanged, resolveCredentialValue } from "./credentials.js";
+import { gmailConfigured } from "./gmail.js";
 import { loadReport } from "./inbox.js";
 import {
   exportProcessState,
@@ -97,19 +98,33 @@ export const PROCESS_DESCRIPTORS: Record<ManagedProcessId, ProcessMetaDescriptor
     name: "PRs y Reviews",
     shortName: "PRs",
     description:
-      "Revisa con tu checklist cada PR enviado por DM, actualiza gates de CI/mergeabilidad en GitHub y limpia PRs ya mergeados o aprobados.",
+      "Revisa con tu checklist PRs pedidos en GitHub (solo listos: no draft, CI verde, mergeable) y PRs pasados por DM, actualizando gates y limpiando resueltos.",
   },
   mirror: {
     id: "mirror",
-    name: "Autopilot · Mirror",
+    name: "Mirror · Sprint y Novedades",
     shortName: "Mirror",
     description:
-      "Escanea tareas sin iniciar del sprint activo en Mirror, evalúa candidatas para el autopilot y sigue su estado una vez lanzadas.",
+      "Evalúa candidatas del sprint para el autopilot y detecta novedades (menciones, comentarios, asignaciones y vencimientos próximos).",
+  },
+  mail: {
+    id: "mail",
+    name: "Mail y Alertas (Gmail)",
+    shortName: "Mail",
+    description:
+      "Filtra correos relevantes de personas, Docs compartidos y alertas de infra vía Gmail API solo lectura, resumiendo y proponiendo respuestas.",
+  },
+  notes: {
+    id: "notes",
+    name: "Notas propias (⌘⇧A)",
+    shortName: "Notas",
+    description:
+      "Enriquece tus notas abiertas con contexto del link (Slack, PR, Mirror o mail), sugiere próximos pasos y detecta cuando ya se resolvieron.",
   },
 };
 
 export function isManagedProcessId(raw: string): raw is ManagedProcessId {
-  return raw === "slack" || raw === "prs" || raw === "mirror";
+  return raw === "slack" || raw === "prs" || raw === "mirror" || raw === "mail" || raw === "notes";
 }
 
 export function localHostDisplayName(): string {
@@ -203,7 +218,7 @@ async function checkGhAuth(): Promise<{ ok: boolean; detail: string }> {
 
 export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMap> {
   const m = cfg.mentions;
-  const [claude, slackOk, gh, repoOk, skillOk, mirror, mirrorToken] = await Promise.all([
+  const [claude, slackOk, gh, repoOk, skillOk, mirror, mirrorToken, gmailOk] = await Promise.all([
     checkExecutable(m.claudeBin, "claude"),
     slackConfigured(),
     checkGhAuth(),
@@ -211,6 +226,7 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
     m.prReviewSkill.trim() !== "" ? checkFileExists(m.prReviewSkill) : Promise.resolve(true),
     checkExecutable(m.mirrorBin, "mirror"),
     resolveCredentialValue("MIRROR_TOKEN"),
+    gmailConfigured(),
   ]);
 
   const claudeCheck: PreflightCheck = {
@@ -279,6 +295,19 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
         ? "MIRROR_TOKEN configurado"
         : "Falta MIRROR_TOKEN (configuralo o copialo desde Mac en Ajustes → Credenciales)",
   };
+  const gmailCheck: PreflightCheck = {
+    id: "gmailAuth",
+    label: "Gmail OAuth (solo lectura)",
+    ok: gmailOk,
+    severity: "error",
+    detail: gmailOk
+      ? "GMAIL_OAUTH_JSON configurado"
+      : "Falta GMAIL_OAUTH_JSON (conectalo o copialo desde Mac en Ajustes → Credenciales)",
+  };
+  const ghWarnCheck: PreflightCheck = {
+    ...ghCheck,
+    severity: "warn",
+  };
 
   const build = (checks: PreflightCheck[]): ProcessPreflight => ({
     ok: checks.every((c) => c.ok || c.severity === "warn"),
@@ -289,16 +318,20 @@ export async function runLocalPreflight(cfg: AppConfig): Promise<HostPreflightMa
     slack: build([claudeCheck, slackCheckErr, repoCheck]),
     prs: build([claudeCheck, ghCheck, repoCheck, slackCheckWarn, skillCheck]),
     mirror: build([claudeCheck, mirrorCheck, mirrorTokenCheck, repoCheck]),
+    mail: build([claudeCheck, gmailCheck, repoCheck]),
+    notes: build([claudeCheck, repoCheck, slackCheckWarn, ghWarnCheck]),
   };
 }
 
 export async function getLocalProcessesPayload(): Promise<NodeProcessesPayload> {
   const cfg = await loadAppConfig();
-  const [preflight, slack, prs, mirror] = await Promise.all([
+  const [preflight, slack, prs, mirror, mail, notes] = await Promise.all([
     runLocalPreflight(cfg),
     localProcessStatus("slack"),
     localProcessStatus("prs"),
     localProcessStatus("mirror"),
+    localProcessStatus("mail"),
+    localProcessStatus("notes"),
   ]);
   const { liveCount } = runningProcessesSummary();
   return {
@@ -308,18 +341,20 @@ export async function getLocalProcessesPayload(): Promise<NodeProcessesPayload> 
     hostSpentToday: slack.hostSpentToday,
     runningTotal: liveCount,
     preflight,
-    processes: { slack, prs, mirror },
+    processes: { slack, prs, mirror, mail, notes },
   };
 }
 
 export async function getLocalProcessSummary(): Promise<NodeProcessSummary> {
-  const [cfg, slack, prs, mirror] = await Promise.all([
+  const [cfg, slack, prs, mirror, mail, notes] = await Promise.all([
     loadAppConfig(),
     localProcessStatus("slack"),
     localProcessStatus("prs"),
     localProcessStatus("mirror"),
+    localProcessStatus("mail"),
+    localProcessStatus("notes"),
   ]);
-  const statuses: Record<ManagedProcessId, LocalProcessStatus> = { slack, prs, mirror };
+  const statuses: Record<ManagedProcessId, LocalProcessStatus> = { slack, prs, mirror, mail, notes };
   return {
     enabledIds: MANAGED_PROCESS_IDS.filter((id) => cfg.processes.schedules[id].enabled),
     runningIds: MANAGED_PROCESS_IDS.filter((id) => statuses[id].running > 0 || statuses[id].ticking),
@@ -365,7 +400,14 @@ const PORTABLE_MENTIONS_KEYS: (keyof MentionsConfig)[] = [
   "prRepoOwner",
   "prApproveAuthors",
   "prMaxLinksPerMessage",
+  "prReviewRequestedEnabled",
+  "prMaxReviewsPerTick",
   "issueQuery",
+  "mirrorUserId",
+  "mirrorUpdatesEnabled",
+  "mirrorDueWindowDays",
+  "mailLookbackDays",
+  "mailIgnoredSenders",
 ];
 
 export function extractPortableMentionsConfig(cfg: MentionsConfig): Partial<MentionsConfig> {

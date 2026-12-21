@@ -266,6 +266,12 @@ export const copyCredential = (key: CredentialKey, fromHostId: string, toHostIds
     method: "POST",
     body: JSON.stringify({ key, fromHostId, toHostIds }),
   });
+
+export const startGmailAuth = (open = true) =>
+  req<{ url: string; redirectUri: string }>("/api/gmail/auth-url", {
+    method: "POST",
+    body: JSON.stringify({ open }),
+  });
 export const approvePrFromInbox = (itemId: string, text: string) =>
   req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
     method: "POST",

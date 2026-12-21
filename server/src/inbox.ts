@@ -148,17 +148,30 @@ const PROCESS_SOURCE_LABEL: Record<ManagedProcessId, string> = {
   slack: "Slack",
   prs: "PRs",
   mirror: "Mirror",
+  mail: "Mail",
+  notes: "Notas",
 };
 
-// Track the last inbox.json snapshot pushed as watchRefs to each remote host so we don't spam POSTs.
+// Track the last inbox.json / notes snapshot pushed as watchRefs to each remote host so we don't spam POSTs.
 const lastPushedWatchKey = new Map<string, string>();
 
 function syncWatchRefsToRemote(
   remote: RemoteHostConfig,
   procId: ManagedProcessId,
-  report: InboxReport
+  report: InboxReport,
+  notes: Note[]
 ): void {
-  if (procId !== "slack" && procId !== "prs") return;
+  if (procId !== "slack" && procId !== "prs" && procId !== "notes") return;
+  if (procId === "notes") {
+    const open = notes.filter((n) => n.status === "open");
+    const sig = `${remote.id}:notes:${open.map((n) => `${n.id}:${n.text}:${n.url}:${n.remindAt}`).join("|")}`;
+    if (lastPushedWatchKey.get(`${remote.id}:notes`) === sig) return;
+    lastPushedWatchKey.set(`${remote.id}:notes`, sig);
+    void pushRemoteWatchRefs(remote, { notes: open }).catch(() => {
+      lastPushedWatchKey.delete(`${remote.id}:notes`);
+    });
+    return;
+  }
   const sig = `${remote.id}:${procId}:${report.generatedAt ?? ""}:${report.items.length}`;
   if (lastPushedWatchKey.get(`${remote.id}:${procId}`) === sig) return;
   lastPushedWatchKey.set(`${remote.id}:${procId}`, sig);
@@ -190,7 +203,8 @@ async function fetchProcessSlice(
   procId: ManagedProcessId,
   hostId: string,
   remotes: RemoteHostConfig[],
-  report: InboxReport
+  report: InboxReport,
+  notes: Note[]
 ): Promise<{
   data: ProcessInboxData | null;
   hostId?: string;
@@ -211,7 +225,7 @@ async function fetchProcessSlice(
       },
     };
   }
-  syncWatchRefsToRemote(remote, procId, report);
+  syncWatchRefsToRemote(remote, procId, report, notes);
   try {
     const data = await fetchRemoteProcessInboxData(remote, procId);
     return { data, hostId: remote.id, hostName: remote.name };
@@ -227,10 +241,10 @@ async function fetchProcessSlice(
 }
 
 async function loadFederated(): Promise<FederatedInboxData> {
-  const [cfg, report] = await Promise.all([loadAppConfig(), loadReport()]);
+  const [cfg, report, notes] = await Promise.all([loadAppConfig(), loadReport(), loadNotes()]);
   const slices = await Promise.all(
     MANAGED_PROCESS_IDS.map((id) =>
-      fetchProcessSlice(id, cfg.processes.hosts[id] || "local", cfg.remotes, report)
+      fetchProcessSlice(id, cfg.processes.hosts[id] || "local", cfg.remotes, report, notes)
     )
   );
 
@@ -268,8 +282,9 @@ async function loadFederated(): Promise<FederatedInboxData> {
   const settledPr = (i: InboxItem) => i.source === "pr" && isPrHandled(i.url, i.fingerprint, resolvedPrs);
   const rest = report.items.filter(
     (i) =>
-      i.id.startsWith("note:") ||
-      (!ids.has(i.id) &&
+      (i.id.startsWith("note:") && !ids.has(i.id)) ||
+      (!i.id.startsWith("note:") &&
+        !ids.has(i.id) &&
         !covered.has(threadOf(i)) &&
         !answered(i) &&
         !settledPr(i) &&

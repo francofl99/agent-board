@@ -76,7 +76,13 @@ test("loadAppConfig migrates legacy mentions config into per-process schedules",
     })
   );
   const cfg = await loadAppConfig();
-  assert.deepEqual(cfg.processes.hosts, { slack: "local", prs: "local", mirror: "local" });
+  assert.deepEqual(cfg.processes.hosts, {
+    slack: "local",
+    prs: "local",
+    mirror: "local",
+    mail: "local",
+    notes: "local",
+  });
   assert.equal(cfg.processes.schedules.slack.enabled, true);
   assert.equal(cfg.processes.schedules.slack.intervalSec, 45);
   assert.deepEqual(cfg.processes.schedules.slack.days, [0, 1, 2, 3, 4, 5, 6]);
@@ -129,7 +135,7 @@ test("host switching, preflight gating, suspend summary, and federated inbox aga
     if (url === "/api/node/processes" && req.method === "GET") {
       const m = defaultMentionsConfig();
       const baseSched = { enabled: false, intervalSec: 60, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] };
-      const procStatus = (id: "slack" | "prs" | "mirror", enabled = false) => ({
+      const procStatus = (id: "slack" | "prs" | "mirror" | "mail" | "notes", enabled = false) => ({
         id,
         schedule: { ...baseSched, enabled },
         paused: !enabled,
@@ -166,11 +172,15 @@ test("host switching, preflight gating, suspend summary, and federated inbox aga
             ],
           },
           mirror: { ok: false, checks: [{ id: "mirror", label: "Mirror CLI", ok: false, severity: "error", detail: "falta" }] },
+          mail: { ok: false, checks: [{ id: "gmailAuth", label: "Gmail OAuth", ok: false, severity: "error", detail: "falta" }] },
+          notes: { ok: true, checks: [{ id: "claude", label: "Claude CLI", ok: true, severity: "error", detail: "ok" }] },
         },
         processes: {
           slack: procStatus("slack", false),
           prs: procStatus("prs", prsEnabled),
           mirror: procStatus("mirror", false),
+          mail: procStatus("mail", false),
+          notes: procStatus("notes", false),
         },
       });
       return;
@@ -248,11 +258,13 @@ test("host switching, preflight gating, suspend summary, and federated inbox aga
         },
       ],
       processes: {
-        hosts: { slack: "local", prs: "local", mirror: "local" },
+        hosts: { slack: "local", prs: "local", mirror: "local", mail: "local", notes: "local" },
         schedules: {
           slack: { enabled: false, intervalSec: 60, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] },
           prs: { enabled: true, intervalSec: 60, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] },
           mirror: { enabled: false, intervalSec: 1800, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] },
+          mail: { enabled: false, intervalSec: 900, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] },
+          notes: { enabled: false, intervalSec: 300, fromHour: 9, toHour: 19, days: [1, 2, 3, 4, 5] },
         },
       },
     });
