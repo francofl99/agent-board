@@ -521,12 +521,12 @@ export function mailPrompt(meta: MailThreadMeta, digest: string, cfg: MentionsCo
     ">>>",
     "",
     "Devolvé el resultado con el schema pedido:",
-    "- relevant: false si al leer el cuerpo resulta ser spam, marketing, recibo personal, newsletter o aviso automático sin acción ni alerta real de infra. true si una persona espera algo de Franco, es una invitación, comentario en Doc, mail de cliente/proveedor o alerta de infra.",
+    "- relevant: false si Franco NO tiene que intervenir ni prestar atención (spam, marketing, recibo personal, newsletter, aviso automático/informativo, copia CC sin pedido para él, o alarma ya resuelta en OK). true solo si una persona espera acción/respuesta de Franco, es una invitación que requiere decisión, comentario en Doc dirigido a él, o alerta activa de infra.",
     "- isAlert: true si es una alerta de infraestructura (AWS, Twilio, monitoreo, etc.).",
     "- title: asunto claro en menos de 80 caracteres, nombrando persona o servicio.",
-    "- priority: red si es alerta activa (ALARM / Action Required) o bloqueante hoy; orange si espera respuesta hoy; green si puede esperar; info si es solo informativo o alarma ya en OK.",
+    "- priority: red si es alerta activa (ALARM / Action Required) o bloqueante hoy; orange si espera respuesta hoy; green si puede esperar; info si relevant es false.",
     "- summary: qué pide o qué pasó, en markdown corto (un tema por línea con '- ', horarios en ART si los hay).",
-    "- suggestion: pasos concretos para Franco, uno por línea con '- ', empezando con verbo.",
+    "- suggestion: pasos concretos para Franco, uno por línea con '- ', empezando con verbo. Vacío si relevant es false.",
     "- reply: respuesta propuesta lista para mandar (tono corto, informal, rioplatense). Vacío si no requiere responder.",
     cfg.extraInstructions.trim() !== "" ? `\nIndicaciones extra de Franco:\n${cfg.extraInstructions.trim()}` : "",
   ]
@@ -539,13 +539,15 @@ export function parseMailAnalysis(raw: unknown): MailAnalysis | null {
   const r = raw as Partial<MailAnalysis>;
   if (typeof r.title !== "string" || typeof r.summary !== "string") return null;
   const priorities: MailAnalysis["priority"][] = ["red", "orange", "green", "info"];
+  const priority = priorities.includes(r.priority as MailAnalysis["priority"])
+    ? (r.priority as MailAnalysis["priority"])
+    : "orange";
+  const relevant = r.relevant === false ? false : priority !== "info";
   return {
     title: r.title,
-    priority: priorities.includes(r.priority as MailAnalysis["priority"])
-      ? (r.priority as MailAnalysis["priority"])
-      : "orange",
+    priority: relevant ? priority : "info",
     isAlert: r.isAlert === true,
-    relevant: r.relevant !== false,
+    relevant,
     summary: r.summary,
     suggestion: typeof r.suggestion === "string" ? r.suggestion : "",
     reply: typeof r.reply === "string" ? r.reply : "",

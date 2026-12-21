@@ -300,6 +300,7 @@ async function loadFederated(): Promise<FederatedInboxData> {
     (i) =>
       (i.id.startsWith("note:") && !ids.has(i.id)) ||
       (!i.id.startsWith("note:") &&
+        !(i.group !== "autopilot" && i.priority === "info") &&
         !ids.has(i.id) &&
         !covered.has(threadOf(i)) &&
         !answered(i) &&

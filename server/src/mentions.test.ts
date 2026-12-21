@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
+import { parseMailAnalysis } from "./gmail.js";
+import { isMirrorCandidatePreActionable, parseMirrorUpdateReview } from "./issues.js";
 import {
   describeEvent,
   inHours,
@@ -10,6 +12,7 @@ import {
   plainSlack,
   prHandledReason,
   sanitizeMentionsPatch,
+  shouldShowThread,
   skipReason,
   slackKeyOf,
   spentToday,
@@ -18,6 +21,7 @@ import {
   type HandledPr,
   type MentionThread,
 } from "./mentions.js";
+import { parsePrReview } from "./pr-review.js";
 import type { SlackMatch } from "./slack.js";
 
 const cfg = defaultMentionsConfig();
@@ -251,4 +255,224 @@ test("isPrHandled hides merged/closed unconditionally and hides approved until a
   assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/12", "deadbeef1234", handled), false);
   assert.equal(isPrHandled("https://github.com/picallex/picallex/pull/99", "deadbeef1234", handled), false);
   assert.equal(isPrHandled("https://picallex.slack.com/archives/C1/p1", "123", handled), false);
+});
+
+test("shouldShowThread drops non-actionable (info / needsAttention=false) items across Slack, PRs, Mirror, and Mail", () => {
+  const emptyState = { handled: {}, lastLaunchAt: "" };
+  const base: MentionThread = {
+    key: "k",
+    channel: "C1",
+    channelName: "dev",
+    threadTs: "1",
+    mentionTs: "1",
+    permalink: "https://picallex.slack.com/archives/C1/p1",
+    who: "ana",
+    text: "hola",
+    status: "done",
+    queuedAt: "",
+    startedAt: "",
+    finishedAt: "2026-12-21T16:00:00Z",
+    sessionId: "s1",
+    costUsd: 0.1,
+    error: "",
+    result: null,
+  };
+
+  // Slack: info / needsAttention=false hidden; orange shown; queued still shown while analyzing
+  assert.equal(
+    shouldShowThread(
+      {
+        ...base,
+        result: { title: "FYI", priority: "info", summary: "s", suggestion: "", codeIssue: false, findings: [], reply: "" },
+      },
+      emptyState
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowThread(
+      {
+        ...base,
+        result: {
+          title: "No pide nada",
+          priority: "green",
+          needsAttention: false,
+          summary: "s",
+          suggestion: "",
+          codeIssue: false,
+          findings: [],
+          reply: "",
+        },
+      },
+      emptyState
+    ),
+    false
+  );
+  assert.equal(
+    shouldShowThread(
+      {
+        ...base,
+        result: {
+          title: "Respondé",
+          priority: "orange",
+          needsAttention: true,
+          summary: "s",
+          suggestion: "- Responder",
+          codeIssue: false,
+          findings: [],
+          reply: "dale",
+        },
+      },
+      emptyState
+    ),
+    true
+  );
+
+  // Mirror update (like WCP-569 taken by someone else): info or needsAttention=false hidden
+  const mirrorBase: MentionThread = {
+    ...base,
+    key: "mirror_update:WCP-569",
+    kind: "mirror_update",
+    mirrorUpdate: {
+      key: "WCP-569",
+      title: "Filtro",
+      status: "Backlog",
+      statusCategory: "todo",
+      assigneeId: "other",
+      assigneeName: "Facundo",
+      priority: "medium",
+      dueAt: "",
+      sprint: "Sprint",
+      updatedAt: "2026-12-21T16:00:00Z",
+      events: [],
+      hasMention: false,
+      isDueSoon: false,
+      review: { title: "WCP-569", priority: "info", needsAttention: false, summary: "Facundo la tomó", suggestion: "", reply: "" },
+      settled: false,
+    },
+  };
+  assert.equal(shouldShowThread(mirrorBase, emptyState), false);
+  assert.equal(
+    shouldShowThread(
+      {
+        ...mirrorBase,
+        mirrorUpdate: {
+          ...mirrorBase.mirrorUpdate!,
+          review: { title: "WCP-569", priority: "orange", needsAttention: true, summary: "Te mencionaron", suggestion: "- Responder", reply: "" },
+        },
+      },
+      emptyState
+    ),
+    true
+  );
+
+  // Mail: info priority hidden even if dismissedByModel wasn't set on an older stored thread
+  const mailBase: MentionThread = {
+    ...base,
+    key: "mail:th1",
+    kind: "mail",
+    mail: {
+      threadId: "th1",
+      lastMessageId: "m1",
+      subject: "OK: alarm",
+      from: "AWS",
+      dateIso: "2026-12-21T16:00:00Z",
+      isAlert: true,
+      snippet: "OK",
+      review: { title: "OK", priority: "info", isAlert: true, relevant: true, summary: "Resuelta", suggestion: "", reply: "" },
+    },
+  };
+  assert.equal(shouldShowThread(mailBase, emptyState), false);
+  assert.equal(
+    shouldShowThread(
+      {
+        ...mailBase,
+        mail: {
+          ...mailBase.mail!,
+          review: { title: "ALARM", priority: "red", isAlert: true, relevant: true, summary: "Caída", suggestion: "- Mirar", reply: "" },
+        },
+      },
+      emptyState
+    ),
+    true
+  );
+
+  // PR: info / needsAttention=false hidden; orange review shown
+  const prBase: MentionThread = {
+    ...base,
+    key: "pr:picallex/picallex#1",
+    kind: "pr",
+    pr: {
+      repo: "picallex/picallex",
+      number: 1,
+      headSha: "abc",
+      gate: null,
+      approved: null,
+      review: {
+        title: "FYI PR",
+        priority: "info",
+        needsAttention: false,
+        summary: "s",
+        risk: "low",
+        findings: [],
+        verdict: "comment",
+        comment: "",
+      },
+    },
+  };
+  assert.equal(shouldShowThread(prBase, emptyState), false);
+  assert.equal(
+    shouldShowThread(
+      {
+        ...prBase,
+        pr: {
+          ...prBase.pr!,
+          review: { ...prBase.pr!.review!, priority: "orange", needsAttention: true },
+        },
+      },
+      emptyState
+    ),
+    true
+  );
+});
+
+test("provider parsers normalize needsAttention/relevant with info priority", () => {
+  const slackNo = parseAnalysis({ structured_output: { title: "FYI", priority: "orange", needsAttention: false, summary: "s" } });
+  assert.equal(slackNo?.needsAttention, false);
+  assert.equal(slackNo?.priority, "info");
+
+  const slackInfo = parseAnalysis({ structured_output: { title: "FYI", priority: "info", summary: "s" } });
+  assert.equal(slackInfo?.needsAttention, false);
+
+  const mirrorNo = parseMirrorUpdateReview({ title: "WCP-1", priority: "green", needsAttention: false, summary: "s" });
+  assert.equal(mirrorNo?.needsAttention, false);
+  assert.equal(mirrorNo?.priority, "info");
+
+  const mailInfo = parseMailAnalysis({ title: "OK", priority: "info", relevant: true, isAlert: false, summary: "s" });
+  assert.equal(mailInfo?.relevant, false);
+
+  const prNo = parsePrReview({ title: "PR", priority: "orange", needsAttention: false, summary: "s", verdict: "approve" });
+  assert.equal(prNo?.needsAttention, false);
+  assert.equal(prNo?.priority, "info");
+});
+
+test("isMirrorCandidatePreActionable skips reporter-only field churn and keeps comments/mentions/assigned/due", () => {
+  const me = "user-franco";
+  const fieldOnly = {
+    assigneeId: "user-facundo",
+    hasMention: false,
+    isDueSoon: false,
+    events: [{ at: "2026-12-21T16:00:00Z", actor: "Facundo", kind: "assignee" as const, text: "cambió el responsable" }],
+  };
+  assert.equal(isMirrorCandidatePreActionable(fieldOnly, me), false);
+  assert.equal(isMirrorCandidatePreActionable({ ...fieldOnly, assigneeId: me }, me), true);
+  assert.equal(isMirrorCandidatePreActionable({ ...fieldOnly, hasMention: true }, me), true);
+  assert.equal(isMirrorCandidatePreActionable({ ...fieldOnly, isDueSoon: true }, me), true);
+  assert.equal(
+    isMirrorCandidatePreActionable(
+      { ...fieldOnly, events: [{ at: "2026-12-21T16:00:00Z", actor: "Facundo", kind: "comment", text: "comentó" }] },
+      me
+    ),
+    true
+  );
 });
