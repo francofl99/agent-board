@@ -12,8 +12,14 @@ export interface RemoteHostConfig {
   enabled: boolean;
 }
 
-export type ManagedProcessId = "slack" | "prs" | "mirror";
-export const MANAGED_PROCESS_IDS: readonly ManagedProcessId[] = ["slack", "prs", "mirror"];
+export type ManagedProcessId = "slack" | "prs" | "mirror" | "mail" | "notes";
+export const MANAGED_PROCESS_IDS: readonly ManagedProcessId[] = [
+  "slack",
+  "prs",
+  "mirror",
+  "mail",
+  "notes",
+];
 
 export interface ProcessScheduleConfig {
   enabled: boolean;
@@ -95,21 +101,29 @@ export interface MentionsConfig {
   allowedTools: string[];
   disallowedTools: string[];
   extraInstructions: string;
-  // PRs that someone sends you by DM: reviewed by a session, approvable with one click.
+  // PRs that someone sends you by DM or requests your review on GitHub: reviewed by a session, approvable with one click.
   prReviewEnabled: boolean;
+  prReviewRequestedEnabled: boolean;
+  prMaxReviewsPerTick: number;
   prRepoOwner: string;
   prApproveAuthors: string[]; // GitHub logins whose PRs can get the Approve button
   prReviewSkill: string;
   prReviewAddDirs: string[];
   prMaxLinksPerMessage: number; // more PR links than this in one DM reads as a digest, not a request
-  // Mirror sprint tasks analysed as autopilot candidates; posting one is your click.
+  // Mirror sprint tasks analysed as autopilot candidates + issue novelties/due dates.
   issueReviewEnabled: boolean;
   issueIntervalMin: number;
   issueQuery: string; // LQL for your not-started tasks of the active sprint
   issueAddDirs: string[];
   mirrorBin: string;
+  mirrorUserId: string;
+  mirrorUpdatesEnabled: boolean;
+  mirrorDueWindowDays: number;
   autopilotStateFiles: string[]; // the autopilot's state.json files: .processed[KEY] marks a launched task
   autopilotRunsDirs: string[]; // its runs/<YYYYMMDD-HHMM>/triage.json: what the last run discarded and why
+  // Gmail + Infra alerts watcher.
+  mailLookbackDays: number;
+  mailIgnoredSenders: string[];
 }
 
 // What the Bandeja's launch button runs, in a new terminal tab.
@@ -196,6 +210,8 @@ export function defaultMentionsConfig(): MentionsConfig {
     ],
     extraInstructions: "",
     prReviewEnabled: true,
+    prReviewRequestedEnabled: true,
+    prMaxReviewsPerTick: 3,
     prRepoOwner: "picallex",
     prApproveAuthors: [],
     prReviewSkill: path.join(home, "Projects", "franco-harness", ".agents", "skills", "pr-review", "SKILL.md"),
@@ -207,6 +223,9 @@ export function defaultMentionsConfig(): MentionsConfig {
       "assignee = me AND sprint = currentSprint() AND statusCategory = todo AND type not in (Subtask, Epic) ORDER BY priority DESC",
     issueAddDirs: [path.join(home, "Projects")],
     mirrorBin: path.join(home, ".local", "bin", "mirror"),
+    mirrorUserId: "01a1fa5d-d91d-73a8-a49c-542cf206c512",
+    mirrorUpdatesEnabled: true,
+    mirrorDueWindowDays: 14,
     autopilotStateFiles: [
       path.join(home, ".claude", "jira-autopilot", "state.json"),
       path.join(home, ".claude", "scheduled-tasks", "jira-autopilot", "state.json"),
@@ -215,6 +234,8 @@ export function defaultMentionsConfig(): MentionsConfig {
       path.join(home, ".claude", "jira-autopilot", "runs"),
       path.join(home, ".claude", "scheduled-tasks", "jira-autopilot", "runs"),
     ],
+    mailLookbackDays: 3,
+    mailIgnoredSenders: [],
   };
 }
 
@@ -251,6 +272,8 @@ export function defaultProcessesConfig(mentions: MentionsConfig = defaultMention
       slack: "local",
       prs: "local",
       mirror: "local",
+      mail: "local",
+      notes: "local",
     },
     schedules: {
       slack: {
@@ -270,6 +293,20 @@ export function defaultProcessesConfig(mentions: MentionsConfig = defaultMention
       mirror: {
         enabled: Boolean(mentions.enabled && mentions.issueReviewEnabled),
         intervalSec: mirrorInterval,
+        fromHour: mentions.fromHour,
+        toHour: mentions.toHour,
+        days: [...days],
+      },
+      mail: {
+        enabled: false,
+        intervalSec: 900,
+        fromHour: mentions.fromHour,
+        toHour: mentions.toHour,
+        days: [...days],
+      },
+      notes: {
+        enabled: false,
+        intervalSec: 300,
         fromHour: mentions.fromHour,
         toHour: mentions.toHour,
         days: [...days],
@@ -325,11 +362,15 @@ function normalizeProcesses(
       slack: hostOf("slack"),
       prs: hostOf("prs"),
       mirror: hostOf("mirror"),
+      mail: hostOf("mail"),
+      notes: hostOf("notes"),
     },
     schedules: {
       slack: normalizeSchedule(schedRaw.slack, derived.schedules.slack, 15),
       prs: normalizeSchedule(schedRaw.prs, derived.schedules.prs, 15),
       mirror: normalizeSchedule(schedRaw.mirror, derived.schedules.mirror, 60),
+      mail: normalizeSchedule(schedRaw.mail, derived.schedules.mail, 60),
+      notes: normalizeSchedule(schedRaw.notes, derived.schedules.notes, 30),
     },
   };
 }
@@ -425,6 +466,8 @@ export async function saveAppConfig(patch: Partial<AppConfig>): Promise<AppConfi
           slack: { ...cur.processes.schedules.slack, ...(patch.processes.schedules?.slack ?? {}) },
           prs: { ...cur.processes.schedules.prs, ...(patch.processes.schedules?.prs ?? {}) },
           mirror: { ...cur.processes.schedules.mirror, ...(patch.processes.schedules?.mirror ?? {}) },
+          mail: { ...cur.processes.schedules.mail, ...(patch.processes.schedules?.mail ?? {}) },
+          notes: { ...cur.processes.schedules.notes, ...(patch.processes.schedules?.notes ?? {}) },
         },
       }
     : cur.processes;

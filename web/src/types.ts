@@ -438,6 +438,8 @@ export interface MentionsConfig {
   disallowedTools: string[];
   extraInstructions: string;
   prReviewEnabled: boolean;
+  prReviewRequestedEnabled?: boolean;
+  prMaxReviewsPerTick?: number;
   prRepoOwner: string;
   prApproveAuthors: string[];
   prReviewSkill: string;
@@ -448,6 +450,11 @@ export interface MentionsConfig {
   issueQuery: string;
   issueAddDirs: string[];
   mirrorBin: string;
+  mirrorUserId?: string;
+  mirrorUpdatesEnabled?: boolean;
+  mirrorDueWindowDays?: number;
+  mailLookbackDays?: number;
+  mailIgnoredSenders?: string[];
 }
 
 export interface MentionThread {
@@ -483,7 +490,7 @@ export interface MentionRun {
   error: string;
 }
 
-export type ManagedProcessId = "slack" | "prs" | "mirror";
+export type ManagedProcessId = "slack" | "prs" | "mirror" | "mail" | "notes";
 
 export interface ProcessScheduleConfig {
   enabled: boolean;
@@ -665,6 +672,7 @@ export interface MobileSetupInfo {
 export type CredentialKey =
   | "SLACK_USER_TOKEN"
   | "MIRROR_TOKEN"
+  | "GMAIL_OAUTH_JSON"
   | "GH_TOKEN"
   | "NOTION_TOKEN"
   | "SUMMARY_API_KEY";

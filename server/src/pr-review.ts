@@ -77,11 +77,21 @@ export const PR_REVIEW_SCHEMA = {
   },
 };
 
-export function prPrompt(ref: PrRef, headSha: string, who: string, cfg: MentionsConfig): string {
+export function prPrompt(
+  ref: PrRef,
+  headSha: string,
+  who: string,
+  cfg: MentionsConfig,
+  origin: "dm" | "requested" = "dm"
+): string {
   const skill = cfg.prReviewSkill.trim();
+  const intro =
+    origin === "requested"
+      ? `Le pidieron review a Franco en GitHub (autor: ${who || "compañero"}) en el PR ${prUrlOf(ref)}. Revisá el head ${headSha}.`
+      : `${who} le pasó por DM el PR ${prUrlOf(ref)} para que lo revise. Revisá el head ${headSha}.`;
   return [
     "Sos el revisor de PRs de Franco, dev de PicallEx. Respondé en español.",
-    `${who} le pasó por DM el PR ${prUrlOf(ref)} para que lo revise. Revisá el head ${headSha}.`,
+    intro,
     "",
     "1. Leé el PR con `gh pr view` (título, body, archivos, reviews previas) y el diff con `gh pr diff`.",
     "2. Leé el contexto del repo que haga falta (AGENTS.md / CLAUDE.md y los archivos que toca el diff).",
@@ -138,7 +148,7 @@ export interface StatusCheck {
   completedAt?: string;
 }
 
-interface LivePr {
+export interface LivePr {
   state: string;
   isDraft: boolean;
   mergeable: string;
@@ -146,6 +156,74 @@ interface LivePr {
   author: { login: string };
   statusCheckRollup: StatusCheck[];
   reviews: { author: { login: string }; state: string; commit?: { oid: string } }[];
+}
+
+export interface PrSearchHit {
+  repo: string;
+  number: number;
+  title: string;
+  author: string;
+  isDraft: boolean;
+  updatedAt: string;
+  url: string;
+}
+
+// Finds open PRs in `owner` where GitHub currently asks @me for a review.
+export async function searchReviewRequestedPrs(owner: string): Promise<PrSearchHit[]> {
+  const args = [
+    "search",
+    "prs",
+    "--review-requested=@me",
+    "--state=open",
+    "--json",
+    "number,repository,title,author,isDraft,updatedAt,url",
+    "--limit",
+    "50",
+  ];
+  if (owner.trim() !== "") args.push("--owner", owner.trim());
+  const { stdout } = await run("gh", args, { env: await ghEnv(), timeout: 30_000 });
+  const rows = JSON.parse(stdout || "[]") as {
+    number?: number;
+    repository?: { nameWithOwner?: string };
+    title?: string;
+    author?: { login?: string };
+    isDraft?: boolean;
+    updatedAt?: string;
+    url?: string;
+  }[];
+  const out: PrSearchHit[] = [];
+  for (const r of rows) {
+    const repo = r.repository?.nameWithOwner?.trim() ?? "";
+    if (!repo || typeof r.number !== "number") continue;
+    out.push({
+      repo,
+      number: r.number,
+      title: typeof r.title === "string" ? r.title : "",
+      author: typeof r.author?.login === "string" ? r.author.login : "",
+      isDraft: r.isDraft === true,
+      updatedAt: typeof r.updatedAt === "string" ? r.updatedAt : "",
+      url: typeof r.url === "string" && r.url !== "" ? r.url : prUrlOf({ repo, number: r.number }),
+    });
+  }
+  return out;
+}
+
+// Strict readiness gate for review-requested PRs: only ready PRs (non-draft, green CI,
+// mergeable, not already reviewed by me on the current head) enter Bandeja.
+export function prReadinessReasons(pr: LivePr, me: string): string[] {
+  const reasons = liveGateReasons(pr, me);
+  if (me !== "" && pr.headRefOid !== "") {
+    const reviewedCurrentHead = pr.reviews.some(
+      (r) =>
+        r.author.login.toLowerCase() === me.toLowerCase() &&
+        r.commit?.oid === pr.headRefOid &&
+        (r.state === "APPROVED" || r.state === "CHANGES_REQUESTED" || r.state === "COMMENTED")
+    );
+    if (reviewedCurrentHead && !reasons.includes("ya lo aprobaste")) {
+      reasons.push("ya revisaste este head");
+    }
+  }
+  return reasons;
 }
 
 const GOOD_CHECKS = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);

@@ -87,6 +87,7 @@ import {
   testHostCredential,
   testLocalCredential,
 } from "./credentials.js";
+import { createGmailAuthUrl, handleGmailOAuthCallback } from "./gmail.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
@@ -552,6 +553,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     await updateWatchRefs({
       ...(Array.isArray(body?.slackUrls) ? { slackUrls: body.slackUrls } : {}),
       ...(Array.isArray(body?.prRefs) ? { prRefs: body.prRefs } : {}),
+      ...(Array.isArray(body?.notes) ? { notes: body.notes } : {}),
     });
     json(res, 200, { ok: true });
     return;
@@ -975,6 +977,61 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
   if (p === "/api/themes" && req.method === "GET") {
     const [themes, cfg] = await Promise.all([loadThemes(), loadAppConfig()]);
     json(res, 200, { themes, dir: THEMES_DIR, selected: cfg.theme });
+    return;
+  }
+
+  if (p === "/api/gmail/callback" && req.method === "GET") {
+    if (!localReq) {
+      json(res, 403, { error: "local only" });
+      return;
+    }
+    const esc = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    const renderHtml = (ok: boolean, title: string, detail: string) => `<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><title>${esc(title)} — Agent Board</title>
+<style>
+  body{margin:0;min-height:100vh;display:grid;place-items:center;background:#16171b;color:#f2f3f5;font:14px/1.55 system-ui,-apple-system,sans-serif;}
+  .card{max-width:440px;padding:26px 28px;border-radius:14px;background:#1f2128;border:1px solid #323642;box-shadow:0 16px 40px rgba(0,0,0,.35);}
+  h1{margin:0 0 8px;font-size:17px;color:${ok ? "#6ee7a8" : "#f87171"};}
+  p{margin:0 0 18px;color:#b8beca;}
+  a{display:inline-block;padding:8px 14px;border-radius:8px;background:#e5a93c;color:#1b1506;text-decoration:none;font-weight:600;}
+</style></head><body><div class="card"><h1>${esc(title)}</h1><p>${esc(detail)}</p><a href="http://127.0.0.1:${cfgPort}/">Volver a Agent Board</a></div></body></html>`;
+    try {
+      const { accountEmail } = await handleGmailOAuthCallback(url.searchParams);
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(
+        renderHtml(
+          true,
+          "Gmail conectado (solo lectura)",
+          `Cuenta vinculada${accountEmail ? `: ${accountEmail}` : ""}. Ya podés copiarla a Noxi desde Ajustes → Credenciales y activar el proceso Mail.`
+        )
+      );
+    } catch (e) {
+      res.writeHead(400, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+      res.end(renderHtml(false, "No se pudo conectar Gmail", (e as Error).message));
+    }
+    return;
+  }
+
+  if (p === "/api/gmail/auth-url" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only local board can connect Gmail" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const body = await readBody(req);
+    try {
+      const auth = createGmailAuthUrl(appCfg, cfgPort, {
+        clientId: typeof body?.clientId === "string" ? body.clientId : undefined,
+        clientSecret: typeof body?.clientSecret === "string" ? body.clientSecret : undefined,
+      });
+      if (body?.open !== false) {
+        await openLink(auth.url, appCfg.linkBrowser).catch(() => {});
+      }
+      json(res, 200, auth);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
     return;
   }
 

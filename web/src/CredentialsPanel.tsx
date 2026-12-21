@@ -1,5 +1,11 @@
 import { type FormEvent, useCallback, useEffect, useRef, useState } from "react";
-import { copyCredential, getCredentials, saveHostCredential, testHostCredential } from "./api";
+import {
+  copyCredential,
+  getCredentials,
+  saveHostCredential,
+  startGmailAuth,
+  testHostCredential,
+} from "./api";
 import type {
   CredentialKey,
   CredentialMeta,
@@ -159,6 +165,21 @@ export function CredentialsPanel() {
     }
   };
 
+  const handleConnectGmail = async () => {
+    if (busyKey) return;
+    setBusyKey("oauth:gmail");
+    setError("");
+    try {
+      const res = await startGmailAuth(true);
+      flash("Abrí el navegador para autorizar Gmail (solo lectura) y volvé acá.");
+      void res;
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBusyKey("");
+    }
+  };
+
   if (data === null) {
     return (
       <div className="set-section">
@@ -305,6 +326,21 @@ export function CredentialsPanel() {
 
                       {host.online && (
                         <div className="cred-acts">
+                          {meta.key === "GMAIL_OAUTH_JSON" && host.isLocal && (
+                            <button
+                              type="button"
+                              className="mini-btn primary"
+                              disabled={Boolean(busyKey)}
+                              onClick={() => void handleConnectGmail()}
+                              title="Autoriza Gmail en modo solo lectura usando tus credenciales de Google OAuth"
+                            >
+                              {busyKey === "oauth:gmail"
+                                ? "Abriendo…"
+                                : st?.configured
+                                  ? "Reconectar Google"
+                                  : "Conectar con Google"}
+                            </button>
+                          )}
                           {copySource && (
                             <button
                               type="button"

@@ -11,14 +11,35 @@ import {
   type ProcessScheduleConfig,
 } from "./config.js";
 import { resolveCredentialValue } from "./credentials.js";
+import {
+  classifyGmailThread,
+  extractGmailThreadDigest,
+  getGmailAccessToken,
+  getGmailThread,
+  gmailConfigured,
+  gmailThreadUrl,
+  isGmailThreadAnswered,
+  MAIL_ANALYSIS_SCHEMA,
+  mailPrompt,
+  parseMailAnalysis,
+  searchGmailThreadIds,
+  type MailThreadMeta,
+} from "./gmail.js";
 import type { InboxItem, InboxPriority } from "./inbox.js";
 import {
+  fetchMirrorUpdateCandidates,
   hasAutopilotLabel,
+  isMirrorUpdateSettled,
   ISSUE_REVIEW_SCHEMA,
   AUTOPILOT_MIN_SCORE,
   issueStatus,
   lastTriage,
   launchedTasks,
+  MIRROR_UPDATE_SCHEMA,
+  mirrorUpdatePrompt,
+  parseMirrorUpdateReview,
+  type MirrorUpdateCandidate,
+  type MirrorUpdateReview,
   type TriageEntry,
   type Launched,
   issuePrompt,
@@ -32,6 +53,15 @@ import {
   type IssueReview,
 } from "./issues.js";
 import {
+  isNoteDue,
+  loadNotes,
+  NOTE_ENRICH_SCHEMA,
+  noteEnrichPrompt,
+  parseNoteEnrichment,
+  type Note,
+  type NoteEnrichment,
+} from "./notes.js";
+import {
   approvePr,
   blocking,
   fetchPrStates,
@@ -44,8 +74,10 @@ import {
   prKeyOf,
   prLinksIn,
   prPrompt,
+  prReadinessReasons,
   prRefOf,
   prUrlOf,
+  searchReviewRequestedPrs,
   type PrGate,
   type PrRef,
   type PrReview,
@@ -93,10 +125,28 @@ export interface MentionThread {
   costUsd: number;
   error: string;
   result: Analysis | null;
-  // Absent on mention threads; a PR someone sent you by DM, reviewed instead of answered.
-  kind?: "mention" | "pr" | "issue";
+  // Thread kind distinguishes which process owns it and how it renders in Bandeja.
+  kind?: "mention" | "pr" | "issue" | "mirror_update" | "mail" | "note";
   pr?: PrThread;
   issue?: IssueThread;
+  mirrorUpdate?: MirrorUpdateThread;
+  mail?: MailThread;
+  note?: NoteThread;
+}
+
+export interface MirrorUpdateThread extends MirrorUpdateCandidate {
+  review: MirrorUpdateReview | null;
+  settled?: boolean;
+}
+
+export interface MailThread extends MailThreadMeta {
+  handled?: boolean;
+  dismissedByModel?: boolean;
+}
+
+export interface NoteThread extends Note {
+  enrichment: NoteEnrichment | null;
+  gone?: boolean;
 }
 
 export interface IssueThread extends IssueInfo {
@@ -113,6 +163,9 @@ export interface PrThread extends PrRef {
   review: PrReview | null;
   gate: PrGate | null;
   approved: { at: string; url: string; text: string } | null;
+  origin?: "dm" | "requested";
+  // Set on review-requested PRs that are draft/CI-red/conflicting: hidden from Bandeja until ready.
+  waitingReason?: string;
 }
 
 export interface ProcessRuntimeMeta {
@@ -123,6 +176,7 @@ export interface ProcessRuntimeMeta {
 export interface WatchRefs {
   slackUrls?: string[];
   prRefs?: { url: string; fingerprint?: string }[];
+  notes?: Note[];
 }
 
 interface MentionsState {
@@ -186,8 +240,19 @@ export interface MentionsStatus {
   threads: MentionThread[];
 }
 
-export function processOfThread(t: Pick<MentionThread, "issue" | "pr" | "kind">): ManagedProcessId {
-  if (t.issue !== undefined || t.kind === "issue") return "mirror";
+export function processOfThread(
+  t: Pick<MentionThread, "issue" | "pr" | "mirrorUpdate" | "mail" | "note" | "kind">
+): ManagedProcessId {
+  if (t.note !== undefined || t.kind === "note") return "notes";
+  if (t.mail !== undefined || t.kind === "mail") return "mail";
+  if (
+    t.issue !== undefined ||
+    t.mirrorUpdate !== undefined ||
+    t.kind === "issue" ||
+    t.kind === "mirror_update"
+  ) {
+    return "mirror";
+  }
   if (t.pr !== undefined || t.kind === "pr") return "prs";
   return "slack";
 }
@@ -301,6 +366,9 @@ function permalinkOf(t: MentionThread): string {
 
 // Same id scheme as inbox-triage (slack:<permalink without query>), on the thread root.
 export function itemIdOf(t: MentionThread): string {
+  if (t.note !== undefined) return `note:${t.note.id}`;
+  if (t.mail !== undefined) return `mail:${t.mail.threadId}`;
+  if (t.mirrorUpdate !== undefined) return `jira:update:${t.mirrorUpdate.key}`;
   if (t.issue !== undefined) return `jira:${t.issue.key}`;
   if (t.pr !== undefined) return prKeyOf(t.pr);
   if (t.threadTs === "") return `slack:${permalinkOf(t)}`;
@@ -360,7 +428,11 @@ function clip(text: string, max: number): string {
 
 function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
   const r = pr.review;
-  const where = `${pr.repo.split("/")[1]}#${pr.number} · DM ${t.who}`;
+  const isRequested = pr.origin === "requested";
+  const repoShort = `${pr.repo.split("/")[1]}#${pr.number}`;
+  const where = isRequested
+    ? `${repoShort} · review pedida`
+    : `${repoShort} · DM ${t.who}`;
   const gate = pr.gate;
   const blocked = gate !== null && !gate.ok ? `No se puede aprobar: ${gate.reasons.join(", ")}` : "";
   const hint =
@@ -374,13 +446,17 @@ function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
             ? blocked
             : `Riesgo ${r.risk}`;
   const approvable = r !== null && gate?.ok === true && pr.approved === null;
+  const dmQuote =
+    !isRequested && t.text.trim() !== ""
+      ? `**${t.who}** por DM (${t.permalink}):\n${quote(t.text)}`
+      : "";
   return {
     id: prKeyOf(pr),
     label,
     source: "pr",
     priority: r?.priority ?? "orange",
     now: r?.priority === "red",
-    title: r?.title ?? `${where.split(" · ")[0]} · te lo pasó ${t.who}`,
+    title: r?.title ?? (isRequested ? `${repoShort} · ${t.text || `PR de ${t.who}`}` : `${repoShort} · te lo pasó ${t.who}`),
     hint,
     where,
     who: t.who,
@@ -390,7 +466,7 @@ function prItemOf(t: MentionThread, pr: PrThread, label: string): InboxItem {
     summary: [
       r !== null ? r.summary : statusLine(t, "revisando el PR"),
       blocked !== "" && r !== null ? `**${blocked}**` : "",
-      `**${t.who}** por DM (${t.permalink}):\n${quote(t.text)}`,
+      dmQuote,
     ]
       .filter((l) => l !== "")
       .join("\n\n"),
@@ -514,7 +590,136 @@ export function issueItemOf(t: MentionThread, issue: IssueThread, label: string)
   };
 }
 
+function mirrorUpdateItemOf(t: MentionThread, u: MirrorUpdateThread, label: string): InboxItem {
+  const r = u.review;
+  const eventBullet = u.events.map((e) => `- ${e.text}`).join("\n");
+  const fallbackPriority: InboxPriority = u.hasMention ? "red" : u.isDueSoon ? "orange" : "green";
+  return {
+    id: `jira:update:${u.key}`,
+    label,
+    source: "jira",
+    priority: r?.priority ?? fallbackPriority,
+    now: (r?.priority ?? fallbackPriority) === "red",
+    title: r?.title ?? `${u.key} · ${u.title}`,
+    hint: r !== null ? clip(r.summary, 140) : u.events[0]?.text ?? STATUS_HINT[t.status],
+    where: [u.status, u.sprint].filter(Boolean).join(" · ") || "Mirror",
+    who: u.events[0]?.actor ?? u.assigneeName,
+    since: u.events[0]?.at || u.updatedAt || t.queuedAt,
+    url: issueUrl(u.key),
+    fingerprint: u.updatedAt || t.mentionTs,
+    summary: [r !== null ? r.summary : statusLine(t, "analizando la novedad en Mirror"), eventBullet]
+      .filter((l) => l !== "")
+      .join("\n\n"),
+    suggestion: r?.suggestion ?? "",
+    findings: [],
+    action:
+      r !== null && r.reply.trim() !== ""
+        ? {
+            kind: "jira_comment",
+            label: "Comentario propuesto",
+            target: `Mirror · ${u.key}`,
+            text: r.reply,
+            hash: `${u.updatedAt}:${t.finishedAt}`,
+          }
+        : null,
+    executed: null,
+    mention: {
+      status: t.status,
+      sessionId: t.sessionId,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      error: t.error,
+    },
+  };
+}
+
+function mailItemOf(t: MentionThread, m: MailThread, label: string): InboxItem {
+  const r = m.review;
+  const isAlert = r?.isAlert ?? m.isAlert;
+  return {
+    id: `mail:${m.threadId}`,
+    label,
+    source: isAlert ? "alert" : "mail",
+    priority: r?.priority ?? (isAlert ? "red" : "orange"),
+    now: (r?.priority ?? (isAlert ? "red" : "orange")) === "red",
+    title: r?.title ?? m.subject,
+    hint: r !== null ? clip(r.summary, 140) : STATUS_HINT[t.status] || clip(m.snippet, 120),
+    where: isAlert ? "Alerta · Gmail" : "Gmail",
+    who: m.from,
+    since: m.dateIso || t.queuedAt,
+    url: gmailThreadUrl(m.threadId),
+    fingerprint: m.lastMessageId,
+    summary: [r !== null ? r.summary : statusLine(t, "analizando el correo"), m.snippet ? `> ${clip(m.snippet, 300)}` : ""]
+      .filter((l) => l !== "")
+      .join("\n\n"),
+    suggestion: r?.suggestion ?? "",
+    findings: [],
+    action:
+      r !== null && r.reply.trim() !== ""
+        ? {
+            kind: "reply_mail",
+            label: "Respuesta propuesta",
+            target: `Gmail · ${m.from}`,
+            text: r.reply,
+            hash: `${m.lastMessageId}:${t.finishedAt}`,
+          }
+        : null,
+    executed: null,
+    mention: {
+      status: t.status,
+      sessionId: t.sessionId,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      error: t.error,
+    },
+  };
+}
+
+function noteThreadItemOf(t: MentionThread, n: NoteThread, label: string): InboxItem {
+  const r = n.enrichment;
+  const isSlackUrl = n.source === "slack" && targetOf(n.url) !== null;
+  return {
+    id: `note:${n.id}`,
+    label,
+    source: n.source,
+    priority: r?.priority ?? "orange",
+    now: r?.priority === "red",
+    title: r?.title ?? (n.text !== "" ? n.text : n.url),
+    hint: r?.hint ?? (r === null ? STATUS_HINT[t.status] : ""),
+    where: n.ref || "Nota propia",
+    who: "",
+    since: n.createdAt,
+    url: n.url,
+    fingerprint: n.createdAt,
+    summary: r !== null ? r.summary : statusLine(t, "analizando la nota"),
+    suggestion: r?.suggestion ?? "",
+    findings: [],
+    action:
+      r !== null && r.reply.trim() !== ""
+        ? {
+            kind: isSlackUrl ? "reply_slack" : "note_reply",
+            label: "Respuesta propuesta",
+            target: n.ref || n.source,
+            text: r.reply,
+            hash: `${n.createdAt}:${t.finishedAt}`,
+          }
+        : null,
+    executed: null,
+    resolved: r?.resolved === true,
+    mention: {
+      status: t.status,
+      sessionId: t.sessionId,
+      startedAt: t.startedAt,
+      finishedAt: t.finishedAt,
+      error: t.error,
+    },
+  };
+}
+
 export function itemOf(t: MentionThread, label: string): InboxItem {
+  if (t.note !== undefined) return noteThreadItemOf(t, t.note, label);
+  if (t.mail !== undefined) return mailItemOf(t, t.mail, label);
+  if (t.mirrorUpdate !== undefined) return mirrorUpdateItemOf(t, t.mirrorUpdate, label);
   if (t.issue !== undefined) return issueItemOf(t, t.issue, label);
   if (t.pr !== undefined) return prItemOf(t, t.pr, label);
   const r = t.result;
@@ -693,9 +898,16 @@ export async function mentionItems(filterProcess?: ManagedProcessId): Promise<In
     .filter((t) => filterProcess === undefined || processOfThread(t) === filterProcess)
     // Threads queued before an app was added to ignoredUsers drop out too.
     .filter((t) => !ignored.has(t.who.toLowerCase()))
-    .filter((t) =>
-      t.issue !== undefined ? issueShown(t, s.lastLaunchAt ?? "") : t.pr !== undefined ? !prSettled(t) : s.handled[t.key] === undefined
-    )
+    .filter((t) => {
+      if (t.note !== undefined) return !t.note.gone;
+      if (t.mail !== undefined) {
+        return !t.mail.handled && !t.mail.dismissedByModel && t.mail.review?.relevant !== false;
+      }
+      if (t.mirrorUpdate !== undefined) return !t.mirrorUpdate.settled;
+      if (t.issue !== undefined) return issueShown(t, s.lastLaunchAt ?? "");
+      if (t.pr !== undefined) return !prSettled(t) && !t.pr.waitingReason;
+      return s.handled[t.key] === undefined;
+    })
     .sort((a, b) => Number(b.mentionTs) - Number(a.mentionTs))
     .map((t, n) => itemOf(t, `C${n + 1}`));
 }
@@ -804,18 +1016,48 @@ export function promptOf(t: MentionThread, cfg: MentionsConfig): string {
   ].join("\n");
 }
 
-function claudeArgs(t: MentionThread, cfg: MentionsConfig, issueBody = ""): string[] {
+function claudeArgs(t: MentionThread, cfg: MentionsConfig, extraBody = ""): string[] {
   const pr = t.pr;
   const issue = t.issue;
+  const mirrorUp = t.mirrorUpdate;
+  const mail = t.mail;
+  const note = t.note;
   const prompt =
-    issue !== undefined ? issuePrompt(issue, issueBody, cfg) : pr !== undefined ? prPrompt(pr, pr.headSha, t.who, cfg) : promptOf(t, cfg);
-  const schema = issue !== undefined ? ISSUE_REVIEW_SCHEMA : pr !== undefined ? PR_REVIEW_SCHEMA : ANALYSIS_SCHEMA;
+    note !== undefined
+      ? noteEnrichPrompt(note, extraBody, cfg.extraInstructions)
+      : mail !== undefined
+        ? mailPrompt(mail, extraBody, cfg)
+        : mirrorUp !== undefined
+          ? mirrorUpdatePrompt(mirrorUp, extraBody, cfg)
+          : issue !== undefined
+            ? issuePrompt(issue, extraBody, cfg)
+            : pr !== undefined
+              ? prPrompt(pr, pr.headSha, t.who, cfg, pr.origin ?? "dm")
+              : promptOf(t, cfg);
+  const schema =
+    note !== undefined
+      ? NOTE_ENRICH_SCHEMA
+      : mail !== undefined
+        ? MAIL_ANALYSIS_SCHEMA
+        : mirrorUp !== undefined
+          ? MIRROR_UPDATE_SCHEMA
+          : issue !== undefined
+            ? ISSUE_REVIEW_SCHEMA
+            : pr !== undefined
+              ? PR_REVIEW_SCHEMA
+              : ANALYSIS_SCHEMA;
   const name =
-    issue !== undefined
-      ? `autopilot? · ${issue.key}`
-      : pr !== undefined
-        ? `review · ${pr.repo}#${pr.number}`
-        : `mención · ${t.who} · ${t.channelName || t.channel}`;
+    note !== undefined
+      ? `nota · ${note.ref || clip(note.text || note.url, 40)}`
+      : mail !== undefined
+        ? `mail · ${clip(mail.subject, 50)}`
+        : mirrorUp !== undefined
+          ? `mirror · ${mirrorUp.key}`
+          : issue !== undefined
+            ? `autopilot? · ${issue.key}`
+            : pr !== undefined
+              ? `review · ${pr.repo}#${pr.number}`
+              : `mención · ${t.who} · ${t.channelName || t.channel}`;
   const args = [
     "-p",
     prompt,
@@ -834,7 +1076,7 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig, issueBody = ""): stri
     name.slice(0, 120),
   ];
   if (pr !== undefined) for (const dir of cfg.prReviewAddDirs) args.push("--add-dir", dir);
-  if (issue !== undefined) for (const dir of cfg.issueAddDirs) args.push("--add-dir", dir);
+  if (issue !== undefined || mirrorUp !== undefined) for (const dir of cfg.issueAddDirs) args.push("--add-dir", dir);
   if (cfg.model !== "") args.push("--model", cfg.model);
   return args;
 }
@@ -908,7 +1150,13 @@ export function runningProcessesSummary(): {
   liveCount: number;
   runningByProcess: Record<ManagedProcessId, number>;
 } {
-  const runningByProcess: Record<ManagedProcessId, number> = { slack: 0, prs: 0, mirror: 0 };
+  const runningByProcess: Record<ManagedProcessId, number> = {
+    slack: 0,
+    prs: 0,
+    mirror: 0,
+    mail: 0,
+    notes: 0,
+  };
   for (const proc of liveProcess.values()) {
     runningByProcess[proc] = (runningByProcess[proc] ?? 0) + 1;
   }
@@ -934,15 +1182,26 @@ async function runSession(key: string): Promise<void> {
       if (th?.pr !== undefined) th.pr.headSha = head;
     });
   }
-  const issueBody = t.issue !== undefined ? await issueText(cfg, t.issue.key).catch((e: Error) => `(no se pudo leer: ${e.message})`) : "";
+  let extraBody = "";
+  if (t.issue !== undefined) {
+    extraBody = await issueText(cfg, t.issue.key).catch((e: Error) => `(no se pudo leer: ${e.message})`);
+  } else if (t.mirrorUpdate !== undefined) {
+    extraBody = await issueText(cfg, t.mirrorUpdate.key).catch((e: Error) => `(no se pudo leer: ${e.message})`);
+  } else if (t.mail !== undefined) {
+    extraBody = await getGmailThread(t.mail.threadId, "full")
+      .then((th) => extractGmailThreadDigest(th))
+      .catch((e: Error) => `(no se pudo leer hilo de Gmail: ${e.message})`);
+  } else if (t.note !== undefined && t.note.source === "jira" && t.note.ref !== "") {
+    extraBody = await issueText(cfg, t.note.ref).catch(() => "");
+  }
   await fs.mkdir(MENTIONS_DIR, { recursive: true });
   const log = createWriteStream(logFileOf(key), { flags: "a" });
-  log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink}\n`);
+  log.write(`\n=== ${t.startedAt} · análisis de ${t.permalink || t.key}\n`);
   const [ghToken, mirrorToken] = await Promise.all([
     resolveCredentialValue("GH_TOKEN"),
     resolveCredentialValue("MIRROR_TOKEN"),
   ]);
-  const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, issueBody), {
+  const child = spawn(cfg.claudeBin, claudeArgs(t, cfg, extraBody), {
     cwd: cfg.cwd,
     env: {
       ...process.env,
@@ -999,16 +1258,63 @@ async function runSession(key: string): Promise<void> {
 
   const review = t.pr !== undefined ? parsePrReview(parsed.structured_output) : null;
   const issueReview = t.issue !== undefined ? parseIssueReview(parsed.structured_output) : null;
+  const mirrorUpdateReview = t.mirrorUpdate !== undefined ? parseMirrorUpdateReview(parsed.structured_output) : null;
+  const mailReview = t.mail !== undefined ? parseMailAnalysis(parsed.structured_output) : null;
+  const noteEnrichment = t.note !== undefined ? parseNoteEnrichment(parsed.structured_output) : null;
   const analysis =
-    t.issue !== undefined
-      ? issueReview !== null
-        ? { title: issueReview.title, priority: "info" as const, summary: issueReview.summary, suggestion: "", codeIssue: false, findings: [], reply: "" }
+    t.note !== undefined
+      ? noteEnrichment !== null
+        ? {
+            title: noteEnrichment.title,
+            priority: noteEnrichment.priority,
+            summary: noteEnrichment.summary,
+            suggestion: noteEnrichment.suggestion,
+            codeIssue: false,
+            findings: [],
+            reply: noteEnrichment.reply,
+          }
         : null
-      : t.pr !== undefined
-        ? review !== null
-          ? asAnalysis(review)
+      : t.mail !== undefined
+        ? mailReview !== null
+          ? {
+              title: mailReview.title,
+              priority: mailReview.priority,
+              summary: mailReview.summary,
+              suggestion: mailReview.suggestion,
+              codeIssue: false,
+              findings: [],
+              reply: mailReview.reply,
+            }
           : null
-        : parseAnalysis(parsed);
+        : t.mirrorUpdate !== undefined
+          ? mirrorUpdateReview !== null
+            ? {
+                title: mirrorUpdateReview.title,
+                priority: mirrorUpdateReview.priority,
+                summary: mirrorUpdateReview.summary,
+                suggestion: mirrorUpdateReview.suggestion,
+                codeIssue: false,
+                findings: [],
+                reply: mirrorUpdateReview.reply,
+              }
+            : null
+          : t.issue !== undefined
+            ? issueReview !== null
+              ? {
+                  title: issueReview.title,
+                  priority: "info" as const,
+                  summary: issueReview.summary,
+                  suggestion: "",
+                  codeIssue: false,
+                  findings: [],
+                  reply: "",
+                }
+              : null
+            : t.pr !== undefined
+              ? review !== null
+                ? asAnalysis(review)
+                : null
+              : parseAnalysis(parsed);
   const gate = t.pr !== undefined && review !== null ? await gateFor(t.pr, review).catch(() => null) : null;
   const error =
     analysis !== null
@@ -1022,7 +1328,7 @@ async function runSession(key: string): Promise<void> {
   await withState((s) => {
     const th = s.threads[key];
     if (th === undefined) return;
-    const newer = th.pr === undefined && th.issue === undefined && th.mentionTs !== t.mentionTs;
+    const newer = processOfThread(th) === "slack" && th.mentionTs !== t.mentionTs;
     th.status = newer ? "queued" : analysis !== null ? "done" : "failed";
     th.finishedAt = new Date().toISOString();
     th.sessionId = parsed.session_id ?? th.sessionId;
@@ -1030,6 +1336,13 @@ async function runSession(key: string): Promise<void> {
     th.error = error;
     if (analysis !== null) th.result = analysis;
     if (th.issue !== undefined && issueReview !== null) th.issue.review = issueReview;
+    if (th.mirrorUpdate !== undefined && mirrorUpdateReview !== null) th.mirrorUpdate.review = mirrorUpdateReview;
+    if (th.mail !== undefined && mailReview !== null) {
+      th.mail.review = mailReview;
+      th.mail.isAlert = mailReview.isAlert;
+      if (!mailReview.relevant) th.mail.dismissedByModel = true;
+    }
+    if (th.note !== undefined && noteEnrichment !== null) th.note.enrichment = noteEnrichment;
     if (th.pr !== undefined && review !== null) {
       th.pr.review = review;
       th.pr.gate = gate;
@@ -1546,6 +1859,8 @@ const tickingByProcess: Record<ManagedProcessId, boolean> = {
   slack: false,
   prs: false,
   mirror: false,
+  mail: false,
+  notes: false,
 };
 
 function emptyRun(trigger: "auto" | "manual", proc?: ManagedProcessId): RunLog {
@@ -1652,6 +1967,187 @@ async function runSlackTick(cfg: MentionsConfig, run: RunLog, started: number): 
   run.launched = await pump();
 }
 
+async function scanRequestedPrs(cfg: MentionsConfig, run: RunLog): Promise<void> {
+  if (!cfg.prReviewRequestedEnabled) return;
+  const hits = await searchReviewRequestedPrs(cfg.prRepoOwner).catch((e: Error) => {
+    run.skipped.push({ key: "gh-search", reason: `no se pudieron buscar PRs asignados: ${e.message}` });
+    return null;
+  });
+  if (hits === null) return;
+  if (myLogin === "") myLogin = await ghLogin().catch(() => "");
+
+  const state = await loadState();
+  const activeKeys = new Set(hits.map((h) => prKeyOf({ repo: h.repo, number: h.number })));
+  const maxNew = Math.max(1, cfg.prMaxReviewsPerTick || 3);
+  let queuedCount = 0;
+
+  // Oldest updated PRs first (matches prompt prioritization).
+  const ordered = [...hits].sort((a, b) => a.updatedAt.localeCompare(b.updatedAt));
+
+  for (const hit of ordered) {
+    const ref: PrRef = { repo: hit.repo, number: hit.number };
+    const key = prKeyOf(ref);
+    const existing = state.threads[key];
+
+    if (hit.isDraft) {
+      await withState((s) => {
+        const prev = s.threads[key];
+        if (prev?.pr !== undefined) {
+          prev.pr.waitingReason = "es draft";
+          if (prev.status === "queued") prev.status = "done";
+        } else {
+          s.threads[key] = {
+            key,
+            channel: "",
+            channelName: "",
+            threadTs: "",
+            mentionTs: String(Math.floor((Date.parse(hit.updatedAt) || Date.now()) / 1000)),
+            permalink: hit.url,
+            who: hit.author,
+            text: hit.title,
+            status: "done",
+            queuedAt: new Date().toISOString(),
+            startedAt: "",
+            finishedAt: "",
+            sessionId: "",
+            costUsd: 0,
+            error: "",
+            result: null,
+            kind: "pr",
+            pr: { ...ref, headSha: "", review: null, gate: null, approved: null, origin: "requested", waitingReason: "es draft" },
+          };
+        }
+      });
+      if (existing === undefined) run.skipped.push({ key, reason: "waiting: es draft" });
+      continue;
+    }
+
+    // Skip livePr when already reviewed & ready (refreshPrGates checks open reviewed PRs for new commits).
+    if (
+      existing?.pr !== undefined &&
+      !existing.pr.waitingReason &&
+      (existing.status === "running" || existing.status === "queued" || existing.pr.review !== null)
+    ) {
+      continue;
+    }
+
+    const live = await livePr(ref).catch(() => null);
+    if (live === null) continue;
+    const reasons = prReadinessReasons(live, myLogin);
+
+    if (reasons.length > 0) {
+      const waitText = reasons.join(", ");
+      await withState((s) => {
+        const prev = s.threads[key];
+        if (prev?.pr !== undefined) {
+          prev.pr.waitingReason = waitText;
+          prev.pr.headSha = live.headRefOid;
+          if (prev.status === "queued") prev.status = "done";
+        } else {
+          s.threads[key] = {
+            key,
+            channel: "",
+            channelName: "",
+            threadTs: "",
+            mentionTs: String(Math.floor((Date.parse(hit.updatedAt) || Date.now()) / 1000)),
+            permalink: hit.url,
+            who: hit.author || live.author.login,
+            text: hit.title,
+            status: "done",
+            queuedAt: new Date().toISOString(),
+            startedAt: "",
+            finishedAt: "",
+            sessionId: "",
+            costUsd: 0,
+            error: "",
+            result: null,
+            kind: "pr",
+            pr: {
+              ...ref,
+              headSha: live.headRefOid,
+              review: null,
+              gate: null,
+              approved: null,
+              origin: "requested",
+              waitingReason: waitText,
+            },
+          };
+        }
+      });
+      if (existing === undefined || existing.pr?.waitingReason !== waitText) {
+        run.skipped.push({ key, reason: `waiting: ${waitText}` });
+      }
+      continue;
+    }
+
+    // PR is READY (non-draft, green CI, mergeable, unreviewed on current head).
+    if (queuedCount >= maxNew) {
+      run.skipped.push({ key, reason: `en cola para próxima corrida (máx ${maxNew}/corrida)` });
+      continue;
+    }
+    queuedCount += 1;
+    await withState((s) => {
+      const prev = s.threads[key];
+      const nowIso = new Date().toISOString();
+      if (prev?.pr !== undefined) {
+        prev.pr.waitingReason = undefined;
+        prev.pr.headSha = live.headRefOid;
+        prev.text = hit.title || prev.text;
+        prev.who = hit.author || live.author.login || prev.who;
+        prev.status = "queued";
+        prev.queuedAt = nowIso;
+        prev.error = "";
+        run.updated.push(key);
+      } else {
+        s.threads[key] = {
+          key,
+          channel: "",
+          channelName: "",
+          threadTs: "",
+          mentionTs: String(Math.floor((Date.parse(hit.updatedAt) || Date.now()) / 1000)),
+          permalink: hit.url,
+          who: hit.author || live.author.login,
+          text: hit.title,
+          status: "queued",
+          queuedAt: nowIso,
+          startedAt: "",
+          finishedAt: "",
+          sessionId: "",
+          costUsd: 0,
+          error: "",
+          result: null,
+          kind: "pr",
+          pr: {
+            ...ref,
+            headSha: live.headRefOid,
+            review: null,
+            gate: null,
+            approved: null,
+            origin: "requested",
+          },
+        };
+        run.queued.push(key);
+        run.found += 1;
+      }
+    });
+  }
+
+  // Requested PRs that dropped out of GitHub's review-requested list (reviewed, reassigned, merged, closed).
+  await withState((s) => {
+    const nowIso = new Date().toISOString();
+    for (const t of Object.values(s.threads)) {
+      if (t.pr === undefined || t.pr.origin !== "requested") continue;
+      if (activeKeys.has(t.key) || prSettled(t)) continue;
+      if (t.pr.waitingReason) {
+        delete s.threads[t.key];
+      } else {
+        applySettledToThread(t, "approved", t.pr.headSha, nowIso);
+        run.skipped.push({ key: t.key, reason: "ya no pide tu review" });
+      }
+    }
+  });
+}
+
 async function runPrsTick(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
   const state = await loadState();
   const prevCursor = state.processMeta?.prs?.cursorTs || state.cursorTs;
@@ -1680,7 +2176,7 @@ async function runPrsTick(cfg: MentionsConfig, run: RunLog, started: number): Pr
       for (const ref of refs) {
         const key = prKeyOf(ref);
         // One review per PR: a second DM about it does not start another; new commits do (refreshPrGates).
-        if (s.threads[key] !== undefined) continue;
+        if (s.threads[key] !== undefined && !s.threads[key].pr?.waitingReason) continue;
         s.threads[key] = prThreadOf(m, ref);
         run.queued.push(key);
         if (isNew(m)) run.found += 1;
@@ -1694,6 +2190,7 @@ async function runPrsTick(cfg: MentionsConfig, run: RunLog, started: number): Pr
     s.lastTickAt = run.at;
   });
 
+  await scanRequestedPrs(cfg, run);
   await markHandledPrs(run).catch((e: Error) => {
     run.skipped.push({ key: "prs", reason: `no se pudieron chequear PRs: ${e.message}` });
   });
@@ -1701,9 +2198,86 @@ async function runPrsTick(cfg: MentionsConfig, run: RunLog, started: number): Pr
   run.launched = await pump();
 }
 
-async function runMirrorTick(cfg: MentionsConfig, run: RunLog): Promise<void> {
+async function scanMirrorUpdates(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
+  if (!cfg.mirrorUpdatesEnabled) return;
+  const state = await loadState();
+  const lastAt = state.processMeta?.mirror?.lastTickAt || state.lastIssueScanAt;
+  const sinceMs =
+    lastAt !== "" && Number.isFinite(Date.parse(lastAt))
+      ? Date.parse(lastAt) - 15 * 60_000
+      : started - 3 * DAY_MS;
+
+  // 1. Revalidate open Mirror update items first.
+  const openUpdates = Object.values(state.threads).filter(
+    (t) => t.mirrorUpdate !== undefined && !t.mirrorUpdate.settled
+  );
+  for (const t of openUpdates) {
+    const u = t.mirrorUpdate!;
+    const itemSince = Date.parse(u.events[0]?.at || u.updatedAt || t.queuedAt) || sinceMs;
+    const settled = await isMirrorUpdateSettled(cfg, u.key, itemSince).catch(() => false);
+    if (settled) {
+      await withState((s) => {
+        const th = s.threads[t.key];
+        if (th?.mirrorUpdate) th.mirrorUpdate.settled = true;
+        if (th && (th.status === "queued" || th.status === "failed")) th.status = "done";
+      });
+      run.skipped.push({ key: t.key, reason: "resuelta o respondida en Mirror" });
+    }
+  }
+
+  // 2. Fetch fresh novelties + upcoming/overdue issues.
+  const candidates = await fetchMirrorUpdateCandidates(cfg, sinceMs).catch((e: Error) => {
+    run.skipped.push({ key: "mirror-updates", reason: `no se pudieron leer novedades: ${e.message}` });
+    return [] as MirrorUpdateCandidate[];
+  });
+
+  await withState((s) => {
+    for (const c of candidates) {
+      const key = `mirror_update:${c.key}`;
+      const prev = s.threads[key];
+      const latestEventIso = c.events[0]?.at || c.updatedAt || run.at;
+      const fp = `${c.updatedAt}:${c.events.length}:${latestEventIso}`;
+      if (prev?.mirrorUpdate !== undefined && !prev.mirrorUpdate.settled) {
+        const prevFp = `${prev.mirrorUpdate.updatedAt}:${prev.mirrorUpdate.events.length}:${prev.mirrorUpdate.events[0]?.at || prev.mirrorUpdate.updatedAt || prev.queuedAt}`;
+        if (prevFp === fp) continue;
+        prev.mirrorUpdate = { ...c, review: prev.mirrorUpdate.review, settled: false };
+        if (prev.status !== "running" && prev.status !== "queued") {
+          prev.status = "queued";
+          prev.queuedAt = new Date().toISOString();
+          run.updated.push(key);
+        }
+        continue;
+      }
+      s.threads[key] = {
+        key,
+        channel: "",
+        channelName: "",
+        threadTs: "",
+        mentionTs: String(Math.floor((Date.parse(latestEventIso) || Date.now()) / 1000)),
+        permalink: issueUrl(c.key),
+        who: c.events[0]?.actor ?? c.assigneeName,
+        text: `${c.key} · ${c.title}`,
+        status: "queued",
+        queuedAt: new Date().toISOString(),
+        startedAt: "",
+        finishedAt: "",
+        sessionId: "",
+        costUsd: 0,
+        error: "",
+        result: null,
+        kind: "mirror_update",
+        mirrorUpdate: { ...c, review: null, settled: false },
+      };
+      run.queued.push(key);
+      run.found += 1;
+    }
+  });
+}
+
+async function runMirrorTick(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
   await scanIssues(cfg, run, true);
   await refreshLaunched(cfg, false).catch(() => undefined);
+  await scanMirrorUpdates(cfg, run, started);
   await withState((s) => {
     s.processMeta = {
       ...(s.processMeta ?? {}),
@@ -1711,6 +2285,210 @@ async function runMirrorTick(cfg: MentionsConfig, run: RunLog): Promise<void> {
     };
     s.lastTickAt = run.at;
   });
+  run.launched = await pump();
+}
+
+async function runMailTick(cfg: MentionsConfig, run: RunLog, started: number): Promise<void> {
+  if (!(await gmailConfigured())) {
+    throw new Error("Falta credencial de Gmail (GMAIL_OAUTH_JSON en Ajustes → Credenciales)");
+  }
+  const { accountEmail } = await getGmailAccessToken();
+  const state = await loadState();
+  const lookbackDays = Math.max(1, Math.min(14, Math.round(cfg.mailLookbackDays || 3)));
+  const lastAt = state.processMeta?.mail?.lastTickAt;
+  const sinceEpochSec =
+    lastAt && Number.isFinite(Date.parse(lastAt))
+      ? Math.floor((Date.parse(lastAt) - 15 * 60_000) / 1000)
+      : Math.floor((started - lookbackDays * DAY_MS) / 1000);
+
+  // 1. Revalidate open mail threads + check recently sent threads.
+  const openMail = Object.values(state.threads).filter(
+    (t) => t.mail !== undefined && !t.mail.handled && !t.mail.dismissedByModel
+  );
+  const sentIds = new Set(
+    await searchGmailThreadIds(`in:sent after:${sinceEpochSec}`, 30).catch(() => [] as string[])
+  );
+  for (const t of openMail) {
+    const m = t.mail!;
+    const th = await getGmailThread(m.threadId, "metadata").catch(() => null);
+    if (th === null) continue;
+    if (sentIds.has(m.threadId) || isGmailThreadAnswered(th, accountEmail)) {
+      await withState((s) => {
+        const cur = s.threads[t.key];
+        if (cur?.mail) cur.mail.handled = true;
+        if (cur && (cur.status === "queued" || cur.status === "failed")) cur.status = "done";
+      });
+      run.skipped.push({ key: t.key, reason: "ya respondiste en Gmail" });
+    }
+  }
+
+  // 2. Discover new inbox threads + Google Docs shares/comments.
+  const inboxQuery = `in:inbox -in:sent -category:promotions -category:social newer_than:${lookbackDays}d`;
+  const docsQuery = `from:(drive-shares-dm-noreply@google.com OR drive-shares-noreply@google.com OR comments-noreply@docs.google.com) newer_than:${lookbackDays}d`;
+  const [inboxIds, docsIds] = await Promise.all([
+    searchGmailThreadIds(inboxQuery, 25),
+    searchGmailThreadIds(docsQuery, 15).catch(() => [] as string[]),
+  ]);
+  const candidateIds = [...new Set([...inboxIds, ...docsIds])].slice(0, 30);
+
+  const latestState = await loadState();
+  let queuedNow = 0;
+  for (const threadId of candidateIds) {
+    const key = `mail:${threadId}`;
+    const prev = latestState.threads[key];
+    const th = await getGmailThread(threadId, "metadata").catch(() => null);
+    if (th === null) continue;
+    const cls = classifyGmailThread(th, accountEmail, cfg.mailIgnoredSenders);
+
+    if (prev?.mail !== undefined && prev.mail.lastMessageId === cls.lastMessageId) {
+      if (cls.handled && !prev.mail.handled) {
+        await withState((s) => {
+          if (s.threads[key]?.mail) s.threads[key].mail!.handled = true;
+        });
+      }
+      continue;
+    }
+
+    if (!cls.relevant) {
+      if (prev === undefined) run.skipped.push({ key, reason: cls.reason });
+      else if (cls.handled) {
+        await withState((s) => {
+          if (s.threads[key]?.mail) s.threads[key].mail!.handled = true;
+        });
+      }
+      continue;
+    }
+
+    if (queuedNow >= 10) {
+      run.skipped.push({ key, reason: "límite por corrida (10 hilos)" });
+      continue;
+    }
+    queuedNow += 1;
+
+    await withState((s) => {
+      const existing = s.threads[key];
+      const nowIso = new Date().toISOString();
+      const mailData: MailThread = {
+        threadId,
+        lastMessageId: cls.lastMessageId,
+        subject: cls.subject,
+        from: cls.from,
+        dateIso: cls.dateIso,
+        isAlert: cls.isAlert,
+        snippet: cls.snippet,
+        review: existing?.mail?.review ?? null,
+        handled: false,
+        dismissedByModel: false,
+      };
+      if (existing !== undefined) {
+        existing.mail = mailData;
+        existing.who = cls.from;
+        existing.text = cls.subject;
+        existing.mentionTs = String(Math.floor((Date.parse(cls.dateIso) || Date.now()) / 1000));
+        if (existing.status !== "running") {
+          existing.status = "queued";
+          existing.queuedAt = nowIso;
+        }
+        run.updated.push(key);
+      } else {
+        s.threads[key] = {
+          key,
+          channel: "",
+          channelName: "",
+          threadTs: "",
+          mentionTs: String(Math.floor((Date.parse(cls.dateIso) || Date.now()) / 1000)),
+          permalink: gmailThreadUrl(threadId),
+          who: cls.from,
+          text: cls.subject,
+          status: "queued",
+          queuedAt: nowIso,
+          startedAt: "",
+          finishedAt: "",
+          sessionId: "",
+          costUsd: 0,
+          error: "",
+          result: null,
+          kind: "mail",
+          mail: mailData,
+        };
+        run.queued.push(key);
+        run.found += 1;
+      }
+    });
+  }
+
+  await withState((s) => {
+    s.processMeta = {
+      ...(s.processMeta ?? {}),
+      mail: { lastTickAt: run.at },
+    };
+    s.lastTickAt = run.at;
+  });
+  run.launched = await pump();
+}
+
+async function runNotesTick(_cfg: MentionsConfig, run: RunLog): Promise<void> {
+  const [localNotes, state] = await Promise.all([loadNotes().catch(() => [] as Note[]), loadState()]);
+  const merged = new Map<string, Note>();
+  for (const n of state.watchRefs?.notes ?? []) merged.set(n.id, n);
+  for (const n of localNotes) merged.set(n.id, n);
+
+  const now = Date.now();
+  const due = [...merged.values()].filter((n) => isNoteDue(n, now));
+  const dueKeys = new Set(due.map((n) => `note:${n.id}`));
+
+  await withState((s) => {
+    for (const note of due) {
+      const key = `note:${note.id}`;
+      const prev = s.threads[key];
+      const changed =
+        prev?.note === undefined ||
+        prev.note.text !== note.text ||
+        prev.note.url !== note.url ||
+        prev.note.gone === true;
+      if (!changed) continue;
+      const nowIso = new Date().toISOString();
+      s.threads[key] = {
+        key,
+        channel: "",
+        channelName: "",
+        threadTs: "",
+        mentionTs: String(Math.floor((Date.parse(note.createdAt) || Date.now()) / 1000)),
+        permalink: note.url,
+        who: "",
+        text: note.text || note.url,
+        status: "queued",
+        queuedAt: nowIso,
+        startedAt: "",
+        finishedAt: "",
+        sessionId: prev?.sessionId ?? "",
+        costUsd: prev?.costUsd ?? 0,
+        error: "",
+        result: prev?.result ?? null,
+        kind: "note",
+        note: { ...note, enrichment: prev?.note?.enrichment ?? null, gone: false },
+      };
+      if (prev === undefined) {
+        run.queued.push(key);
+        run.found += 1;
+      } else {
+        run.updated.push(key);
+      }
+    }
+    for (const t of Object.values(s.threads)) {
+      if (t.note !== undefined && !dueKeys.has(t.key) && !t.note.gone) {
+        t.note.gone = true;
+        if (t.status === "queued") t.status = "done";
+        run.skipped.push({ key: t.key, reason: "nota cerrada o pospuesta" });
+      }
+    }
+    s.processMeta = {
+      ...(s.processMeta ?? {}),
+      notes: { lastTickAt: run.at },
+    };
+    s.lastTickAt = run.at;
+  });
+
   run.launched = await pump();
 }
 
@@ -1727,7 +2505,9 @@ export async function tickProcess(id: ManagedProcessId, trigger: "auto" | "manua
     const cfg = (await loadAppConfig()).mentions;
     if (id === "slack") await runSlackTick(cfg, run, started);
     else if (id === "prs") await runPrsTick(cfg, run, started);
-    else await runMirrorTick(cfg, run);
+    else if (id === "mirror") await runMirrorTick(cfg, run, started);
+    else if (id === "mail") await runMailTick(cfg, run, started);
+    else await runNotesTick(cfg, run);
   } catch (e) {
     run.error = (e as Error).message;
   } finally {
@@ -1797,6 +2577,7 @@ export async function updateWatchRefs(patch: WatchRefs): Promise<void> {
       ...(s.watchRefs ?? {}),
       ...(patch.slackUrls !== undefined ? { slackUrls: patch.slackUrls } : {}),
       ...(patch.prRefs !== undefined ? { prRefs: patch.prRefs } : {}),
+      ...(patch.notes !== undefined ? { notes: patch.notes } : {}),
     };
   });
 }
@@ -1899,15 +2680,21 @@ const timers: Record<ManagedProcessId, NodeJS.Timeout | null> = {
   slack: null,
   prs: null,
   mirror: null,
+  mail: null,
+  notes: null,
 };
 const nextTickAtByProcess: Record<ManagedProcessId, string> = {
   slack: "",
   prs: "",
   mirror: "",
+  mail: "",
+  notes: "",
 };
 
 function minIntervalOf(id: ManagedProcessId): number {
-  return id === "mirror" ? 60 : 15;
+  if (id === "mirror" || id === "mail") return 60;
+  if (id === "notes") return 30;
+  return 15;
 }
 
 function scheduleProcess(id: ManagedProcessId, ms: number): void {
@@ -1917,7 +2704,8 @@ function scheduleProcess(id: ManagedProcessId, ms: number): void {
     const appCfg = await loadAppConfig();
     const sched = appCfg.processes.schedules[id];
     if (sched.enabled && inSchedule(sched)) {
-      const ready = id === "slack" ? await slackConfigured() : true;
+      const ready =
+        id === "slack" ? await slackConfigured() : id === "mail" ? await gmailConfigured() : true;
       if (ready) await tickProcess(id, "auto").catch(() => undefined);
     }
     scheduleProcess(id, Math.max(minIntervalOf(id), sched.intervalSec) * 1000);
@@ -2185,6 +2973,21 @@ export function sanitizeMentionsPatch(cur: MentionsConfig, raw: unknown): Mentio
     if (n < 1) return { ok: false, error: "El máximo de PRs por mensaje debe ser al menos 1." };
     patch.prMaxLinksPerMessage = n;
   }
+  if ("prMaxReviewsPerTick" in patch) {
+    const n = Math.round(patch.prMaxReviewsPerTick as number);
+    if (n < 1 || n > 20) return { ok: false, error: "El máximo de reviews por corrida debe estar entre 1 y 20." };
+    patch.prMaxReviewsPerTick = n;
+  }
+  if ("mirrorDueWindowDays" in patch) {
+    const n = Math.round(patch.mirrorDueWindowDays as number);
+    if (n < 1 || n > 90) return { ok: false, error: "La ventana de vencimientos debe estar entre 1 y 90 días." };
+    patch.mirrorDueWindowDays = n;
+  }
+  if ("mailLookbackDays" in patch) {
+    const n = Math.round(patch.mailLookbackDays as number);
+    if (n < 1 || n > 14) return { ok: false, error: "La ventana de Gmail debe estar entre 1 y 14 días." };
+    patch.mailLookbackDays = n;
+  }
 
   return { ok: true, patch: patch as Partial<MentionsConfig> };
 }
@@ -2196,7 +2999,8 @@ export async function onProcessConfigUpdated(id?: ManagedProcessId): Promise<voi
     const sched = appCfg.processes.schedules[p];
     rescheduleProcess(p, sched.intervalSec);
     if (sched.enabled && inSchedule(sched)) {
-      const ready = p === "slack" ? await slackConfigured() : true;
+      const ready =
+        p === "slack" ? await slackConfigured() : p === "mail" ? await gmailConfigured() : true;
       if (ready) void pump().catch(() => undefined);
     }
   }
