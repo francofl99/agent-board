@@ -89,7 +89,15 @@ import {
 } from "./credentials.js";
 import { createGmailAuthUrl, handleGmailOAuthCallback } from "./gmail.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
-import { findItem, inboxView, recordPrApproved, recordSent, saveDecision, type InboxStatus } from "./inbox.js";
+import {
+  findItem,
+  inboxView,
+  recordPrApproved,
+  recordSent,
+  saveDecision,
+  syncNotesToRemoteHost,
+  type InboxStatus,
+} from "./inbox.js";
 import { namedAutopilot } from "./issues.js";
 import {
   postedCount,
@@ -1442,7 +1450,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     if (req.method === "POST") {
       const note = await addNote(await readBody(req));
       if (note === null) json(res, 400, { error: "text or url required" });
-      else json(res, 201, note);
+      else {
+        void syncNotesToRemoteHost().catch(() => {});
+        json(res, 201, note);
+      }
       return;
     }
   }
@@ -1541,6 +1552,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (host.isLocal) {
           json(res, 200, await tickProcess(rawId, "manual"));
         } else if (host.remote) {
+          if (rawId === "notes") await syncNotesToRemoteHost().catch(() => {});
           json(res, 200, await proxyRemoteProcessRun(host.remote, rawId));
         } else {
           json(res, 502, { error: `Servidor remoto no disponible: ${host.hostId}` });
@@ -1585,6 +1597,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ...(result.preflight ? { preflight: result.preflight } : {}),
         });
       } else {
+        if (rawId === "notes") void syncNotesToRemoteHost().catch(() => {});
         json(res, 200, result.overview);
       }
       return;

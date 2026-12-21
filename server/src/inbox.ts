@@ -155,6 +155,28 @@ const PROCESS_SOURCE_LABEL: Record<ManagedProcessId, string> = {
 // Track the last inbox.json / notes snapshot pushed as watchRefs to each remote host so we don't spam POSTs.
 const lastPushedWatchKey = new Map<string, string>();
 
+function pushNotesWatchRefs(remote: RemoteHostConfig, notes: Note[]): Promise<void> {
+  const open = notes.filter((n) => n.status === "open");
+  const sig = `${remote.id}:notes:${open.map((n) => `${n.id}:${n.text}:${n.url}:${n.remindAt}`).join("|")}`;
+  if (lastPushedWatchKey.get(`${remote.id}:notes`) === sig) return Promise.resolve();
+  lastPushedWatchKey.set(`${remote.id}:notes`, sig);
+  return pushRemoteWatchRefs(remote, { notes: open }).catch(() => {
+    lastPushedWatchKey.delete(`${remote.id}:notes`);
+  });
+}
+
+export async function syncNotesToRemoteHost(notes?: Note[]): Promise<void> {
+  const [appCfg, allNotes] = await Promise.all([
+    loadAppConfig(),
+    notes !== undefined ? Promise.resolve(notes) : loadNotes(),
+  ]);
+  const hostId = appCfg.processes.hosts.notes || "local";
+  if (hostId === "" || hostId === "local") return;
+  const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+  if (!remote) return;
+  await pushNotesWatchRefs(remote, allNotes);
+}
+
 function syncWatchRefsToRemote(
   remote: RemoteHostConfig,
   procId: ManagedProcessId,
@@ -163,13 +185,7 @@ function syncWatchRefsToRemote(
 ): void {
   if (procId !== "slack" && procId !== "prs" && procId !== "notes") return;
   if (procId === "notes") {
-    const open = notes.filter((n) => n.status === "open");
-    const sig = `${remote.id}:notes:${open.map((n) => `${n.id}:${n.text}:${n.url}:${n.remindAt}`).join("|")}`;
-    if (lastPushedWatchKey.get(`${remote.id}:notes`) === sig) return;
-    lastPushedWatchKey.set(`${remote.id}:notes`, sig);
-    void pushRemoteWatchRefs(remote, { notes: open }).catch(() => {
-      lastPushedWatchKey.delete(`${remote.id}:notes`);
-    });
+    void pushNotesWatchRefs(remote, notes);
     return;
   }
   const sig = `${remote.id}:${procId}:${report.generatedAt ?? ""}:${report.items.length}`;
@@ -441,10 +457,12 @@ const NOTE_PATCH: Record<InboxStatus, "open" | "done" | "dismissed"> = {
 
 export async function saveDecision(id: string, patch: DecisionPatch): Promise<unknown> {
   if (id.startsWith(NOTE_PREFIX) && patch.status !== undefined) {
-    return updateNote(id.slice(NOTE_PREFIX.length), {
+    const updated = await updateNote(id.slice(NOTE_PREFIX.length), {
       status: NOTE_PATCH[patch.status],
       ...(patch.status === "snoozed" ? { remindAt: tomorrowMorning() } : {}),
     });
+    if (updated !== null) void syncNotesToRemoteHost().catch(() => {});
+    return updated;
   }
   const item = (await loadItems()).find((i) => i.id === id);
   if (item === undefined) return null;
