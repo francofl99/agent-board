@@ -88,6 +88,8 @@ export interface MentionsConfig {
   ignoredChannels: string[];
   // Slack search does not flag app messages: apps that post as users are ignored by id or name.
   ignoredUsers: string[];
+  // Also watch 1-on-1 DMs (`is:dm`) that don't carry an explicit <@userId> mention.
+  includeDms: boolean;
   maxDailyUsd: number; // no new session starts once today's analyses cost this much
   sessionTimeoutMin: number;
   allowedTools: string[];
@@ -166,6 +168,7 @@ export function defaultMentionsConfig(): MentionsConfig {
       "pcx-pull-requests",
     ],
     ignoredUsers: ["U04HWVD9UQ6", "github", "rocky console"],
+    includeDms: true,
     maxDailyUsd: 10,
     sessionTimeoutMin: 20,
     allowedTools: [
