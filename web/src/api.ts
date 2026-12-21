@@ -272,10 +272,19 @@ export const startGmailAuth = (open = true) =>
     method: "POST",
     body: JSON.stringify({ open }),
   });
-export const approvePrFromInbox = (itemId: string, text: string) =>
+export const approvePrFromInbox = (itemId: string, text: string, force = false) =>
   req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
     method: "POST",
-    body: JSON.stringify({ text }),
+    body: JSON.stringify(force ? { text, force: true } : { text }),
+  });
+export const notifyPrAuthor = (itemId: string, payload: { text?: string; reasons?: string[] }) =>
+  req<{
+    ok: boolean;
+    sent: SentReply;
+    recipient: { username: string; channel: string; authorLogin: string; authorName: string };
+  }>(`/api/inbox/${encodeURIComponent(itemId)}/notify-author`, {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 export const postAllCandidates = () =>
   req<{ posted: string[]; failed: { id: string; error: string }[] }>("/api/autopilot/post-candidates", {

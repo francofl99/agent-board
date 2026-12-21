@@ -17,10 +17,12 @@ import type { FleetSession } from "./types.js";
 
 export class RemoteFetchError extends Error {
   status?: number;
-  constructor(message: string, status?: number) {
+  data?: Record<string, unknown>;
+  constructor(message: string, status?: number, data?: Record<string, unknown>) {
     super(message);
     this.name = "RemoteFetchError";
     this.status = status;
+    this.data = data;
   }
 }
 
@@ -184,12 +186,14 @@ async function remoteFetchJson<T>(
 
   if (!res.ok) {
     let msg = `HTTP ${res.status}`;
+    let data: Record<string, unknown> | undefined;
     try {
       const txt = await res.text();
       if (txt) {
         try {
-          const parsed = JSON.parse(txt) as { error?: string };
-          msg = parsed.error || txt;
+          const parsed = JSON.parse(txt) as Record<string, unknown>;
+          data = parsed;
+          msg = (typeof parsed.error === "string" && parsed.error) || txt;
         } catch {
           msg = txt;
         }
@@ -198,9 +202,9 @@ async function remoteFetchJson<T>(
       /* ignore */
     }
     if (res.status === 401) {
-      throw new RemoteFetchError("Token inválido o faltante (401)", 401);
+      throw new RemoteFetchError("Token inválido o faltante (401)", 401, data);
     }
-    throw new RemoteFetchError(msg, res.status);
+    throw new RemoteFetchError(msg, res.status, data);
   }
 
   return (await res.json()) as T;
@@ -891,13 +895,33 @@ export async function proxyRemoteMarkSlackHandled(
 export async function proxyRemoteInboxApprove(
   remote: RemoteHostConfig,
   itemId: string,
-  text?: string
-): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
-  return remoteFetchJson<{ ok: boolean; url?: string; reasons?: string[] }>(
+  text?: string,
+  force = false
+): Promise<{
+  ok: boolean;
+  url?: string;
+  reasons?: string[];
+  canForce?: boolean;
+  author?: string;
+  authorName?: string;
+  prUrl?: string;
+}> {
+  const payload: Record<string, unknown> = {};
+  if (text !== undefined) payload.text = text;
+  if (force) payload.force = true;
+  return remoteFetchJson<{
+    ok: boolean;
+    url?: string;
+    reasons?: string[];
+    canForce?: boolean;
+    author?: string;
+    authorName?: string;
+    prUrl?: string;
+  }>(
     remote.url,
     remote.token,
     `/api/node/inbox/${encodeURIComponent(itemId)}/approve`,
-    { method: "POST", body: JSON.stringify(text !== undefined ? { text } : {}) },
+    { method: "POST", body: JSON.stringify(payload) },
     35_000
   );
 }
@@ -938,6 +962,39 @@ export async function proxyRemoteSlackSend(
     "/api/node/slack/send",
     { method: "POST", body: JSON.stringify({ target, text }) },
     15_000
+  );
+}
+
+export interface RemoteSlackDmAuthorPayload {
+  login: string;
+  name?: string;
+  email?: string;
+  text: string;
+  preferredChannel?: string;
+  preferredUsername?: string;
+}
+
+export interface SlackDmAuthorResponse {
+  ok: true;
+  sent: Sent;
+  recipient: {
+    username: string;
+    channel: string;
+    authorLogin: string;
+    authorName: string;
+  };
+}
+
+export async function proxyRemoteSlackDmAuthor(
+  remote: RemoteHostConfig,
+  payload: RemoteSlackDmAuthorPayload
+): Promise<SlackDmAuthorResponse> {
+  return remoteFetchJson<SlackDmAuthorResponse>(
+    remote.url,
+    remote.token,
+    "/api/node/slack/dm-author",
+    { method: "POST", body: JSON.stringify(payload) },
+    25_000
   );
 }
 

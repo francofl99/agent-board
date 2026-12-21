@@ -154,7 +154,7 @@ export interface LivePr {
   mergeable: string;
   headRefOid: string;
   baseRefName?: string;
-  author: { login: string };
+  author: { login: string; name?: string };
   statusCheckRollup: StatusCheck[];
   reviews: { author: { login: string }; state: string; commit?: { oid: string } }[];
 }
@@ -342,6 +342,86 @@ function liveGateReasons(
   const mine = pr.reviews.filter((r) => r.author.login.toLowerCase() === me.toLowerCase());
   if (mine.some((r) => r.state === "APPROVED" && r.commit?.oid === pr.headRefOid)) reasons.push("ya lo aprobaste");
   return reasons;
+}
+
+const HARD_NON_FORCIBLE_REASONS = new Set([
+  "ya está mergeado",
+  "está cerrado",
+  "es tu propio PR",
+  "ya lo aprobaste",
+  "no es un PR de GitHub",
+  "ya fue aprobado",
+  "no es un PR revisado por el board",
+]);
+
+export function canForceApprove(reasons: readonly string[]): boolean {
+  return reasons.length > 0 && reasons.every((r) => !HARD_NON_FORCIBLE_REASONS.has(r));
+}
+
+export function forceGateReasons(pr: LivePr, me: string): string[] {
+  const reasons: string[] = [];
+  if (pr.state !== "OPEN") reasons.push(pr.state === "MERGED" ? "ya está mergeado" : "está cerrado");
+  if (me !== "" && pr.author.login.toLowerCase() === me.toLowerCase()) reasons.push("es tu propio PR");
+  const mine = pr.reviews.filter((r) => r.author.login.toLowerCase() === me.toLowerCase());
+  if (mine.some((r) => r.state === "APPROVED" && r.commit?.oid === pr.headRefOid)) reasons.push("ya lo aprobaste");
+  return reasons;
+}
+
+export function prForceGateOf(pr: LivePr, me: string): PrGate {
+  const reasons = forceGateReasons(pr, me);
+  return {
+    ok: reasons.length === 0,
+    reasons,
+    checkedAt: new Date().toISOString(),
+    headSha: pr.headRefOid,
+    author: pr.author.login,
+    state: pr.state,
+  };
+}
+
+const REASON_ACTION_BULLET: Record<string, string> = {
+  "tiene conflictos": "Resolver los conflictos de merge con la rama base",
+  "es draft": "Sacarlo de draft (marcarlo como Ready for review)",
+  "CI en curso": "Esperar a que terminen de correr los checks de CI",
+  "CI en rojo": "Arreglar los checks de CI que están fallando",
+  "GitHub no confirmó que sea mergeable": "Verificar que GitHub lo marque como mergeable",
+  "hay hallazgos P0/P1": "Revisar los hallazgos bloqueantes (P0/P1) del review",
+  "hay commits nuevos desde el análisis": "Revisar los commits nuevos subidos después del último análisis",
+  "la review pide cambios": "Aplicar los cambios pedidos en la review",
+  "la review deja comentarios": "Revisar los comentarios pendientes de la review",
+  "sin análisis": "Completar el análisis del PR antes de aprobar",
+};
+
+export function prBlockMessageForDev(ref: PrRef, reasons: readonly string[]): string {
+  const url = prUrlOf(ref);
+  const clean = reasons
+    .map((r) => r.trim())
+    .filter((r) => r !== "" && !HARD_NON_FORCIBLE_REASONS.has(r));
+  if (clean.length === 0) {
+    return `Hola! Quise aprobar tu PR ${url} pero todavía falta destrabarlo para poder aprobarlo. Cuando esté listo avisame y lo apruebo!`;
+  }
+  const bullets = clean.map((r) => `- ${REASON_ACTION_BULLET[r] ?? (r.charAt(0).toUpperCase() + r.slice(1))}`);
+  return [
+    `Hola! Quise aprobar tu PR ${url} pero falta resolver esto para poder aprobarlo:`,
+    ...bullets,
+    "",
+    "Cuando esté listo avisame y lo apruebo!",
+  ].join("\n");
+}
+
+export async function fetchGhUserProfile(login: string): Promise<{ name: string; email: string }> {
+  const clean = login.trim();
+  if (clean === "" || !/^[A-Za-z0-9-]+$/.test(clean)) return { name: "", email: "" };
+  try {
+    const { stdout } = await run("gh", ["api", `users/${clean}`], { env: await ghEnv(), timeout: 15_000 });
+    const parsed = JSON.parse(stdout || "{}") as { name?: unknown; email?: unknown };
+    return {
+      name: typeof parsed.name === "string" ? parsed.name.trim() : "",
+      email: typeof parsed.email === "string" ? parsed.email.trim() : "",
+    };
+  } catch {
+    return { name: "", email: "" };
+  }
 }
 
 export function prGateOf(
