@@ -64,12 +64,14 @@ import {
 import {
   approvePr,
   blocking,
+  canForceApprove,
   fetchPrStates,
   gateOf,
   ghLogin,
   livePr,
   parsePrReview,
   PR_REVIEW_SCHEMA,
+  prForceGateOf,
   prGateOf,
   prKeyOf,
   prLinksIn,
@@ -1841,9 +1843,23 @@ async function refreshPrGates(run: RunLog): Promise<void> {
   }
 }
 
-export async function approveThread(itemId: string, text?: string): Promise<{ ok: boolean; url?: string; reasons?: string[] }> {
+export interface ApproveThreadResult {
+  ok: boolean;
+  url?: string;
+  reasons?: string[];
+  canForce?: boolean;
+  author?: string;
+  authorName?: string;
+  prUrl?: string;
+}
+
+export async function approveThread(
+  itemId: string,
+  text?: string,
+  opts: { force?: boolean } = {}
+): Promise<ApproveThreadResult> {
   const t = await findThreadByItemId(itemId);
-  if (t?.pr === undefined) return { ok: false, reasons: ["no es un PR revisado por el board"] };
+  if (t?.pr === undefined) return { ok: false, reasons: ["no es un PR revisado por el board"], canForce: false };
   const cfg = (await loadAppConfig()).mentions;
   if (myLogin === "") myLogin = await ghLogin().catch(() => "");
   const live = await livePr(t.pr);
@@ -1856,11 +1872,22 @@ export async function approveThread(itemId: string, text?: string): Promise<{ ok
       s.handledPrs[t.key] = { at: displayGate.checkedAt, reason: settled, headSha: live.headRefOid };
     }
   });
-  const clickGate = prGateOf(live, myLogin, cfg, {
-    reviewedSha: t.pr.review !== null ? t.pr.headSha : undefined,
-    findings: t.pr.review?.findings,
-  });
-  if (!clickGate.ok) return { ok: false, reasons: clickGate.reasons };
+  const clickGate = opts.force
+    ? prForceGateOf(live, myLogin)
+    : prGateOf(live, myLogin, cfg, {
+        reviewedSha: t.pr.review !== null ? t.pr.headSha : undefined,
+        findings: t.pr.review?.findings,
+      });
+  if (!clickGate.ok) {
+    return {
+      ok: false,
+      reasons: clickGate.reasons,
+      canForce: !opts.force && canForceApprove(clickGate.reasons),
+      author: live.author.login,
+      authorName: live.author.name ?? "",
+      prUrl: prUrlOf(t.pr),
+    };
+  }
   const body = text !== undefined ? text.trim() : (t.pr.review?.comment ?? "").trim();
   const url = await approvePr(t.pr, body);
   const at = new Date().toISOString();

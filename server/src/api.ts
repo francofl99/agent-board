@@ -67,6 +67,7 @@ import {
   proxyRemoteProcessConfig,
   proxyRemoteProcessRun,
   proxyRemoteSessionResume,
+  proxyRemoteSlackDmAuthor,
   proxyRemoteSlackSend,
   proxyRemoteThreadLog,
   proxyRemoteThreadRetry,
@@ -134,8 +135,25 @@ import {
   switchProcessHost,
 } from "./processes.js";
 import { addNote, loadNotes } from "./notes.js";
-import { approvePr, ghLogin, livePr, prGateOf, prRefOf } from "./pr-review.js";
-import { sendReply, slackConfigured, targetOf } from "./slack.js";
+import {
+  approvePr,
+  canForceApprove,
+  fetchGhUserProfile,
+  ghLogin,
+  livePr,
+  prBlockMessageForDev,
+  prForceGateOf,
+  prGateOf,
+  prRefOf,
+  prUrlOf,
+} from "./pr-review.js";
+import {
+  resolveSlackDmForAuthor,
+  sendDmToChannel,
+  sendReply,
+  slackConfigured,
+  targetOf,
+} from "./slack.js";
 import { readTranscript } from "./timeline.js";
 import { addGroup, knownGroups, loadUserData, saveUserData, userDataFor } from "./store.js";
 import { loadThemes, THEMES_DIR } from "./themes.js";
@@ -668,6 +686,56 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
+  if (p === "/api/node/slack/dm-author" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const login = typeof body?.login === "string" ? body.login.trim() : "";
+    const name = typeof body?.name === "string" ? body.name.trim() : "";
+    const email = typeof body?.email === "string" ? body.email.trim() : "";
+    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    const preferredChannel = typeof body?.preferredChannel === "string" ? body.preferredChannel.trim() : "";
+    const preferredUsername = typeof body?.preferredUsername === "string" ? body.preferredUsername.trim() : "";
+    if ((login === "" && preferredChannel === "") || text === "") {
+      json(res, 400, { error: "login (o preferredChannel) y text son obligatorios" });
+      return;
+    }
+    try {
+      const appCfg = await loadAppConfig();
+      const dm = await resolveSlackDmForAuthor({
+        login,
+        name,
+        email,
+        selfUserId: appCfg.mentions.userId,
+        ignoredUsers: appCfg.mentions.ignoredUsers,
+        preferredChannel,
+        preferredUsername,
+      });
+      if (dm === null) {
+        json(res, 404, {
+          error: `No encontré un DM en Slack con @${login || preferredUsername}${name ? ` (${name})` : ""}`,
+        });
+        return;
+      }
+      const sent = await sendDmToChannel(dm.channel, text, dm.workspace);
+      json(res, 200, {
+        ok: true,
+        sent,
+        recipient: {
+          username: dm.username,
+          channel: dm.channel,
+          authorLogin: login,
+          authorName: name,
+        },
+      });
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
   const nodeInboxAutopilot = p.match(/^\/api\/node\/inbox\/(.+)\/autopilot$/);
   if (nodeInboxAutopilot !== null && req.method === "POST") {
     if (!fromBoard(req, cfgPort) && !authedRemote) {
@@ -688,10 +756,20 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const id = decodeURIComponent(nodeInboxApprove[1]);
     const body = await readBody(req);
     const hasText = typeof body?.text === "string";
+    const force = body?.force === true;
     try {
-      const out = await approveThread(id, hasText ? body.text : undefined);
+      const out = await approveThread(id, hasText ? body.text : undefined, { force });
       if (out.ok) json(res, 200, out);
-      else json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+      else {
+        json(res, 409, {
+          error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`,
+          reasons: out.reasons,
+          canForce: out.canForce ?? (!force && canForceApprove(out.reasons ?? [])),
+          author: out.author ?? "",
+          authorName: out.authorName ?? "",
+          prUrl: out.prUrl ?? "",
+        });
+      }
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
     }
@@ -1739,6 +1817,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const body = await readBody(req);
     const hasText = typeof body.text === "string";
     const text = hasText ? body.text : "";
+    const force = body.force === true;
     try {
       const appCfg = await loadAppConfig();
       const prsHost = resolveProcessHost(appCfg, "prs");
@@ -1746,31 +1825,61 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         const item = await findItem(id);
         if (item?.hostId === prsHost.hostId) {
           try {
-            const out = await proxyRemoteInboxApprove(prsHost.remote, id, hasText ? text : undefined);
+            const out = await proxyRemoteInboxApprove(prsHost.remote, id, hasText ? text : undefined, force);
             if (out.ok) {
               await saveDecision(id, { status: "done" }).catch(() => undefined);
               json(res, 200, out);
             } else {
+              const reasons = out.reasons ?? [];
               json(res, 409, {
-                error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`,
-                reasons: out.reasons,
+                error: `No se puede aprobar: ${reasons.join(", ")}`,
+                reasons,
+                canForce: out.canForce ?? (!force && canForceApprove(reasons)),
+                author: out.author || item.who || "",
+                authorName: out.authorName ?? "",
+                prUrl: out.prUrl || item.url || "",
               });
             }
           } catch (e) {
             const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
-            json(res, status, { error: (e as Error).message });
+            if (status === 409 && e instanceof RemoteFetchError && e.data) {
+              const reasons = Array.isArray(e.data.reasons)
+                ? e.data.reasons.filter((r): r is string => typeof r === "string")
+                : [];
+              json(res, 409, {
+                error: (typeof e.data.error === "string" && e.data.error) || e.message,
+                reasons,
+                canForce:
+                  typeof e.data.canForce === "boolean"
+                    ? e.data.canForce
+                    : !force && canForceApprove(reasons),
+                author: (typeof e.data.author === "string" && e.data.author) || item.who || "",
+                authorName: typeof e.data.authorName === "string" ? e.data.authorName : "",
+                prUrl: (typeof e.data.prUrl === "string" && e.data.prUrl) || item.url || "",
+              });
+            } else {
+              json(res, status, { error: (e as Error).message });
+            }
           }
           return;
         }
       }
       const thread = await findThreadByItemId(id);
       if (thread?.pr !== undefined) {
-        const out = await approveThread(id, hasText ? text : undefined);
+        const out = await approveThread(id, hasText ? text : undefined, { force });
         if (out.ok) {
           await saveDecision(id, { status: "done" }).catch(() => undefined);
           json(res, 200, out);
         } else {
-          json(res, 409, { error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`, reasons: out.reasons });
+          const reasons = out.reasons ?? [];
+          json(res, 409, {
+            error: `No se puede aprobar: ${reasons.join(", ")}`,
+            reasons,
+            canForce: out.canForce ?? (!force && canForceApprove(reasons)),
+            author: out.author ?? "",
+            authorName: out.authorName ?? "",
+            prUrl: out.prUrl ?? prUrlOf(thread.pr),
+          });
         }
         return;
       }
@@ -1781,17 +1890,27 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       const ref = item.source === "pr" ? prRefOf(item.url) : null;
       if (ref === null) {
-        json(res, 409, { error: "No se puede aprobar: el item no es un PR de GitHub", reasons: ["no es un PR de GitHub"] });
+        json(res, 409, {
+          error: "No se puede aprobar: el item no es un PR de GitHub",
+          reasons: ["no es un PR de GitHub"],
+          canForce: false,
+        });
         return;
       }
       if (item.executed !== null) {
-        json(res, 409, { error: "No se puede aprobar: ya fue aprobado", reasons: ["ya fue aprobado"] });
+        json(res, 409, {
+          error: "No se puede aprobar: ya fue aprobado",
+          reasons: ["ya fue aprobado"],
+          canForce: false,
+        });
         return;
       }
       const cfg = appCfg.mentions;
       const [pr, me] = await Promise.all([livePr(ref), ghLogin()]);
       const reviewedSha = /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
-      const gate = prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
+      const gate = force
+        ? prForceGateOf(pr, me)
+        : prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
       if (!gate.ok) {
         if (!item.id.startsWith("note:")) {
           const settled =
@@ -1804,13 +1923,132 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                   : null;
           if (settled !== null) await markPrHandled(ref, settled, pr.headRefOid).catch(() => undefined);
         }
-        json(res, 409, { error: `No se puede aprobar: ${gate.reasons.join(", ")}`, reasons: gate.reasons });
+        json(res, 409, {
+          error: `No se puede aprobar: ${gate.reasons.join(", ")}`,
+          reasons: gate.reasons,
+          canForce: !force && canForceApprove(gate.reasons),
+          author: pr.author.login,
+          authorName: pr.author.name ?? "",
+          prUrl: prUrlOf(ref),
+        });
         return;
       }
       const comment = hasText ? text.trim() : (item.action?.text ?? "").trim();
       const url = await approvePr(ref, comment);
       await recordPrApproved(item, { at: new Date().toISOString(), url, text: comment });
       json(res, 200, { ok: true, url });
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const notifyAuthor = p.match(/^\/api\/inbox\/(.+)\/notify-author$/);
+  if (notifyAuthor !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort)) {
+      json(res, 403, { error: "only the board can notify PR authors" });
+      return;
+    }
+    const id = decodeURIComponent(notifyAuthor[1]);
+    const body = await readBody(req);
+    const customText = typeof body.text === "string" ? body.text.trim() : "";
+    const reqReasons = Array.isArray(body.reasons)
+      ? body.reasons.filter((r: unknown): r is string => typeof r === "string" && r.trim() !== "").slice(0, 15)
+      : [];
+    try {
+      const [thread, item] = await Promise.all([findThreadByItemId(id), findItem(id)]);
+      const ref =
+        thread?.pr !== undefined
+          ? { repo: thread.pr.repo, number: thread.pr.number }
+          : item !== undefined && item.source === "pr"
+            ? prRefOf(item.url)
+            : null;
+      if (ref === null) {
+        json(res, 404, { error: "El item no corresponde a un PR de GitHub" });
+        return;
+      }
+
+      const live = await livePr(ref).catch(() => null);
+      const authorLogin = live?.author.login || (thread?.pr?.origin === "requested" ? thread.who : "") || item?.who || "";
+      let authorName = live?.author.name?.trim() ?? "";
+      let authorEmail = "";
+      if (authorLogin !== "" && authorName === "") {
+        const profile = await fetchGhUserProfile(authorLogin);
+        authorName = profile.name;
+        authorEmail = profile.email;
+      }
+
+      const preferredChannel =
+        thread?.pr !== undefined && thread.pr.origin !== "requested" && thread.channel.startsWith("D")
+          ? thread.channel
+          : "";
+      const preferredUsername = preferredChannel !== "" ? thread?.who ?? "" : "";
+
+      if (authorLogin === "" && preferredChannel === "") {
+        json(res, 404, { error: "No se pudo identificar el autor del PR" });
+        return;
+      }
+
+      const reasons =
+        reqReasons.length > 0
+          ? reqReasons
+          : thread?.pr?.gate?.reasons?.length
+            ? thread.pr.gate.reasons
+            : item?.mention?.gateReasons ?? [];
+      const message = customText !== "" ? customText : prBlockMessageForDev(ref, reasons);
+
+      const appCfg = await loadAppConfig();
+      const slackHost = resolveProcessHost(appCfg, "slack");
+      const localSlackOk = await slackConfigured();
+
+      if (localSlackOk || slackHost.isLocal || !slackHost.remote) {
+        if (!localSlackOk) {
+          json(res, 400, { error: "Falta el token de Slack (SLACK_USER_TOKEN)" });
+          return;
+        }
+        const dm = await resolveSlackDmForAuthor({
+          login: authorLogin,
+          name: authorName,
+          email: authorEmail,
+          selfUserId: appCfg.mentions.userId,
+          ignoredUsers: appCfg.mentions.ignoredUsers,
+          preferredChannel,
+          preferredUsername,
+        });
+        if (dm === null) {
+          json(res, 404, {
+            error: `No encontré un DM en Slack con @${authorLogin || preferredUsername}${authorName ? ` (${authorName})` : ""}`,
+          });
+          return;
+        }
+        const sent = await sendDmToChannel(dm.channel, message, dm.workspace);
+        json(res, 200, {
+          ok: true,
+          sent,
+          recipient: {
+            username: dm.username,
+            channel: dm.channel,
+            authorLogin,
+            authorName,
+          },
+        });
+        return;
+      }
+
+      try {
+        const out = await proxyRemoteSlackDmAuthor(slackHost.remote, {
+          login: authorLogin,
+          name: authorName,
+          email: authorEmail,
+          text: message,
+          preferredChannel,
+          preferredUsername,
+        });
+        json(res, 200, out);
+      } catch (e) {
+        const status = e instanceof RemoteFetchError && e.status ? e.status : 502;
+        json(res, status, { error: (e as Error).message });
+      }
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
     }

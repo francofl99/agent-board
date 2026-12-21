@@ -3,6 +3,7 @@ import {
   approvePrFromInbox,
   getSlack,
   launchAutopilot,
+  notifyPrAuthor,
   openLink,
   openMentionSession,
   postAllCandidates,
@@ -75,16 +76,60 @@ const MENTION_TAG: Record<MentionThreadStatus, string> = {
   failed: "análisis falló",
 };
 
+const PR_REASON_BULLET: Record<string, string> = {
+  "tiene conflictos": "Resolver los conflictos de merge con la rama base",
+  "es draft": "Sacarlo de draft (marcarlo como Ready for review)",
+  "CI en curso": "Esperar a que terminen de correr los checks de CI",
+  "CI en rojo": "Arreglar los checks de CI que están fallando",
+  "GitHub no confirmó que sea mergeable": "Verificar que GitHub lo marque como mergeable",
+  "hay hallazgos P0/P1": "Revisar los hallazgos bloqueantes (P0/P1) del review",
+  "hay commits nuevos desde el análisis": "Revisar los commits nuevos subidos después del último análisis",
+  "la review pide cambios": "Aplicar los cambios pedidos en la review",
+  "la review deja comentarios": "Revisar los comentarios pendientes de la review",
+};
+
+function defaultPrDmMessage(url: string, reasons: string[]): string {
+  const bullets = reasons
+    .map((r) => r.trim())
+    .filter(Boolean)
+    .map((r) => `- ${PR_REASON_BULLET[r] ?? (r.charAt(0).toUpperCase() + r.slice(1))}`);
+  if (bullets.length === 0) {
+    return `Hola! Quise aprobar tu PR ${url} pero todavía falta destrabarlo para poder aprobarlo. Cuando esté listo avisame y lo apruebo!`;
+  }
+  return [
+    `Hola! Quise aprobar tu PR ${url} pero falta resolver esto para poder aprobarlo:`,
+    ...bullets,
+    "",
+    "Cuando esté listo avisame y lo apruebo!",
+  ].join("\n");
+}
+
 function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPanel = false }: DetailBodyProps) {
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
   const [sendError, setSendError] = useState("");
   const [approving, setApproving] = useState<"idle" | "busy" | "done">("idle");
+  const [approveBlock, setApproveBlock] = useState<{
+    reasons: string[];
+    canForce: boolean;
+    author: string;
+  } | null>(null);
+  const [dmOpen, setDmOpen] = useState(false);
+  const [dmText, setDmText] = useState("");
+  const [dmState, setDmState] = useState<"idle" | "sending" | "error">("idle");
+  const [dmError, setDmError] = useState("");
+  const [dmSent, setDmSent] = useState<{ username: string; at: string; permalink: string; text: string } | null>(null);
   const [posting, setPosting] = useState<"idle" | "busy" | "done">("idle");
 
   useEffect(() => {
     setSending("idle");
     setSendError("");
     setApproving("idle");
+    setApproveBlock(null);
+    setDmOpen(false);
+    setDmText("");
+    setDmState("idle");
+    setDmError("");
+    setDmSent(null);
     setPosting("idle");
   }, [item.id]);
 
@@ -123,24 +168,73 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
     }
   };
 
-  const approvePr = async () => {
+  const approvePr = async (force = false) => {
     if (!canApprovePr || approving === "busy") return;
     setApproving("busy");
+    setSendError("");
+    if (force) setSending("idle");
     try {
-      await approvePrFromInbox(item.id, text.trim());
+      await approvePrFromInbox(item.id, text.trim(), force);
       setApproving("done");
+      setApproveBlock(null);
       onDecide({ status: "done" });
+    } catch (e) {
+      const raw = (e as Error).message.replace(/^\d+ /, "");
+      let reason = raw;
+      let parsed: { error?: string; reasons?: string[]; canForce?: boolean; author?: string } | null = null;
+      try {
+        parsed = JSON.parse(raw) as { error?: string; reasons?: string[]; canForce?: boolean; author?: string };
+        reason = parsed.error ?? raw;
+      } catch {
+        // Not the API's JSON: show as-is.
+      }
+      if (parsed && Array.isArray(parsed.reasons)) {
+        setApproveBlock({
+          reasons: parsed.reasons,
+          canForce: parsed.canForce === true,
+          author: parsed.author || item.who || "",
+        });
+      } else {
+        setApproveBlock(null);
+      }
+      setSendError(reason);
+      setSending("error");
+      setApproving("idle");
+    }
+  };
+
+  const openDmComposer = (reasons: string[]) => {
+    setDmError("");
+    setDmState("idle");
+    setDmText(defaultPrDmMessage(item.url, reasons));
+    setDmOpen(true);
+  };
+
+  const sendPrDm = async () => {
+    if (dmState === "sending" || dmText.trim() === "") return;
+    setDmState("sending");
+    setDmError("");
+    try {
+      const reasons = approveBlock?.reasons ?? item.mention?.gateReasons ?? [];
+      const res = await notifyPrAuthor(item.id, { text: dmText.trim(), reasons });
+      setDmSent({
+        username: res.recipient.username,
+        at: res.sent.at,
+        permalink: res.sent.permalink,
+        text: res.sent.text,
+      });
+      setDmOpen(false);
+      setDmState("idle");
     } catch (e) {
       const raw = (e as Error).message.replace(/^\d+ /, "");
       let reason = raw;
       try {
         reason = (JSON.parse(raw) as { error?: string }).error ?? raw;
       } catch {
-        // Not the API's JSON: show as-is.
+        // ignore
       }
-      setSendError(reason);
-      setSending("error");
-      setApproving("idle");
+      setDmError(reason);
+      setDmState("error");
     }
   };
 
@@ -175,7 +269,7 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
           <button
             className={approvePrimary ? "primary" : ""}
             disabled={approving === "busy"}
-            onClick={approvePr}
+            onClick={() => void approvePr(false)}
             title={approveTitle}
           >
             {approving === "busy" ? "Aprobando…" : "Aprobar en GitHub"}
@@ -225,9 +319,71 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
         )}
       </div>
       {sending === "error" && (
-        <p className="ierr">
-          {canPost ? "No se postuló" : approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}
-        </p>
+        <div className="ierr-box">
+          <p className="ierr">
+            {canPost ? "No se postuló" : approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}
+          </p>
+          {approveBlock?.canForce && canApprovePr && (
+            <div className="iacts" style={{ marginTop: 6 }}>
+              <button
+                disabled={approving === "busy"}
+                onClick={() => void approvePr(true)}
+                title="Aprueba el PR en GitHub ignorando conflictos, CI o draft"
+              >
+                {approving === "busy" ? "Aprobando…" : "Aprobar forzado"}
+              </button>
+              {slackReady && (
+                <button
+                  disabled={dmState === "sending"}
+                  onClick={() => openDmComposer(approveBlock.reasons)}
+                  title="Envía un DM privado en Slack al autor indicando qué falta para aprobar"
+                >
+                  Avisar por DM al dev
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {dmOpen && (
+        <div className="isub iprop">
+          <span className="ilabel">
+            <span>DM privado al dev {approveBlock?.author ? `(@${approveBlock.author})` : ""}</span>
+            <span className="dim">Slack · DM</span>
+          </span>
+          <textarea
+            rows={4}
+            value={dmText}
+            disabled={dmState === "sending"}
+            onChange={(e) => setDmText(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && e.metaKey) {
+                e.preventDefault();
+                void sendPrDm();
+              }
+            }}
+          />
+          <div className="iacts" style={{ marginTop: 6 }}>
+            <button className="primary" disabled={dmState === "sending" || dmText.trim() === ""} onClick={() => void sendPrDm()}>
+              {dmState === "sending" ? "Enviando DM…" : "Enviar DM"} <kbd>⌘↵</kbd>
+            </button>
+            <button disabled={dmState === "sending"} onClick={() => setDmOpen(false)}>
+              Cancelar
+            </button>
+          </div>
+          {dmState === "error" && <p className="ierr">{dmError}</p>}
+        </div>
+      )}
+      {dmSent !== null && (
+        <section className="isub isent">
+          <h4>
+            DM enviado a @{dmSent.username} · {clock(dmSent.at)} ·{" "}
+            <a href={dmSent.permalink} target="_blank" rel="noreferrer" onClick={viaBrowserProfile}>
+              ver en Slack ↗
+            </a>
+          </h4>
+          <p>{dmSent.text}</p>
+        </section>
       )}
       {item.pinned && item.noteText !== "" && item.noteText !== item.title && (
         <section className="isub">

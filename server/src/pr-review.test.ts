@@ -4,17 +4,21 @@ import { defaultMentionsConfig } from "./config.js";
 import {
   buildPrStatesQuery,
   buildReviewRequestedSearchArgs,
+  canForceApprove,
   gateOf,
   latestChecks,
   parsePrReview,
   parsePrStatesResponse,
   pollMergeable,
+  prBlockMessageForDev,
+  prForceGateOf,
   prGateOf,
   prLinksIn,
   prReadinessReasons,
   prRefOf,
   type PrReview,
 } from "./pr-review.js";
+import { matchSlackDmPeer } from "./slack.js";
 
 const cfg = defaultMentionsConfig();
 const HEAD = "189a3b8662aa";
@@ -292,5 +296,77 @@ test("prReadinessReasons rejects PRs not targeting the configured base branch", 
   assert.deepEqual(
     prReadinessReasons(pr({ baseRefName: "claude/ITWC-1868-suggested-response-agent" }), "francofl99", ""),
     []
+  );
+});
+
+test("prForceGateOf bypasses soft blockers (conflicts, CI, draft) but still enforces hard GitHub invariants", () => {
+  const conflicting = prForceGateOf(
+    pr({ mergeable: "CONFLICTING", isDraft: true, statusCheckRollup: [{ conclusion: "FAILURE" }] }),
+    "francofl99"
+  );
+  assert.equal(conflicting.ok, true, conflicting.reasons.join(", "));
+
+  assert.equal(prForceGateOf(pr({ state: "MERGED" }), "francofl99").ok, false);
+  assert.equal(prForceGateOf(pr({ state: "CLOSED" }), "francofl99").ok, false);
+  assert.equal(prForceGateOf(pr({ author: { login: "francofl99" } }), "francofl99").ok, false);
+  assert.equal(
+    prForceGateOf(
+      pr({ reviews: [{ author: { login: "francofl99" }, state: "APPROVED", commit: { oid: HEAD } }] }),
+      "francofl99"
+    ).ok,
+    false
+  );
+});
+
+test("canForceApprove distinguishes overridable blockers from hard GitHub blockers", () => {
+  assert.equal(canForceApprove(["tiene conflictos"]), true);
+  assert.equal(canForceApprove(["CI en rojo", "es draft"]), true);
+  assert.equal(canForceApprove(["ya está mergeado"]), false);
+  assert.equal(canForceApprove(["tiene conflictos", "es tu propio PR"]), false);
+  assert.equal(canForceApprove([]), false);
+});
+
+test("prBlockMessageForDev builds a clear DM with PR link and actionable bullets", () => {
+  const msg = prBlockMessageForDev(
+    { repo: "picallex/picallex-admin", number: 5104 },
+    ["tiene conflictos", "CI en rojo"]
+  );
+  assert.match(msg, /https:\/\/github\.com\/picallex\/picallex-admin\/pull\/5104/);
+  assert.match(msg, /- Resolver los conflictos de merge con la rama base/);
+  assert.match(msg, /- Arreglar los checks de CI que están fallando/);
+});
+
+test("matchSlackDmPeer resolves PR authors unambiguously and refuses ties", () => {
+  const peers = [
+    { channel: "D1", userId: "U1", username: "federico" },
+    { channel: "D2", userId: "U2", username: "tobias" },
+    { channel: "D3", userId: "U3", username: "diegonalvarez" },
+  ];
+  assert.equal(
+    matchSlackDmPeer(peers, { login: "federf", name: "Federico Franco" })?.channel,
+    "D1"
+  );
+  assert.equal(
+    matchSlackDmPeer(peers, { login: "irastorzatobias", name: "Tobías Irastorza" })?.channel,
+    "D2"
+  );
+  assert.equal(
+    matchSlackDmPeer(peers, { login: "diegonalvarez" })?.channel,
+    "D3"
+  );
+  assert.equal(
+    matchSlackDmPeer(peers, { login: "unknownuser", name: "Alguien Inexistente" }),
+    null
+  );
+  // Ambiguous tie between two different DMs with same username score must return null.
+  assert.equal(
+    matchSlackDmPeer(
+      [
+        { channel: "D1", userId: "U1", username: "federico" },
+        { channel: "D9", userId: "U9", username: "federico" },
+      ],
+      { login: "federf", name: "Federico Franco" }
+    ),
+    null
   );
 });
