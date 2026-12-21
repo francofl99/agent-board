@@ -358,6 +358,7 @@ const PORTABLE_MENTIONS_KEYS: (keyof MentionsConfig)[] = [
   "sessionTimeoutMin",
   "ignoredChannels",
   "ignoredUsers",
+  "includeDms",
   "allowedTools",
   "disallowedTools",
   "extraInstructions",

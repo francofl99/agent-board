@@ -57,6 +57,7 @@ interface ProcessDraft {
   claudeBin: string;
   ignoredChannels: string[];
   ignoredUsers: string[];
+  includeDms: boolean;
   extraInstructions: string;
   prRepoOwner: string;
   prMaxLinksPerMessage: string;
@@ -184,6 +185,7 @@ function draftFromProcess(p: HubProcessView): ProcessDraft {
     claudeBin: c.claudeBin,
     ignoredChannels: [...c.ignoredChannels],
     ignoredUsers: [...c.ignoredUsers],
+    includeDms: c.includeDms !== false,
     extraInstructions: c.extraInstructions,
     prRepoOwner: c.prRepoOwner,
     prMaxLinksPerMessage: String(c.prMaxLinksPerMessage),
@@ -253,6 +255,7 @@ function validateProcessDraft(
       ? {
           ignoredChannels: d.ignoredChannels,
           ignoredUsers: d.ignoredUsers,
+          includeDms: d.includeDms,
         }
       : {}),
     ...(id === "prs"
@@ -309,7 +312,8 @@ function isProcessDraftDirty(
     d.claudeBin.trim() !== base.claudeBin.trim() ||
     d.extraInstructions !== base.extraInstructions ||
     (p.id === "slack" &&
-      (!sameStringList(d.ignoredChannels, base.ignoredChannels) ||
+      (d.includeDms !== base.includeDms ||
+        !sameStringList(d.ignoredChannels, base.ignoredChannels) ||
         !sameStringList(d.ignoredUsers, base.ignoredUsers))) ||
     (p.id === "prs" &&
       (d.prRepoOwner.trim() !== base.prRepoOwner.trim() ||
@@ -1190,6 +1194,28 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
 
             {selected.id === "slack" && (
               <>
+                <div className="mn-toggle-row compact">
+                  <div className="mn-toggle-copy">
+                    <label htmlFor="proc-include-dms" className="mn-toggle-title">
+                      Incluir mensajes privados (DMs)
+                    </label>
+                    <span className="mn-fhint">
+                      Detecta mensajes directos aunque no te mencionen con @. Los DMs con links a PRs siguen yendo al proceso PRs.
+                    </span>
+                  </div>
+                  <button
+                    id="proc-include-dms"
+                    type="button"
+                    role="switch"
+                    aria-checked={draft.includeDms}
+                    aria-label="Incluir mensajes privados (DMs)"
+                    className={`mn-switch${draft.includeDms ? " on" : ""}`}
+                    onClick={() => patchDraft("includeDms", !draft.includeDms)}
+                  >
+                    <span className="mn-switch-thumb" />
+                  </button>
+                </div>
+                <div className="mn-divider" />
                 <TagListEditor
                   id="proc-ignored-channels"
                   label="Canales ignorados"
@@ -1465,7 +1491,8 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
               {selected.runs.length === 0 && <div className="mn-empty">Sin corridas todavía.</div>}
               {selected.runs.map((r, n) => {
                 const id = `${r.at}-${n}`;
-                const detail = r.skipped.length + r.queued.length + r.updated.length + r.launched.length > 0;
+                const detail =
+                  r.error !== "" || r.skipped.length + r.queued.length + r.updated.length + r.launched.length > 0;
                 return (
                   <div key={id}>
                     <button
@@ -1483,6 +1510,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                     {openRun === id && (
                       <pre className="mn-log">
                         {[
+                          ...(r.error !== "" ? [`! error         ${r.error}`] : []),
                           ...r.queued.map((k) => `+ en cola       ${k}`),
                           ...r.updated.map((k) => `~ actualizada   ${k}`),
                           ...r.launched.map((k) => `▶ lanzada       ${k}`),

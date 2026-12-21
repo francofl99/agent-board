@@ -431,6 +431,7 @@ export interface MentionsConfig {
   weekdaysOnly: boolean;
   ignoredChannels: string[];
   ignoredUsers: string[];
+  includeDms?: boolean;
   maxDailyUsd: number;
   sessionTimeoutMin: number;
   allowedTools: string[];

@@ -69,6 +69,22 @@ test("a bare like request on a PR is left to the PR source", () => {
   assert.equal(skipReason(match({ text }), cfg), "pedido de review (lo cubre PRs)");
 });
 
+test("DMs without explicit @mention pass unless they carry a PR link covered by the PRs process", () => {
+  const dm = (text: string) =>
+    match({
+      text,
+      channel: { id: "D030YM6ANQ6", name: "U0314FC3P5H" },
+      permalink: "https://picallex.slack.com/archives/D030YM6ANQ6/p1797860908866289",
+    });
+  assert.equal(skipReason(dm("<https://github.com/picallex/picallex-qa>"), cfg), "");
+  assert.equal(skipReason(dm("che me pasas acceso al repo?"), cfg), "");
+  assert.equal(
+    skipReason(dm("https://github.com/picallex/picallex/pull/32026"), cfg),
+    "PR por DM (lo cubre PRs)"
+  );
+  assert.equal(skipReason(dm("gracias!"), cfg), "trivial");
+});
+
 test("working hours follow the config", () => {
   assert.equal(inHours(cfg, new Date(2026, 11, 15, 10, 0)), true);
   assert.equal(inHours(cfg, new Date(2026, 11, 15, 20, 0)), false);
