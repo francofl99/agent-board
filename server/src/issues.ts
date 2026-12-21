@@ -324,9 +324,22 @@ export interface MirrorUpdateCandidate {
 export interface MirrorUpdateReview {
   title: string;
   priority: "red" | "orange" | "green" | "info";
+  needsAttention: boolean;
   summary: string;
   suggestion: string;
   reply: string;
+}
+
+export function isMirrorCandidatePreActionable(
+  c: Pick<MirrorUpdateCandidate, "assigneeId" | "hasMention" | "isDueSoon" | "events">,
+  myId: string
+): boolean {
+  if (c.events.length === 0) return false;
+  if (c.hasMention || c.isDueSoon) return true;
+  if (myId !== "" && c.assigneeId === myId) return true;
+  // When Franco is only reporter/watcher (not assignee, not mentioned, not due soon),
+  // ignore pure field/reassignment churn unless someone left a comment to evaluate.
+  return c.events.some((e) => e.kind === "comment" || e.kind === "mention");
 }
 
 export function prosemirrorHasMention(node: unknown, userId: string): boolean {
@@ -542,10 +555,9 @@ export async function fetchMirrorUpdateCandidates(
       });
     }
 
-    // Ignore old migration-updated issues with no actual events after sinceMs unless due soon.
-    if (events.length === 0) continue;
-
-    out.push({
+    // Ignore old migration-updated issues with no actual events after sinceMs unless due soon,
+    // and skip pure field/reassignment churn on issues where Franco is neither assignee nor mentioned.
+    const candidate: MirrorUpdateCandidate = {
       key,
       title: rest.title ?? key,
       status: rest.status?.name ?? "",
@@ -559,7 +571,10 @@ export async function fetchMirrorUpdateCandidates(
       events,
       hasMention,
       isDueSoon,
-    });
+    };
+    if (!isMirrorCandidatePreActionable(candidate, myId)) continue;
+
+    out.push(candidate);
   }
 
   return out;
@@ -605,10 +620,11 @@ export async function isMirrorUpdateSettled(
 export const MIRROR_UPDATE_SCHEMA = {
   type: "object",
   additionalProperties: false,
-  required: ["title", "priority", "summary", "suggestion", "reply"],
+  required: ["title", "priority", "needsAttention", "summary", "suggestion", "reply"],
   properties: {
     title: { type: "string" },
     priority: { type: "string", enum: ["red", "orange", "green", "info"] },
+    needsAttention: { type: "boolean" },
     summary: { type: "string" },
     suggestion: { type: "string" },
     reply: { type: "string" },
@@ -633,10 +649,11 @@ export function mirrorUpdatePrompt(
     "",
     "Todo es de solo lectura: no edites código, no comentes ni cambies estados en Mirror.",
     "Devolvé el resultado con el schema pedido:",
+    "- needsAttention: false si Franco NO tiene que intervenir ni prestar atención (ej. otra persona tomó/resolvió la tarea, Franco es solo reporter sin menciones ni pedidos, o es un cambio meramente informativo). true solo si le piden algo concreto a Franco, lo mencionan para responder/decidir, está asignado y requiere acción, o está por vencer/vencida.",
     "- title: clave + asunto conciso en menos de 80 caracteres.",
-    "- priority: red si te mencionan con urgencia o está vencida; orange si requiere acción hoy; green si puede esperar; info si es solo informativo.",
+    "- priority: red si te mencionan con urgencia o está vencida; orange si requiere acción hoy; green si puede esperar; info si needsAttention es false.",
     "- summary: qué pasó y qué espera de Franco en markdown corto (un evento por línea con '- ').",
-    "- suggestion: pasos concretos empezando con verbo (tomarla, responder comentario, mover estado, etc.).",
+    "- suggestion: pasos concretos empezando con verbo (tomarla, responder comentario, mover estado, etc.). Vacío si needsAttention es false.",
     "- reply: comentario propuesto para Mirror (tono corto, informal, rioplatense). Vacío si no hace falta comentar.",
     cfg.extraInstructions.trim() !== "" ? `\nIndicaciones extra de Franco:\n${cfg.extraInstructions.trim()}` : "",
   ]
@@ -649,11 +666,14 @@ export function parseMirrorUpdateReview(raw: unknown): MirrorUpdateReview | null
   const r = raw as Partial<MirrorUpdateReview>;
   if (typeof r.title !== "string" || typeof r.summary !== "string") return null;
   const priorities: MirrorUpdateReview["priority"][] = ["red", "orange", "green", "info"];
+  const priority = priorities.includes(r.priority as MirrorUpdateReview["priority"])
+    ? (r.priority as MirrorUpdateReview["priority"])
+    : "orange";
+  const needsAttention = r.needsAttention === false ? false : priority !== "info";
   return {
     title: r.title,
-    priority: priorities.includes(r.priority as MirrorUpdateReview["priority"])
-      ? (r.priority as MirrorUpdateReview["priority"])
-      : "orange",
+    priority: needsAttention ? priority : "info",
+    needsAttention,
     summary: r.summary,
     suggestion: typeof r.suggestion === "string" ? r.suggestion : "",
     reply: typeof r.reply === "string" ? r.reply : "",
