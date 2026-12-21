@@ -153,6 +153,7 @@ export interface LivePr {
   isDraft: boolean;
   mergeable: string;
   headRefOid: string;
+  baseRefName?: string;
   author: { login: string };
   statusCheckRollup: StatusCheck[];
   reviews: { author: { login: string }; state: string; commit?: { oid: string } }[];
@@ -168,8 +169,7 @@ export interface PrSearchHit {
   url: string;
 }
 
-// Finds open PRs in `owner` where GitHub currently asks @me for a review.
-export async function searchReviewRequestedPrs(owner: string): Promise<PrSearchHit[]> {
+export function buildReviewRequestedSearchArgs(owner: string, baseBranch = "master"): string[] {
   const args = [
     "search",
     "prs",
@@ -181,6 +181,13 @@ export async function searchReviewRequestedPrs(owner: string): Promise<PrSearchH
     "50",
   ];
   if (owner.trim() !== "") args.push("--owner", owner.trim());
+  if (baseBranch.trim() !== "") args.push("--base", baseBranch.trim());
+  return args;
+}
+
+// Finds open PRs in `owner` targeting `baseBranch` where GitHub currently asks @me for a review.
+export async function searchReviewRequestedPrs(owner: string, baseBranch = "master"): Promise<PrSearchHit[]> {
+  const args = buildReviewRequestedSearchArgs(owner, baseBranch);
   const { stdout } = await run("gh", args, { env: await ghEnv(), timeout: 30_000 });
   const rows = JSON.parse(stdout || "[]") as {
     number?: number;
@@ -208,10 +215,14 @@ export async function searchReviewRequestedPrs(owner: string): Promise<PrSearchH
   return out;
 }
 
-// Strict readiness gate for review-requested PRs: only ready PRs (non-draft, green CI,
-// mergeable, not already reviewed by me on the current head) enter Bandeja.
-export function prReadinessReasons(pr: LivePr, me: string): string[] {
+// Strict readiness gate for review-requested PRs: only ready PRs (targeting baseBranch,
+// non-draft, green CI, mergeable, not already reviewed by me on the current head) enter Bandeja.
+export function prReadinessReasons(pr: LivePr, me: string, baseBranch = "master"): string[] {
   const reasons = liveGateReasons(pr, me);
+  const expectedBase = baseBranch.trim();
+  if (expectedBase !== "" && pr.baseRefName !== undefined && pr.baseRefName.trim() !== expectedBase) {
+    reasons.push(`apunta a ${pr.baseRefName.trim() || "otra rama"}, no a ${expectedBase}`);
+  }
   if (me !== "" && pr.headRefOid !== "") {
     const reviewedCurrentHead = pr.reviews.some(
       (r) =>
@@ -278,7 +289,7 @@ async function fetchLivePr(ref: PrRef): Promise<LivePr> {
       "-R",
       ref.repo,
       "--json",
-      "state,isDraft,mergeable,headRefOid,author,statusCheckRollup,reviews",
+      "state,isDraft,mergeable,headRefOid,baseRefName,author,statusCheckRollup,reviews",
     ],
     { env: await ghEnv(), timeout: 30_000 }
   );

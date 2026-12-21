@@ -102,6 +102,7 @@ test("extractPortableMentionsConfig omits OS-specific paths", () => {
 
   const portable = extractPortableMentionsConfig(m);
   assert.equal(portable.maxBudgetUsd, 3.5);
+  assert.equal(portable.prBaseBranch, "master");
   assert.deepEqual(portable.ignoredChannels, ["notifications"]);
   assert.equal("cwd" in portable, false);
   assert.equal("claudeBin" in portable, false);

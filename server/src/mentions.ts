@@ -1541,7 +1541,7 @@ export async function markHandledPrs(
 
   const syncLocal: [string, HandledPr][] = [];
   for (const t of Object.values(s.threads)) {
-    if (t.pr === undefined || prSettled(t) || t.pr.approved !== null) continue;
+    if (t.pr === undefined || prSettled(t) || t.pr.approved !== null || t.pr.waitingReason) continue;
     const known = s.handledPrs[t.key];
     if (known !== undefined && (known.reason === "merged" || known.reason === "closed")) {
       syncLocal.push([t.key, known]);
@@ -1793,18 +1793,39 @@ export async function autopilotNote(): Promise<string | null> {
 }
 
 async function refreshPrGates(run: RunLog): Promise<void> {
+  const cfg = (await loadAppConfig()).mentions;
+  const expectedBase = (cfg.prBaseBranch ?? "master").trim();
+  if (myLogin === "") myLogin = await ghLogin().catch(() => "");
   const s = await loadState();
   const open = Object.values(s.threads)
-    .filter((t) => t.pr !== undefined && t.status === "done" && t.pr.approved === null && t.pr.gate?.state !== "MERGED" && t.pr.gate?.state !== "CLOSED")
+    .filter(
+      (t) =>
+        t.pr !== undefined &&
+        !t.pr.waitingReason &&
+        t.status === "done" &&
+        t.pr.approved === null &&
+        t.pr.gate?.state !== "MERGED" &&
+        t.pr.gate?.state !== "CLOSED"
+    )
     .slice(0, GATE_REFRESH_LIMIT);
   for (const t of open) {
     const pr = t.pr as PrThread;
-    const gate = await gateFor(pr, pr.review).catch(() => null);
-    if (gate === null) continue;
+    const live = await livePr(pr).catch(() => null);
+    if (live === null) continue;
+    const gate = gateOf(live, pr.review, pr.headSha, myLogin, cfg);
+    const wrongBase =
+      pr.origin === "requested" &&
+      expectedBase !== "" &&
+      live.baseRefName !== undefined &&
+      live.baseRefName.trim() !== expectedBase;
     await withState((st) => {
       const th = st.threads[t.key];
       if (th?.pr === undefined) return;
       th.pr.gate = gate;
+      if (wrongBase) {
+        th.pr.waitingReason = `apunta a ${live.baseRefName?.trim() || "otra rama"}, no a ${expectedBase}`;
+        return;
+      }
       const settled = gateSettledReason(gate);
       if (settled !== null) {
         st.handledPrs[t.key] = { at: gate.checkedAt, reason: settled, headSha: gate.headSha };
@@ -1969,7 +1990,8 @@ async function runSlackTick(cfg: MentionsConfig, run: RunLog, started: number): 
 
 async function scanRequestedPrs(cfg: MentionsConfig, run: RunLog): Promise<void> {
   if (!cfg.prReviewRequestedEnabled) return;
-  const hits = await searchReviewRequestedPrs(cfg.prRepoOwner).catch((e: Error) => {
+  const baseBranch = (cfg.prBaseBranch ?? "master").trim();
+  const hits = await searchReviewRequestedPrs(cfg.prRepoOwner, baseBranch).catch((e: Error) => {
     run.skipped.push({ key: "gh-search", reason: `no se pudieron buscar PRs asignados: ${e.message}` });
     return null;
   });
@@ -2033,7 +2055,7 @@ async function scanRequestedPrs(cfg: MentionsConfig, run: RunLog): Promise<void>
 
     const live = await livePr(ref).catch(() => null);
     if (live === null) continue;
-    const reasons = prReadinessReasons(live, myLogin);
+    const reasons = prReadinessReasons(live, myLogin, baseBranch);
 
     if (reasons.length > 0) {
       const waitText = reasons.join(", ");
@@ -2132,17 +2154,18 @@ async function scanRequestedPrs(cfg: MentionsConfig, run: RunLog): Promise<void>
     });
   }
 
-  // Requested PRs that dropped out of GitHub's review-requested list (reviewed, reassigned, merged, closed).
+  // Requested PRs that dropped out of GitHub's review-requested list (retargeted off base branch,
+  // reviewed, reassigned, merged, or closed).
   await withState((s) => {
-    const nowIso = new Date().toISOString();
     for (const t of Object.values(s.threads)) {
       if (t.pr === undefined || t.pr.origin !== "requested") continue;
       if (activeKeys.has(t.key) || prSettled(t)) continue;
-      if (t.pr.waitingReason) {
+      if (t.pr.review === null && t.status !== "running") {
         delete s.threads[t.key];
-      } else {
-        applySettledToThread(t, "approved", t.pr.headSha, nowIso);
-        run.skipped.push({ key: t.key, reason: "ya no pide tu review" });
+      } else if (!t.pr.waitingReason) {
+        t.pr.waitingReason = "fuera de la búsqueda de review";
+        if (t.status === "queued") t.status = "done";
+        run.skipped.push({ key: t.key, reason: "ya no entra en la búsqueda de review" });
       }
     }
   });

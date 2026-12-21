@@ -398,6 +398,7 @@ const PORTABLE_MENTIONS_KEYS: (keyof MentionsConfig)[] = [
   "disallowedTools",
   "extraInstructions",
   "prRepoOwner",
+  "prBaseBranch",
   "prApproveAuthors",
   "prMaxLinksPerMessage",
   "prReviewRequestedEnabled",

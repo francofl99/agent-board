@@ -136,17 +136,23 @@ test("parseGmailOAuthBundle and maskSecret handle Gmail OAuth JSON without expos
   assert.equal(parseGmailOAuthBundle("{bad"), null);
 });
 
-test("prReadinessReasons enforces non-draft, green CI, mergeable, and unreviewed current head", () => {
+test("prReadinessReasons enforces master base, non-draft, green CI, mergeable, and unreviewed current head", () => {
   const readyPr: LivePr = {
     state: "OPEN",
     isDraft: false,
     mergeable: "MERGEABLE",
     headRefOid: "abc1234",
+    baseRefName: "master",
     author: { login: "teammate" },
     statusCheckRollup: [{ name: "ci", conclusion: "SUCCESS" }],
     reviews: [],
   };
   assert.deepEqual(prReadinessReasons(readyPr, "francofl99"), []);
+  assert.ok(
+    prReadinessReasons({ ...readyPr, baseRefName: "feature/stacked" }, "francofl99").some((r) =>
+      r.includes("no a master")
+    )
+  );
   assert.ok(prReadinessReasons({ ...readyPr, isDraft: true }, "francofl99").includes("es draft"));
   assert.ok(
     prReadinessReasons(

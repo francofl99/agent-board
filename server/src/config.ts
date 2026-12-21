@@ -106,6 +106,7 @@ export interface MentionsConfig {
   prReviewRequestedEnabled: boolean;
   prMaxReviewsPerTick: number;
   prRepoOwner: string;
+  prBaseBranch: string; // only review-requested PRs targeting this base branch (empty = any)
   prApproveAuthors: string[]; // GitHub logins whose PRs can get the Approve button
   prReviewSkill: string;
   prReviewAddDirs: string[];
@@ -213,6 +214,7 @@ export function defaultMentionsConfig(): MentionsConfig {
     prReviewRequestedEnabled: true,
     prMaxReviewsPerTick: 3,
     prRepoOwner: "picallex",
+    prBaseBranch: "master",
     prApproveAuthors: [],
     prReviewSkill: path.join(home, "Projects", "franco-harness", ".agents", "skills", "pr-review", "SKILL.md"),
     prReviewAddDirs: [path.join(home, "Projects", "franco-harness")],
