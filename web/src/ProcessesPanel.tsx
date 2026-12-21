@@ -60,6 +60,7 @@ interface ProcessDraft {
   includeDms: boolean;
   extraInstructions: string;
   prRepoOwner: string;
+  prBaseBranch: string;
   prMaxLinksPerMessage: string;
   prReviewRequestedEnabled: boolean;
   prMaxReviewsPerTick: string;
@@ -199,6 +200,7 @@ function draftFromProcess(p: HubProcessView): ProcessDraft {
     includeDms: c.includeDms !== false,
     extraInstructions: c.extraInstructions,
     prRepoOwner: c.prRepoOwner,
+    prBaseBranch: c.prBaseBranch ?? "master",
     prMaxLinksPerMessage: String(c.prMaxLinksPerMessage),
     prReviewRequestedEnabled: c.prReviewRequestedEnabled !== false,
     prMaxReviewsPerTick: String(c.prMaxReviewsPerTick ?? 3),
@@ -292,6 +294,7 @@ function validateProcessDraft(
     ...(id === "prs"
       ? {
           prRepoOwner: d.prRepoOwner.trim(),
+          prBaseBranch: d.prBaseBranch.trim(),
           prMaxLinksPerMessage: Math.round(prMaxLinks),
           prReviewRequestedEnabled: d.prReviewRequestedEnabled,
           prMaxReviewsPerTick: Math.round(prMaxReviews),
@@ -360,6 +363,7 @@ function isProcessDraftDirty(
         !sameStringList(d.ignoredUsers, base.ignoredUsers))) ||
     (p.id === "prs" &&
       (d.prRepoOwner.trim() !== base.prRepoOwner.trim() ||
+        d.prBaseBranch.trim() !== base.prBaseBranch.trim() ||
         d.prReviewRequestedEnabled !== base.prReviewRequestedEnabled ||
         numDiff(d.prMaxReviewsPerTick, base.prMaxReviewsPerTick) ||
         numDiff(d.prMaxLinksPerMessage, base.prMaxLinksPerMessage) ||
@@ -1313,7 +1317,14 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                       Buscar PRs con review pedida en GitHub
                     </label>
                     <span className="mn-fhint">
-                      Usa <span className="mono">review-requested=@me</span> y solo trae PRs listos (no draft, CI verde y mergeable).
+                      Usa <span className="mono">review-requested=@me</span> y solo trae PRs listos
+                      {draft.prBaseBranch.trim() !== "" ? (
+                        <>
+                          {" "}
+                          hacia <span className="mono">{draft.prBaseBranch.trim()}</span>
+                        </>
+                      ) : null}{" "}
+                      (no draft, CI verde y mergeable).
                     </span>
                   </div>
                   <button
@@ -1329,7 +1340,7 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                   </button>
                 </div>
                 <div className="mn-divider" />
-                <div className="mn-grid3">
+                <div className="mn-grid2">
                   <MetricInput
                     id="proc-pr-owner"
                     label="Owner de GitHub"
@@ -1338,6 +1349,16 @@ export function ProcessesPanel({ onOpenCredentials }: { onOpenCredentials?: () =
                     onChange={(v) => patchDraft("prRepoOwner", v)}
                     textMode
                   />
+                  <MetricInput
+                    id="proc-pr-base"
+                    label="Rama base"
+                    hint="Solo PRs que apuntan a esta rama (ej. master; vacío = cualquiera)."
+                    value={draft.prBaseBranch}
+                    onChange={(v) => patchDraft("prBaseBranch", v)}
+                    textMode
+                  />
+                </div>
+                <div className="mn-grid2">
                   <MetricInput
                     id="proc-pr-maxreviews"
                     label="Máx. reviews por corrida"

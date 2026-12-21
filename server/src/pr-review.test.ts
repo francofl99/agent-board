@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
 import {
   buildPrStatesQuery,
+  buildReviewRequestedSearchArgs,
   gateOf,
   latestChecks,
   parsePrReview,
@@ -10,6 +11,7 @@ import {
   pollMergeable,
   prGateOf,
   prLinksIn,
+  prReadinessReasons,
   prRefOf,
   type PrReview,
 } from "./pr-review.js";
@@ -33,6 +35,7 @@ function pr(over: Record<string, unknown> = {}) {
     isDraft: false,
     mergeable: "MERGEABLE",
     headRefOid: HEAD,
+    baseRefName: "master",
     author: { login: "irastorzatobias" },
     statusCheckRollup: [{ conclusion: "SUCCESS" }, { conclusion: "SKIPPED" }],
     reviews: [],
@@ -262,4 +265,32 @@ test("parsePrStatesResponse parses merged/closed/open states, partial nulls, and
   assert.deepEqual(res.get("pr:picallex/picallex#2"), { state: "OPEN", headRefOid: "bbb2222", approvedByMe: true });
   assert.deepEqual(res.get("pr:picallex/picallex#3"), { state: "OPEN", headRefOid: "ccc3333", approvedByMe: false });
   assert.equal(res.has("pr:picallex/picallex#4"), false);
+});
+
+test("buildReviewRequestedSearchArgs filters by owner and master base branch by default", () => {
+  const args = buildReviewRequestedSearchArgs("picallex");
+  assert.ok(args.includes("--review-requested=@me"));
+  assert.ok(args.includes("--state=open"));
+  assert.equal(args[args.indexOf("--owner") + 1], "picallex");
+  assert.equal(args[args.indexOf("--base") + 1], "master");
+
+  const custom = buildReviewRequestedSearchArgs("picallex", "main");
+  assert.equal(custom[custom.indexOf("--base") + 1], "main");
+
+  const anyBase = buildReviewRequestedSearchArgs("picallex", "");
+  assert.equal(anyBase.includes("--base"), false);
+});
+
+test("prReadinessReasons rejects PRs not targeting the configured base branch", () => {
+  assert.deepEqual(prReadinessReasons(pr({ baseRefName: "master" }), "francofl99"), []);
+  const stacked = prReadinessReasons(
+    pr({ baseRefName: "claude/ITWC-1868-suggested-response-agent" }),
+    "francofl99"
+  );
+  assert.equal(stacked.length, 1);
+  assert.match(stacked[0], /apunta a claude\/ITWC-1868-suggested-response-agent, no a master/);
+  assert.deepEqual(
+    prReadinessReasons(pr({ baseRefName: "claude/ITWC-1868-suggested-response-agent" }), "francofl99", ""),
+    []
+  );
 });

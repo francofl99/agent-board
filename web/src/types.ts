@@ -441,6 +441,7 @@ export interface MentionsConfig {
   prReviewRequestedEnabled?: boolean;
   prMaxReviewsPerTick?: number;
   prRepoOwner: string;
+  prBaseBranch?: string;
   prApproveAuthors: string[];
   prReviewSkill: string;
   prReviewAddDirs: string[];
