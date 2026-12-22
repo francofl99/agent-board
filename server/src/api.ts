@@ -13,7 +13,7 @@ import {
   parseGoogleCredentialsJson,
   syncCalendar,
 } from "./calendar.js";
-import { loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig, type RemoteHostConfig } from "./config.js";
+import { CONFIG_DIR, loadAppConfig, resolveMobileToken, rotateMobileToken, saveAppConfig, type RemoteHostConfig } from "./config.js";
 import {
   answerTmuxPrompt,
   attachTmuxDispatch,
@@ -252,6 +252,82 @@ async function serveStatic(url: string, res: http.ServerResponse): Promise<void>
     "cache-control": cache,
   });
   createReadStream(file).pipe(res);
+}
+
+const DISPATCH_FILE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".webp": "image/webp",
+  ".gif": "image/gif",
+  ".avif": "image/avif",
+  ".heic": "image/heic",
+  ".svg": "image/svg+xml",
+  ".mp4": "video/mp4",
+  ".webm": "video/webm",
+  ".mov": "video/quicktime",
+  ".m4v": "video/mp4",
+  ".mkv": "video/x-matroska",
+  ".mp3": "audio/mpeg",
+  ".wav": "audio/wav",
+  ".m4a": "audio/mp4",
+  ".ogg": "audio/ogg",
+  ".pdf": "application/pdf",
+  ".txt": "text/plain; charset=utf-8",
+  ".md": "text/plain; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".csv": "text/csv; charset=utf-8",
+  ".log": "text/plain; charset=utf-8",
+  ".yaml": "text/plain; charset=utf-8",
+  ".yml": "text/plain; charset=utf-8",
+  ".zip": "application/zip",
+};
+const DISPATCH_INLINE_EXT = new Set([
+  ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif",
+  ".mp4", ".webm", ".mov", ".m4v", ".mp3", ".wav", ".m4a", ".ogg",
+  ".pdf", ".txt", ".md", ".json", ".csv", ".log", ".yaml", ".yml",
+]);
+const DISPATCH_DIR_ROOT = path.resolve(CONFIG_DIR, "dispatches");
+
+async function serveDispatchFile(res: http.ServerResponse, rawDir: string, rawFile: string): Promise<void> {
+  let dir: string;
+  let fileName: string;
+  try {
+    dir = decodeURIComponent(rawDir);
+    fileName = decodeURIComponent(rawFile);
+  } catch {
+    res.writeHead(400).end();
+    return;
+  }
+  if (!/^[a-z0-9._-]+-files$/i.test(dir)) {
+    res.writeHead(400).end();
+    return;
+  }
+  if (!fileName || fileName.includes("/") || fileName.includes("\\") || fileName.includes("\0") || fileName === "." || fileName === "..") {
+    res.writeHead(400).end();
+    return;
+  }
+  const fullPath = path.resolve(DISPATCH_DIR_ROOT, dir, fileName);
+  if (!fullPath.startsWith(DISPATCH_DIR_ROOT + path.sep)) {
+    res.writeHead(403).end();
+    return;
+  }
+  const st = await fs.stat(fullPath).catch(() => null);
+  if (st === null || !st.isFile()) {
+    res.writeHead(404).end("not found");
+    return;
+  }
+  const ext = path.extname(fileName).toLowerCase();
+  const contentType = DISPATCH_FILE_MIME[ext] ?? "application/octet-stream";
+  const disp = DISPATCH_INLINE_EXT.has(ext) ? "inline" : `attachment; filename="${fileName.replace(/["\\\r\n]/g, "_")}"`;
+  res.writeHead(200, {
+    "content-type": contentType,
+    "content-disposition": disp,
+    "x-content-type-options": "nosniff",
+    "content-length": st.size,
+    "cache-control": "private, max-age=86400",
+  });
+  createReadStream(fullPath).pipe(res);
 }
 
 // Local loopback requests (the board itself, Vite dev proxy, Tauri rail, or local tools).
@@ -1370,6 +1446,49 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, 201, { ok: true, dispatch });
     } catch (e) {
       json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const dispatchFileMatch = p.match(/^\/api\/dispatches\/files\/([^/]+)\/([^/]+)$/);
+  if (dispatchFileMatch !== null && req.method === "GET") {
+    await serveDispatchFile(res, dispatchFileMatch[1], dispatchFileMatch[2]);
+    return;
+  }
+
+  const remoteDispatchFileMatch = p.match(/^\/api\/remotes\/([^/]+)\/dispatches\/files\/([^/]+)\/([^/]+)$/);
+  if (remoteDispatchFileMatch !== null && req.method === "GET") {
+    const remoteId = decodeURIComponent(remoteDispatchFileMatch[1]);
+    const dir = remoteDispatchFileMatch[2];
+    const file = remoteDispatchFileMatch[3];
+    const appCfg = await loadAppConfig();
+    const remote = appCfg.remotes.find((r) => r.id === remoteId && r.enabled);
+    if (!remote) {
+      json(res, 404, { error: `Servidor remoto no encontrado: ${remoteId}` });
+      return;
+    }
+    try {
+      const targetUrl = `${remote.url.replace(/\/+$/, "")}/api/dispatches/files/${dir}/${file}`;
+      const up = await fetch(targetUrl, {
+        headers: remote.token ? { authorization: `Bearer ${remote.token}` } : {},
+        signal: AbortSignal.timeout(15_000),
+      });
+      if (!up.ok) {
+        res.writeHead(up.status, { "content-type": up.headers.get("content-type") ?? "text/plain" });
+        res.end(await up.text().catch(() => ""));
+        return;
+      }
+      const buf = Buffer.from(await up.arrayBuffer());
+      res.writeHead(200, {
+        "content-type": up.headers.get("content-type") ?? "application/octet-stream",
+        "content-disposition": up.headers.get("content-disposition") ?? "inline",
+        "x-content-type-options": "nosniff",
+        "content-length": buf.length,
+        "cache-control": "private, max-age=86400",
+      });
+      res.end(buf);
+    } catch (e) {
+      json(res, 502, { error: (e as Error).message });
     }
     return;
   }
