@@ -125,6 +125,7 @@ export interface MentionThread {
   startedAt: string;
   finishedAt: string;
   sessionId: string;
+  pastSessionIds?: string[];
   costUsd: number;
   error: string;
   result: Analysis | null;
@@ -1114,6 +1115,7 @@ function claudeArgs(t: MentionThread, cfg: MentionsConfig, extraBody = ""): stri
 interface StreamEvent {
   type?: string;
   subtype?: string;
+  session_id?: string;
   message?: { content?: { type?: string; name?: string; input?: Record<string, unknown>; text?: string }[] };
   is_error?: boolean;
   num_turns?: number;
@@ -1178,6 +1180,54 @@ export function parseAnalysis(out: ClaudeResult): Analysis | null {
 
 const live = new Map<string, ReturnType<typeof spawn>>();
 const liveProcess = new Map<string, ManagedProcessId>();
+// Tracks session_ids emitted via stream-json (init/result) while running or before
+// mentions.json persists them, so Fleet can classify them immediately with no race.
+const liveSessionIds = new Map<string, ManagedProcessId>();
+
+const INBOX_NAME_PREFIXES: readonly [string, ManagedProcessId][] = [
+  ["mención · ", "slack"],
+  ["review · ", "prs"],
+  ["autopilot? · ", "mirror"],
+  ["mirror · ", "mirror"],
+  ["mail · ", "mail"],
+  ["nota · ", "notes"],
+];
+
+export function inferInboxProcessFromName(name: string): ManagedProcessId | undefined {
+  const clean = name.trim();
+  if (clean === "") return undefined;
+  for (const [prefix, proc] of INBOX_NAME_PREFIXES) {
+    if (clean.startsWith(prefix)) return proc;
+  }
+  return undefined;
+}
+
+export interface InboxSessionIndex {
+  bySessionId: Map<string, ManagedProcessId>;
+  byPid: Map<number, ManagedProcessId>;
+}
+
+export async function loadInboxSessionIndex(): Promise<InboxSessionIndex> {
+  const bySessionId = new Map<string, ManagedProcessId>(liveSessionIds);
+  const byPid = new Map<number, ManagedProcessId>();
+  for (const [key, child] of live) {
+    const proc = liveProcess.get(key);
+    if (proc !== undefined && typeof child.pid === "number") {
+      byPid.set(child.pid, proc);
+    }
+  }
+  const state = await loadState();
+  for (const t of Object.values(state.threads)) {
+    const proc = processOfThread(t);
+    if (t.sessionId !== "") bySessionId.set(t.sessionId, proc);
+    if (Array.isArray(t.pastSessionIds)) {
+      for (const id of t.pastSessionIds) {
+        if (id !== "") bySessionId.set(id, proc);
+      }
+    }
+  }
+  return { bySessionId, byPid };
+}
 
 export function runningProcessesSummary(): {
   liveCount: number;
@@ -1245,12 +1295,14 @@ async function runSession(key: string): Promise<void> {
     stdio: ["ignore", "pipe", "pipe"],
   });
   live.set(key, child);
-  liveProcess.set(key, processOfThread(t));
+  const procId = processOfThread(t);
+  liveProcess.set(key, procId);
   // stream-json: one event per line, so the log shows each tool call while it runs and a cut-off
   // session still says where it stopped. The last "result" event carries the analysis.
   let pending = "";
   let parsed: ClaudeResult = {};
   let lastStep = "";
+  let observedSessionId = "";
   const onLine = (line: string) => {
     if (line.trim() === "") return;
     let ev: StreamEvent;
@@ -1259,6 +1311,10 @@ async function runSession(key: string): Promise<void> {
     } catch {
       log.write(line + "\n");
       return;
+    }
+    if (typeof ev.session_id === "string" && ev.session_id !== "") {
+      observedSessionId = ev.session_id;
+      liveSessionIds.set(ev.session_id, procId);
     }
     if (ev.type === "result") parsed = ev as ClaudeResult;
     for (const step of describeEvent(ev)) {
@@ -1378,7 +1434,13 @@ async function runSession(key: string): Promise<void> {
     const newer = processOfThread(th) === "slack" && th.mentionTs !== t.mentionTs;
     th.status = newer ? "queued" : analysis !== null ? "done" : "failed";
     th.finishedAt = new Date().toISOString();
-    th.sessionId = parsed.session_id ?? th.sessionId;
+    const nextSessionId = parsed.session_id || observedSessionId || th.sessionId;
+    if (th.sessionId !== "" && nextSessionId !== "" && th.sessionId !== nextSessionId) {
+      const prevIds = new Set(th.pastSessionIds ?? []);
+      prevIds.add(th.sessionId);
+      th.pastSessionIds = [...prevIds].slice(-10);
+    }
+    th.sessionId = nextSessionId;
     th.costUsd = (th.costUsd ?? 0) + (parsed.total_cost_usd ?? 0);
     th.error = error;
     if (analysis !== null) th.result = analysis;

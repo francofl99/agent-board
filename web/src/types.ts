@@ -55,6 +55,7 @@ export interface Session {
   dismissed: boolean;
   dismissedAt: string;
   tmuxSession?: string;
+  inboxProcess?: ManagedProcessId;
   hostId?: string;
   hostName?: string;
   sshHost?: string;
