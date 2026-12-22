@@ -3,8 +3,10 @@ import { test } from "node:test";
 import { defaultMentionsConfig } from "./config.js";
 import { parseMailAnalysis } from "./gmail.js";
 import { isMirrorCandidatePreActionable, parseMirrorUpdateReview } from "./issues.js";
+import { resolveInboxProcess } from "./fleet.js";
 import {
   describeEvent,
+  inferInboxProcessFromName,
   inHours,
   isPrHandled,
   itemOf,
@@ -474,5 +476,49 @@ test("isMirrorCandidatePreActionable skips reporter-only field churn and keeps c
       me
     ),
     true
+  );
+});
+
+test("inferInboxProcessFromName detects Bandeja analysis session prefixes and ignores normal names", () => {
+  assert.equal(inferInboxProcessFromName("mención · camila · dev-team"), "slack");
+  assert.equal(inferInboxProcessFromName("review · picallex#32026"), "prs");
+  assert.equal(inferInboxProcessFromName("autopilot? · WCP-123"), "mirror");
+  assert.equal(inferInboxProcessFromName("mirror · WCP-123"), "mirror");
+  assert.equal(inferInboxProcessFromName("mail · Alerta CPU"), "mail");
+  assert.equal(inferInboxProcessFromName("nota · WCP-45"), "notes");
+  assert.equal(inferInboxProcessFromName("Fix login redirect bug"), undefined);
+  assert.equal(inferInboxProcessFromName("review de arquitectura"), undefined);
+});
+
+test("resolveInboxProcess matches by sessionId, live pid, and Claude --name fallback only", () => {
+  const index = {
+    bySessionId: new Map<string, "slack" | "prs" | "mirror" | "mail" | "notes">([["sess-1", "prs"]]),
+    byPid: new Map<number, "slack" | "prs" | "mirror" | "mail" | "notes">([[4242, "mail"]]),
+  };
+
+  // Exact match by sessionId
+  assert.equal(
+    resolveInboxProcess({ id: "sess-1", provider: "claude", title: "anything" }, null, "anything", index),
+    "prs"
+  );
+  // Exact match by running pid before sessionId is persisted
+  assert.equal(
+    resolveInboxProcess({ id: "sess-running", provider: "claude", title: "" }, { pid: 4242, name: "" }, "sess-running", index),
+    "mail"
+  );
+  // Fallback by --name prefix for Claude sessions
+  assert.equal(
+    resolveInboxProcess({ id: "sess-old", provider: "claude", title: "mención · juan · general" }, null, "mención · juan · general", index),
+    "slack"
+  );
+  // Non-Claude providers are never misclassified by name fallback
+  assert.equal(
+    resolveInboxProcess({ id: "codex-1", provider: "codex", title: "review · foo#1" }, null, "review · foo#1", index),
+    undefined
+  );
+  // Regular Claude session
+  assert.equal(
+    resolveInboxProcess({ id: "sess-normal", provider: "claude", title: "Refactor auth" }, null, "Refactor auth", index),
+    undefined
   );
 });

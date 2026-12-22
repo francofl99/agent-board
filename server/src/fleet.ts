@@ -12,7 +12,12 @@ import {
 } from "./antigravity.js";
 import { costUsd, loadPricing } from "./pricing.js";
 import { loadUserData, userDataFor } from "./store.js";
-import { antigravityDirs, type AppConfig } from "./config.js";
+import { antigravityDirs, type AppConfig, type ManagedProcessId } from "./config.js";
+import {
+  inferInboxProcessFromName,
+  loadInboxSessionIndex,
+  type InboxSessionIndex,
+} from "./mentions.js";
 import type { FleetSession, RawSession } from "./types.js";
 
 interface CacheEntry {
@@ -107,17 +112,19 @@ export interface ScanResult {
 }
 
 export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
-  const [claude, codex, agyScan, live, codexIndex, codexState, agyState, pricing, userData] = await Promise.all([
-    claudeCandidates(cfg),
-    codexCandidates(cfg),
-    antigravityCandidates(cfg),
-    scanLiveClaude(cfg),
-    readCodexIndex(cfg),
-    readCodexState(),
-    readAntigravityState(antigravityDirs(cfg)),
-    loadPricing(),
-    loadUserData(),
-  ]);
+  const [claude, codex, agyScan, live, codexIndex, codexState, agyState, pricing, userData, inboxIndex] =
+    await Promise.all([
+      claudeCandidates(cfg),
+      codexCandidates(cfg),
+      antigravityCandidates(cfg),
+      scanLiveClaude(cfg),
+      readCodexIndex(cfg),
+      readCodexState(),
+      readAntigravityState(antigravityDirs(cfg)),
+      loadPricing(),
+      loadUserData(),
+      loadInboxSessionIndex(),
+    ]);
   const antigravity = agyScan.candidates;
 
   const liveByFileId = new Set([...live.values()].map((l) => l.sessionId));
@@ -184,6 +191,9 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       waitingReason = "";
     }
 
+    const name = sessionName({ ...raw, title }, proc, curatedName);
+    const inboxProcess = resolveInboxProcess(raw, proc, name, inboxIndex);
+
     sessions.push({
       ...raw,
       title,
@@ -197,9 +207,10 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       running,
       pendingQuestion,
       ...(waitingReason !== "" ? { waitingReason } : {}),
-      name: sessionName({ ...raw, title }, proc, curatedName),
+      name,
       processName: proc?.name ?? "",
       pid: proc?.pid ?? null,
+      ...(inboxProcess !== undefined ? { inboxProcess } : {}),
       liveStatus: deriveLiveStatus(
         { ...raw, status },
         alive,
@@ -224,6 +235,26 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       ...agyScan.perDir,
     ],
   };
+}
+
+export function resolveInboxProcess(
+  raw: Pick<RawSession, "id" | "provider" | "title">,
+  proc: Pick<LiveProcess, "pid" | "name"> | null,
+  name: string,
+  index: InboxSessionIndex
+): ManagedProcessId | undefined {
+  const byId = index.bySessionId.get(raw.id);
+  if (byId !== undefined) return byId;
+  if (proc !== null) {
+    const byPid = index.byPid.get(proc.pid);
+    if (byPid !== undefined) return byPid;
+  }
+  if (raw.provider !== "claude") return undefined;
+  return (
+    inferInboxProcessFromName(name) ??
+    inferInboxProcessFromName(raw.title) ??
+    (proc !== null ? inferInboxProcessFromName(proc.name) : undefined)
+  );
 }
 
 // The registry name is a slug the CLI derives from the cwd ("rocky-console-52"): it

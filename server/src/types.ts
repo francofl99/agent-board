@@ -1,3 +1,5 @@
+import type { ManagedProcessId } from "./config.js";
+
 export type Provider = "claude" | "codex" | "antigravity" | "opencode";
 
 // Which app the session was started from. Orthogonal to the provider: a Claude
@@ -75,6 +77,8 @@ export interface FleetSession extends RawSession {
   dismissed: boolean; // you closed it while it was waiting; cleared by new activity
   dismissedAt: string;
   tmuxSession?: string;
+  // Set when spawned by one of Bandeja's background analysis processes (slack, prs, mirror, mail, notes).
+  inboxProcess?: ManagedProcessId;
   hostId?: string; // omitted for local sessions; set to remote.id for federated sessions
   hostName?: string; // display label of the remote host (e.g. "pop-os")
   sshHost?: string; // SSH target if configured on the remote (e.g. "user@pop-os")
