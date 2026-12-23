@@ -122,6 +122,7 @@ export function scheduleNodePowerAction(
     delayMs?: number;
     platform?: NodeJS.Platform;
     run?: ExecRunner;
+    beforeSuspend?: () => Promise<void>;
     onError?: (err: Error) => void;
     nowMs?: number;
   }
@@ -134,20 +135,33 @@ export function scheduleNodePowerAction(
   const delayMs = Math.max(0, opts?.delayMs ?? DEFAULT_DELAY_MS);
   const platform = opts?.platform ?? process.platform;
   const run = opts?.run ?? defaultRun;
+  const beforeSuspend = opts?.beforeSuspend;
   const onError =
     opts?.onError ?? ((err: Error) => console.error(`[power] ${action} failed: ${err.message}`));
 
-  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + 1000);
+  // Reserve a generous dedupe window while optional pre-suspend hooks (e.g. turning off lights) run.
+  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + (beforeSuspend ? 10_000 : 1000));
 
   const timer = setTimeout(() => {
-    const cmd: [string, string[]] =
-      platform === "darwin"
-        ? ["pmset", ["sleepnow"]]
-        : ["systemctl", ["suspend", "--no-ask-password"]];
-    void run(cmd[0], cmd[1], 10_000).catch((err) => {
-      pendingUntilMs = 0;
-      onError(err instanceof Error ? err : new Error(String(err)));
-    });
+    void (async () => {
+      if (beforeSuspend) {
+        try {
+          await beforeSuspend();
+        } catch (err) {
+          onError(err instanceof Error ? err : new Error(String(err)));
+        }
+      }
+      const cmd: [string, string[]] =
+        platform === "darwin"
+          ? ["pmset", ["sleepnow"]]
+          : ["systemctl", ["suspend", "--no-ask-password"]];
+      try {
+        await run(cmd[0], cmd[1], 10_000);
+      } catch (err) {
+        pendingUntilMs = 0;
+        onError(err instanceof Error ? err : new Error(String(err)));
+      }
+    })();
   }, delayMs);
   timer.unref?.();
 
