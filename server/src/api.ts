@@ -112,6 +112,7 @@ import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import {
   findItem,
   inboxView,
+  mergeIncomingDecisions,
   recordPrApproved,
   recordSent,
   saveDecision,
@@ -782,6 +783,21 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   if (p === "/api/node/processes/summary" && req.method === "GET") {
     json(res, 200, await getLocalProcessSummary());
+    return;
+  }
+
+  if (p === "/api/node/inbox/decisions/sync" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const incoming =
+      body?.decisions && typeof body.decisions === "object" && !Array.isArray(body.decisions)
+        ? (body.decisions as Record<string, unknown>)
+        : {};
+    const merged = await mergeIncomingDecisions(incoming);
+    json(res, 200, { ok: true, decisions: merged });
     return;
   }
 

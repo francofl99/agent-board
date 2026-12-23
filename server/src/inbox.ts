@@ -17,7 +17,11 @@ import {
 } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
 import { prRefOf } from "./pr-review.js";
-import { fetchRemoteProcessInboxData, pushRemoteWatchRefs } from "./remotes.js";
+import {
+  fetchRemoteProcessInboxData,
+  pushRemoteWatchRefs,
+  syncRemoteInboxDecisions,
+} from "./remotes.js";
 import { type Sent, targetOf } from "./slack.js";
 
 // The inbox-triage routine writes the report; the board only ever writes decisions.
@@ -398,12 +402,134 @@ function closedToday(note: Note): boolean {
   return note.status === "open" || new Date(note.closedAt).toDateString() === new Date().toDateString();
 }
 
+const VALID_INBOX_STATUSES = new Set<InboxStatus>(["pending", "done", "dismissed", "snoozed"]);
+const DECISION_SYNC_THROTTLE_MS = 30_000;
+let lastDecisionsSyncAt = 0;
+
+function isValidDecision(value: unknown): value is Decision {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const d = value as Partial<Decision>;
+  return (
+    typeof d.status === "string" &&
+    VALID_INBOX_STATUSES.has(d.status as InboxStatus) &&
+    typeof d.fingerprint === "string" &&
+    typeof d.at === "string"
+  );
+}
+
+function decisionEpoch(d: Decision): number {
+  const t = Date.parse(d.at);
+  return Number.isFinite(t) ? t : 0;
+}
+
+function decisionWeight(d: Decision): number {
+  let w = 0;
+  if (d.status !== "pending") w += 2;
+  if (d.sent !== undefined || d.prApproved !== undefined) w += 1;
+  return w;
+}
+
+function sameDecision(a: Decision, b: Decision): boolean {
+  return (
+    a.status === b.status &&
+    a.fingerprint === b.fingerprint &&
+    a.at === b.at &&
+    a.snoozeUntil === b.snoozeUntil &&
+    a.approvedFor === b.approvedFor &&
+    a.approvedText === b.approvedText &&
+    a.sent?.at === b.sent?.at &&
+    a.prApproved?.at === b.prApproved?.at
+  );
+}
+
+export function mergeDecisionMaps(
+  local: Record<string, Decision>,
+  incoming: Record<string, unknown>
+): { merged: Record<string, Decision>; changed: boolean } {
+  const merged: Record<string, Decision> = { ...local };
+  let changed = false;
+  for (const [id, raw] of Object.entries(incoming)) {
+    if (!id || !isValidDecision(raw)) continue;
+    const normalized: Decision = {
+      status: raw.status,
+      fingerprint: raw.fingerprint,
+      at: raw.at,
+      snoozeUntil: typeof raw.snoozeUntil === "string" ? raw.snoozeUntil : "",
+      approvedFor: typeof raw.approvedFor === "string" ? raw.approvedFor : "",
+      approvedText: typeof raw.approvedText === "string" ? raw.approvedText : "",
+      ...(raw.sent !== undefined ? { sent: raw.sent } : {}),
+      ...(raw.prApproved !== undefined ? { prApproved: raw.prApproved } : {}),
+    };
+    const prev = merged[id];
+    if (prev === undefined) {
+      merged[id] = normalized;
+      changed = true;
+      continue;
+    }
+    const prevTs = decisionEpoch(prev);
+    const nextTs = decisionEpoch(normalized);
+    const takeIncoming =
+      nextTs > prevTs ||
+      (nextTs === prevTs && decisionWeight(normalized) > decisionWeight(prev));
+    if (takeIncoming && !sameDecision(prev, normalized)) {
+      merged[id] = normalized;
+      changed = true;
+    }
+  }
+  return { merged, changed };
+}
+
+export async function mergeIncomingDecisions(
+  incoming: Record<string, unknown>
+): Promise<Record<string, Decision>> {
+  const local = await loadDecisions();
+  const { merged, changed } = mergeDecisionMaps(local, incoming);
+  if (changed) {
+    await writeDecisions(merged);
+  }
+  return merged;
+}
+
+export async function syncDecisionsWithRemotes(
+  localSnapshot?: Record<string, Decision>,
+  force = false
+): Promise<Record<string, Decision>> {
+  const local = localSnapshot ?? (await loadDecisions());
+  const now = Date.now();
+  if (!force && now - lastDecisionsSyncAt < DECISION_SYNC_THROTTLE_MS) {
+    return local;
+  }
+  const appCfg = await loadAppConfig();
+  const remotes = appCfg.remotes.filter((r) => r.enabled);
+  if (remotes.length === 0) return local;
+  lastDecisionsSyncAt = now;
+
+  const responses = await Promise.all(
+    remotes.map((r) => syncRemoteInboxDecisions(r, local).catch(() => null))
+  );
+  let current = local;
+  let anyChanged = false;
+  for (const remoteDecisions of responses) {
+    if (!remoteDecisions || typeof remoteDecisions !== "object") continue;
+    const { merged, changed } = mergeDecisionMaps(current, remoteDecisions);
+    if (changed) {
+      current = merged;
+      anyChanged = true;
+    }
+  }
+  if (anyChanged) {
+    await writeDecisions(current);
+  }
+  return current;
+}
+
 export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">; items: InboxView[] }> {
-  const [fed, decisions, notes] = await Promise.all([
+  const [fed, rawDecisions, notes] = await Promise.all([
     loadFederated(),
     loadDecisions(),
     loadNotes(),
   ]);
+  const decisions = await syncDecisionsWithRemotes(rawDecisions).catch(() => rawDecisions);
   const { items: _routineItems, ...report } = fed.report;
   const items = fed.items;
   const now = Date.now();
@@ -484,6 +610,7 @@ export async function saveDecision(id: string, patch: DecisionPatch): Promise<un
   }
   all[id] = next;
   await writeDecisions(all);
+  void syncDecisionsWithRemotes(all, true).catch(() => {});
   return next;
 }
 
@@ -513,6 +640,7 @@ export async function recordSent(item: InboxView, sent: Sent): Promise<void> {
   };
   all[item.id] = { ...base, status: "done", at: sent.at, sent };
   await writeDecisions(all);
+  void syncDecisionsWithRemotes(all, true).catch(() => {});
 }
 
 // Approving a PR directly on GitHub closes it for the current fingerprint; a new commit brings it back.
@@ -530,4 +658,5 @@ export async function recordPrApproved(item: InboxView, prApproved: PrApproved):
   };
   all[item.id] = { ...base, status: "done", fingerprint: item.fingerprint, at: prApproved.at, prApproved };
   await writeDecisions(all);
+  void syncDecisionsWithRemotes(all, true).catch(() => {});
 }

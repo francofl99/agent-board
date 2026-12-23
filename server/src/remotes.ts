@@ -879,6 +879,21 @@ export async function pushRemoteWatchRefs(
   );
 }
 
+export async function syncRemoteInboxDecisions<T = Record<string, unknown>>(
+  remote: RemoteHostConfig,
+  decisions: T,
+  timeoutMs = 3500
+): Promise<T | null> {
+  const res = await remoteFetchJson<{ ok: boolean; decisions?: T }>(
+    remote.url,
+    remote.token,
+    "/api/node/inbox/decisions/sync",
+    { method: "POST", body: JSON.stringify({ decisions }) },
+    timeoutMs
+  );
+  return res.decisions ?? null;
+}
+
 export async function proxyRemoteMarkSlackHandled(
   remote: RemoteHostConfig,
   key: string,
