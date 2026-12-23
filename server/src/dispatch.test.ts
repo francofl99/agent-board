@@ -334,3 +334,102 @@ test("enrichSessionWithTmuxPrompt ignores pane prompt when options mirror the us
   assert.equal(out.pendingQuestion, null);
   assert.equal(out.liveStatus, "working");
 });
+
+test("parseTmuxInteractivePrompt parses Antigravity CLI (agy) ask_question pane", () => {
+  const agyQuestionPane = [
+    "? ¿Cómo querés pasar Home Assistant a este server (pop-os)?",
+    "? ¿Dónde va a seguir corriendo personal-console por ahora?",
+    "? Si migramos la config o actualizamos el .env de la Mac, ¿cómo preferís",
+    "hacerlo?",
+    "",
+    "Question",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "Question 1/3: ¿Cómo querés pasar Home Assistant a este server (pop-os)?",
+    "",
+    "> 1. (Recommended) Migrar el /config existente de la Mac (mantiene luces,",
+    "habitaciones, escenas y HA_TOKEN)",
+    "  2. Empezar con un Home Assistant limpio en pop-os y volver a configurar las",
+    "integraciones",
+    "  3. Write-in...",
+    "",
+    "  ↑/↓ Navigate · → Next · enter Select · esc Skip",
+    "esc to cancel   \tauto · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents",
+  ].join("\n");
+
+  const parsed = parseTmuxInteractivePrompt(agyQuestionPane);
+  assert.ok(parsed);
+  assert.equal(parsed.question, "Question 1/3: ¿Cómo querés pasar Home Assistant a este server (pop-os)?");
+  assert.equal(parsed.focusedNum, 1);
+  assert.equal(parsed.multiSelect, false);
+  assert.equal(parsed.allowCustom, true);
+  assert.equal(parsed.options.length, 3);
+  assert.equal(
+    parsed.options[0].label,
+    "(Recommended) Migrar el /config existente de la Mac (mantiene luces, habitaciones, escenas y HA_TOKEN)"
+  );
+  assert.equal(parsed.options[0].focused, true);
+  assert.equal(
+    parsed.options[1].label,
+    "Empezar con un Home Assistant limpio en pop-os y volver a configurar las integraciones"
+  );
+  assert.equal(parsed.options[2].label, "Write-in...");
+  assert.equal(parsed.options[2].isCustom, true);
+
+  const agyMultiPane = [
+    "Question",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "",
+    "Question 2/3: ¿Qué querés migrar?",
+    "",
+    "  1. ☑ Home Assistant",
+    "> 2. ☐ Luz Bluetooth",
+    "  3. Write-in...",
+    "",
+    "  ↑/↓ Navigate · space Toggle · enter Submit · esc Skip",
+    "esc to cancel   \tauto · Gemini Neon · high · ⚑ 1 needs you · alt+[ agents",
+  ].join("\n");
+
+  const multi = parseTmuxInteractivePrompt(agyMultiPane);
+  assert.ok(multi);
+  assert.equal(multi.multiSelect, true);
+  assert.equal(multi.focusedNum, 2);
+  assert.equal(multi.allowCustom, true);
+  assert.equal(multi.options[0].selected, true);
+  assert.equal(multi.options[1].selected, false);
+  assert.equal(multi.options[1].focused, true);
+  assert.equal(multi.options[2].isCustom, true);
+
+  const agySession = baseSession({
+    provider: "antigravity",
+    status: "working",
+    liveStatus: "working",
+    pendingQuestion: {
+      toolUseId: "call_ask_1",
+      kind: "ask_user",
+      allowCustom: true,
+      questions: [
+        {
+          question: "¿Cómo querés pasar Home Assistant a este server (pop-os)?",
+          multiSelect: false,
+          options: [
+            { label: "(Recommended) Migrar el /config existente de la Mac (mantiene luces, habitaciones, escenas y HA_TOKEN)" },
+            { label: "Empezar con un Home Assistant limpio en pop-os y volver a configurar las integraciones" },
+          ],
+        },
+        {
+          question: "¿Qué querés migrar?",
+          multiSelect: true,
+          options: [{ label: "Home Assistant" }, { label: "Luz Bluetooth" }],
+        },
+      ],
+    },
+  });
+  const enriched1 = enrichSessionWithTmuxPrompt(agySession, parsed);
+  assert.equal(enriched1.liveStatus, "waiting_input");
+  assert.equal(enriched1.status, "waiting_user");
+  assert.equal(enriched1.pendingQuestion?.activeIndex, 0);
+
+  const enriched2 = enrichSessionWithTmuxPrompt(agySession, multi);
+  assert.equal(enriched2.pendingQuestion?.activeIndex, 1);
+});
