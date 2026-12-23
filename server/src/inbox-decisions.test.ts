@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { mergeDecisionMaps, type Decision } from "./inbox.js";
+import {
+  pickDecisionsForItems,
+  resolveDecisionForItem,
+  sanitizeDecisionMap,
+  type Decision,
+} from "./inbox.js";
 
 function dec(overrides: Partial<Decision>): Decision {
   return {
@@ -14,47 +19,49 @@ function dec(overrides: Partial<Decision>): Decision {
   };
 }
 
-test("mergeDecisionMaps merges disjoint entries and picks newer timestamp on conflicts", () => {
+test("resolveDecisionForItem uses remote host decision as sole source of truth for remote-owned items", () => {
   const local: Record<string, Decision> = {
-    "slack:1": dec({ status: "done", at: "2026-12-23T10:00:00.000Z" }),
-    "pr:2": dec({ status: "pending", at: "2026-12-23T09:00:00.000Z" }),
-    "mail:3": dec({ status: "done", at: "2026-12-23T15:00:00.000Z" }),
+    "pr:owner/repo#1": dec({ status: "done" }),
+    "local:1": dec({ status: "done" }),
+  };
+  const remote: Record<string, Decision> = {
+    "pr:owner/repo#2": dec({ status: "done" }),
   };
 
-  const incoming: Record<string, unknown> = {
-    "pr:2": dec({ status: "done", at: "2026-12-23T11:00:00.000Z" }), // newer -> wins
-    "mail:3": dec({ status: "pending", at: "2026-12-23T14:00:00.000Z" }), // older -> ignored
-    "slack:4": dec({ status: "snoozed", at: "2026-12-23T12:00:00.000Z", snoozeUntil: "2026-12-24T12:00:00.000Z" }), // new -> added
-    "invalid:5": { status: "bogus", fingerprint: "fp", at: "2026-12-23T12:00:00.000Z" }, // invalid -> ignored
-  };
-
-  const { merged, changed } = mergeDecisionMaps(local, incoming);
-  assert.equal(changed, true);
-  assert.equal(merged["slack:1"]?.status, "done");
-  assert.equal(merged["pr:2"]?.status, "done");
-  assert.equal(merged["mail:3"]?.status, "done");
-  assert.equal(merged["slack:4"]?.status, "snoozed");
-  assert.equal(merged["invalid:5"], undefined);
+  // Remote-owned item marked done on remote -> done
+  assert.equal(
+    resolveDecisionForItem({ id: "pr:owner/repo#2", hostId: "pop-os" }, local, remote)?.status,
+    "done"
+  );
+  // Remote-owned item NOT marked on remote ignores stale local entry -> undefined (pending)
+  assert.equal(
+    resolveDecisionForItem({ id: "pr:owner/repo#1", hostId: "pop-os" }, local, remote),
+    undefined
+  );
+  // Local-owned item uses local decision -> done
+  assert.equal(
+    resolveDecisionForItem({ id: "local:1" }, local, remote)?.status,
+    "done"
+  );
 });
 
-test("mergeDecisionMaps reports changed=false when incoming has no newer or unseen decisions", () => {
-  const local: Record<string, Decision> = {
-    "slack:1": dec({ status: "done", at: "2026-12-23T12:00:00.000Z" }),
+test("pickDecisionsForItems exports only decisions belonging to the given process items", () => {
+  const all: Record<string, Decision> = {
+    "pr:1": dec({ status: "done" }),
+    "slack:2": dec({ status: "snoozed" }),
+    "mail:3": dec({ status: "done" }),
   };
-  const { merged, changed } = mergeDecisionMaps(local, {
-    "slack:1": dec({ status: "done", at: "2026-12-23T12:00:00.000Z" }),
-  });
-  assert.equal(changed, false);
-  assert.equal(merged["slack:1"]?.status, "done");
+  const picked = pickDecisionsForItems(all, [{ id: "pr:1" }, { id: "pr:999" }]);
+  assert.deepEqual(Object.keys(picked), ["pr:1"]);
+  assert.equal(picked["pr:1"]?.status, "done");
 });
 
-test("mergeDecisionMaps prefers non-pending on equal timestamp tie", () => {
-  const local: Record<string, Decision> = {
-    "slack:1": dec({ status: "pending", at: "2026-12-23T12:00:00.000Z" }),
-  };
-  const { merged, changed } = mergeDecisionMaps(local, {
-    "slack:1": dec({ status: "done", at: "2026-12-23T12:00:00.000Z" }),
+test("sanitizeDecisionMap keeps valid decisions and drops malformed entries", () => {
+  const clean = sanitizeDecisionMap({
+    "pr:1": dec({ status: "done" }),
+    "bad:1": { status: "bogus", fingerprint: "fp", at: "2026-12-23T12:00:00.000Z" },
+    "bad:2": null,
   });
-  assert.equal(changed, true);
-  assert.equal(merged["slack:1"]?.status, "done");
+  assert.deepEqual(Object.keys(clean), ["pr:1"]);
+  assert.equal(clean["pr:1"]?.status, "done");
 });

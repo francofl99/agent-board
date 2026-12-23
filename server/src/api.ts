@@ -110,9 +110,10 @@ import {
 import { createGmailAuthUrl, handleGmailOAuthCallback } from "./gmail.js";
 import { getNodeMetrics, startMetricsSampler } from "./metrics.js";
 import {
+  applyLocalDecision,
+  decisionsForItems,
   findItem,
   inboxView,
-  mergeIncomingDecisions,
   recordPrApproved,
   recordSent,
   saveDecision,
@@ -786,21 +787,6 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     return;
   }
 
-  if (p === "/api/node/inbox/decisions/sync" && req.method === "POST") {
-    if (!fromBoard(req, cfgPort) && !authedRemote) {
-      json(res, 403, { error: "forbidden" });
-      return;
-    }
-    const body = await readBody(req);
-    const incoming =
-      body?.decisions && typeof body.decisions === "object" && !Array.isArray(body.decisions)
-        ? (body.decisions as Record<string, unknown>)
-        : {};
-    const merged = await mergeIncomingDecisions(incoming);
-    json(res, 200, { ok: true, decisions: merged });
-    return;
-  }
-
   if (p === "/api/node/processes/watch-refs" && req.method === "POST") {
     if (!fromBoard(req, cfgPort) && !authedRemote) {
       json(res, 403, { error: "forbidden" });
@@ -855,7 +841,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       return;
     }
     if (action === "inbox-data" && req.method === "GET") {
-      json(res, 200, await processInboxData(rawId));
+      const data = await processInboxData(rawId);
+      const decisions = await decisionsForItems(data.items);
+      json(res, 200, { ...data, decisions });
       return;
     }
     if (action === "export" && req.method === "GET") {
@@ -964,6 +952,32 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
     }
+    return;
+  }
+
+  const nodeInboxDecision = p.match(/^\/api\/node\/inbox\/(.+)\/decision$/);
+  if (nodeInboxDecision !== null && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const id = decodeURIComponent(nodeInboxDecision[1]);
+    const body = await readBody(req);
+    const statuses: InboxStatus[] = ["pending", "done", "dismissed", "snoozed"];
+    const rawPatch = body?.patch && typeof body.patch === "object" ? body.patch : {};
+    const patch = {
+      ...(statuses.includes(rawPatch.status) ? { status: rawPatch.status as InboxStatus } : {}),
+      ...(typeof rawPatch.approve === "boolean" ? { approve: rawPatch.approve } : {}),
+      ...(typeof rawPatch.text === "string" ? { text: rawPatch.text } : {}),
+    };
+    const saved = await applyLocalDecision(id, {
+      ...(Object.keys(patch).length > 0 ? { patch } : {}),
+      ...(typeof body?.fingerprint === "string" ? { fingerprint: body.fingerprint } : {}),
+      ...(body?.sent && typeof body.sent === "object" ? { sent: body.sent } : {}),
+      ...(body?.prApproved && typeof body.prApproved === "object" ? { prApproved: body.prApproved } : {}),
+    });
+    if (saved === null) json(res, 404, { error: "item not found" });
+    else json(res, 200, saved);
     return;
   }
 
@@ -2057,8 +2071,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   const post = p.match(/^\/api\/inbox\/(.+)\/autopilot$/);
   if (post !== null && req.method === "POST") {
-    // Writes to Mirror as you (label + status): the board's own page only.
-    if (!fromBoard(req, cfgPort)) {
+    // Writes to Mirror as you (label + status): the board's own page or an authenticated client only.
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
       json(res, 403, { error: "only the board can post a task to the autopilot" });
       return;
     }
@@ -2082,8 +2096,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   const approve = p.match(/^\/api\/inbox\/(.+)\/approve$/);
   if (approve !== null && req.method === "POST") {
-    // Approves on GitHub as you: the board's own page only, and the gate is checked again here.
-    if (!fromBoard(req, cfgPort)) {
+    // Approves on GitHub as you: the board's own page or an authenticated client only, and the gate is checked again here.
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
       json(res, 403, { error: "only the board can approve" });
       return;
     }
@@ -2219,7 +2233,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   const notifyAuthor = p.match(/^\/api\/inbox\/(.+)\/notify-author$/);
   if (notifyAuthor !== null && req.method === "POST") {
-    if (!fromBoard(req, cfgPort)) {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
       json(res, 403, { error: "only the board can notify PR authors" });
       return;
     }
@@ -2376,9 +2390,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
 
   const send = p.match(/^\/api\/inbox\/(.+)\/send$/);
   if (send !== null && req.method === "POST") {
-    // Sends as you, so unlike the rest of the API it refuses any page but the board's own:
+    // Sends as you, so unlike the rest of the API it refuses any page but the board's own or an authenticated client:
     // CORS alone would let another site open in the browser post here.
-    if (!fromBoard(req, cfgPort)) {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
       json(res, 403, { error: "only the board or a local process can send" });
       return;
     }

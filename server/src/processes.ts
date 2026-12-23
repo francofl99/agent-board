@@ -15,7 +15,12 @@ import {
 } from "./config.js";
 import { onCredentialChanged, resolveCredentialValue } from "./credentials.js";
 import { gmailConfigured } from "./gmail.js";
-import { loadReport } from "./inbox.js";
+import {
+  decisionsForProcess,
+  importProcessDecisions,
+  loadReport,
+  type Decision,
+} from "./inbox.js";
 import {
   exportProcessState,
   importProcessState,
@@ -76,6 +81,7 @@ export interface ProcessTransferPayload {
   schedule: ProcessScheduleConfig;
   mentions: Partial<MentionsConfig>;
   state: ProcessTransferState;
+  decisions?: Record<string, Decision>;
 }
 
 export interface ProcessMetaDescriptor {
@@ -423,11 +429,16 @@ export function extractPortableMentionsConfig(cfg: MentionsConfig): Partial<Ment
 }
 
 export async function exportLocalProcessTransfer(id: ManagedProcessId): Promise<ProcessTransferPayload> {
-  const [cfg, state] = await Promise.all([loadAppConfig(), exportProcessState(id)]);
+  const [cfg, state, decisions] = await Promise.all([
+    loadAppConfig(),
+    exportProcessState(id),
+    decisionsForProcess(id),
+  ]);
   return {
     schedule: { ...cfg.processes.schedules[id], days: [...cfg.processes.schedules[id].days] },
     mentions: extractPortableMentionsConfig(cfg.mentions),
     state,
+    ...(Object.keys(decisions).length > 0 ? { decisions } : {}),
   };
 }
 
@@ -502,6 +513,9 @@ export async function importLocalProcessTransfer(
   if (!applied.ok) return applied;
   if (payload.state && typeof payload.state === "object") {
     await importProcessState(id, payload.state);
+  }
+  if (payload.decisions && typeof payload.decisions === "object") {
+    await importProcessDecisions(payload.decisions);
   }
   return { ok: true, status: await localProcessStatus(id), config: applied.config };
 }

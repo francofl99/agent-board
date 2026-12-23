@@ -19,8 +19,8 @@ import { loadNotes, type Note, updateNote } from "./notes.js";
 import { prRefOf } from "./pr-review.js";
 import {
   fetchRemoteProcessInboxData,
+  proxyRemoteInboxDecision,
   pushRemoteWatchRefs,
-  syncRemoteInboxDecisions,
 } from "./remotes.js";
 import { type Sent, targetOf } from "./slack.js";
 
@@ -215,6 +215,7 @@ function syncWatchRefsToRemote(
 interface FederatedInboxData {
   report: InboxReport;
   items: InboxItem[];
+  remoteDecisions: Record<string, Decision>;
   autopilotNote: string | null;
   sourcesDown: { source: string; error: string }[];
 }
@@ -226,7 +227,7 @@ async function fetchProcessSlice(
   report: InboxReport,
   notes: Note[]
 ): Promise<{
-  data: ProcessInboxData | null;
+  data: (ProcessInboxData & { decisions?: Record<string, unknown> }) | null;
   hostId?: string;
   hostName?: string;
   error?: { source: string; error: string };
@@ -270,6 +271,7 @@ async function loadFederated(): Promise<FederatedInboxData> {
 
   const byId = new Map(MANAGED_PROCESS_IDS.map((id, i) => [id, slices[i]]));
   const mentions: InboxItem[] = [];
+  const remoteDecisions: Record<string, Decision> = {};
   const extraDown: { source: string; error: string }[] = [];
   let labelIndex = 1;
 
@@ -277,6 +279,9 @@ async function loadFederated(): Promise<FederatedInboxData> {
     const slice = byId.get(id)!;
     if (slice.error) extraDown.push(slice.error);
     if (!slice.data) continue;
+    if (slice.hostId && slice.data.decisions) {
+      Object.assign(remoteDecisions, sanitizeDecisionMap(slice.data.decisions));
+    }
     for (const item of slice.data.items) {
       mentions.push({
         ...item,
@@ -315,6 +320,7 @@ async function loadFederated(): Promise<FederatedInboxData> {
   return {
     report,
     items: [...rest, ...mentions],
+    remoteDecisions,
     autopilotNote: note,
     sourcesDown: [...report.sourcesDown, ...extraDown],
   };
@@ -403,8 +409,6 @@ function closedToday(note: Note): boolean {
 }
 
 const VALID_INBOX_STATUSES = new Set<InboxStatus>(["pending", "done", "dismissed", "snoozed"]);
-const DECISION_SYNC_THROTTLE_MS = 30_000;
-let lastDecisionsSyncAt = 0;
 
 function isValidDecision(value: unknown): value is Decision {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
@@ -417,40 +421,11 @@ function isValidDecision(value: unknown): value is Decision {
   );
 }
 
-function decisionEpoch(d: Decision): number {
-  const t = Date.parse(d.at);
-  return Number.isFinite(t) ? t : 0;
-}
-
-function decisionWeight(d: Decision): number {
-  let w = 0;
-  if (d.status !== "pending") w += 2;
-  if (d.sent !== undefined || d.prApproved !== undefined) w += 1;
-  return w;
-}
-
-function sameDecision(a: Decision, b: Decision): boolean {
-  return (
-    a.status === b.status &&
-    a.fingerprint === b.fingerprint &&
-    a.at === b.at &&
-    a.snoozeUntil === b.snoozeUntil &&
-    a.approvedFor === b.approvedFor &&
-    a.approvedText === b.approvedText &&
-    a.sent?.at === b.sent?.at &&
-    a.prApproved?.at === b.prApproved?.at
-  );
-}
-
-export function mergeDecisionMaps(
-  local: Record<string, Decision>,
-  incoming: Record<string, unknown>
-): { merged: Record<string, Decision>; changed: boolean } {
-  const merged: Record<string, Decision> = { ...local };
-  let changed = false;
-  for (const [id, raw] of Object.entries(incoming)) {
+export function sanitizeDecisionMap(rawMap: Record<string, unknown>): Record<string, Decision> {
+  const out: Record<string, Decision> = {};
+  for (const [id, raw] of Object.entries(rawMap)) {
     if (!id || !isValidDecision(raw)) continue;
-    const normalized: Decision = {
+    out[id] = {
       status: raw.status,
       fingerprint: raw.fingerprint,
       at: raw.at,
@@ -460,76 +435,56 @@ export function mergeDecisionMaps(
       ...(raw.sent !== undefined ? { sent: raw.sent } : {}),
       ...(raw.prApproved !== undefined ? { prApproved: raw.prApproved } : {}),
     };
-    const prev = merged[id];
-    if (prev === undefined) {
-      merged[id] = normalized;
-      changed = true;
-      continue;
-    }
-    const prevTs = decisionEpoch(prev);
-    const nextTs = decisionEpoch(normalized);
-    const takeIncoming =
-      nextTs > prevTs ||
-      (nextTs === prevTs && decisionWeight(normalized) > decisionWeight(prev));
-    if (takeIncoming && !sameDecision(prev, normalized)) {
-      merged[id] = normalized;
-      changed = true;
-    }
   }
-  return { merged, changed };
+  return out;
 }
 
-export async function mergeIncomingDecisions(
-  incoming: Record<string, unknown>
-): Promise<Record<string, Decision>> {
-  const local = await loadDecisions();
-  const { merged, changed } = mergeDecisionMaps(local, incoming);
-  if (changed) {
-    await writeDecisions(merged);
+export function pickDecisionsForItems(
+  all: Record<string, Decision>,
+  items: Pick<InboxItem, "id">[]
+): Record<string, Decision> {
+  const out: Record<string, Decision> = {};
+  for (const item of items) {
+    const d = all[item.id];
+    if (d !== undefined) out[item.id] = d;
   }
-  return merged;
+  return out;
 }
 
-export async function syncDecisionsWithRemotes(
-  localSnapshot?: Record<string, Decision>,
-  force = false
-): Promise<Record<string, Decision>> {
-  const local = localSnapshot ?? (await loadDecisions());
-  const now = Date.now();
-  if (!force && now - lastDecisionsSyncAt < DECISION_SYNC_THROTTLE_MS) {
-    return local;
-  }
-  const appCfg = await loadAppConfig();
-  const remotes = appCfg.remotes.filter((r) => r.enabled);
-  if (remotes.length === 0) return local;
-  lastDecisionsSyncAt = now;
+export async function decisionsForItems(items: Pick<InboxItem, "id">[]): Promise<Record<string, Decision>> {
+  const all = await loadDecisions();
+  return pickDecisionsForItems(all, items);
+}
 
-  const responses = await Promise.all(
-    remotes.map((r) => syncRemoteInboxDecisions(r, local).catch(() => null))
-  );
-  let current = local;
-  let anyChanged = false;
-  for (const remoteDecisions of responses) {
-    if (!remoteDecisions || typeof remoteDecisions !== "object") continue;
-    const { merged, changed } = mergeDecisionMaps(current, remoteDecisions);
-    if (changed) {
-      current = merged;
-      anyChanged = true;
-    }
-  }
-  if (anyChanged) {
-    await writeDecisions(current);
-  }
-  return current;
+export async function decisionsForProcess(id: ManagedProcessId): Promise<Record<string, Decision>> {
+  const data = await processInboxData(id).catch(() => null);
+  if (!data) return {};
+  return decisionsForItems(data.items);
+}
+
+export async function importProcessDecisions(incoming: Record<string, unknown>): Promise<void> {
+  const clean = sanitizeDecisionMap(incoming);
+  if (Object.keys(clean).length === 0) return;
+  const all = await loadDecisions();
+  Object.assign(all, clean);
+  await writeDecisions(all);
+}
+
+// The host running the process owns the truth for its items' decisions.
+export function resolveDecisionForItem(
+  item: Pick<InboxItem, "id" | "hostId">,
+  localDecisions: Record<string, Decision>,
+  remoteDecisions: Record<string, Decision>
+): Decision | undefined {
+  return item.hostId ? remoteDecisions[item.id] : localDecisions[item.id];
 }
 
 export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">; items: InboxView[] }> {
-  const [fed, rawDecisions, notes] = await Promise.all([
+  const [fed, localDecisions, notes] = await Promise.all([
     loadFederated(),
     loadDecisions(),
     loadNotes(),
   ]);
-  const decisions = await syncDecisionsWithRemotes(rawDecisions).catch(() => rawDecisions);
   const { items: _routineItems, ...report } = fed.report;
   const items = fed.items;
   const now = Date.now();
@@ -537,12 +492,12 @@ export async function inboxView(): Promise<{ report: Omit<InboxReport, "items">;
   const pinned = notes
     .filter(closedToday)
     .map((note, n) =>
-      noteView(note, `N${n + 1}`, enriched.get(NOTE_PREFIX + note.id), decisions[NOTE_PREFIX + note.id])
+      noteView(note, `N${n + 1}`, enriched.get(NOTE_PREFIX + note.id), localDecisions[NOTE_PREFIX + note.id])
     );
   const regular = items
     .filter((i) => !i.id.startsWith(NOTE_PREFIX))
     .map((item) => {
-      const d = decisions[item.id];
+      const d = resolveDecisionForItem(item, localDecisions, fed.remoteDecisions);
       return {
         ...item,
         ...approvalOf(item, d),
@@ -582,6 +537,59 @@ const NOTE_PATCH: Record<InboxStatus, "open" | "done" | "dismissed"> = {
   snoozed: "open",
 };
 
+export interface RemoteDecisionWrite {
+  patch?: DecisionPatch;
+  fingerprint?: string;
+  sent?: Sent;
+  prApproved?: PrApproved;
+}
+
+async function resolveOwnerRemote(hostId: string | undefined): Promise<RemoteHostConfig | null> {
+  if (!hostId || hostId === "local") return null;
+  const appCfg = await loadAppConfig();
+  return appCfg.remotes.find((r) => r.id === hostId && r.enabled) ?? null;
+}
+
+export async function applyLocalDecision(
+  id: string,
+  req: RemoteDecisionWrite
+): Promise<Decision | null> {
+  const localItems = await loadItems();
+  const item = localItems.find((i) => i.id === id);
+  const fingerprint = item?.fingerprint ?? req.fingerprint ?? "";
+  if (item === undefined && fingerprint === "") return null;
+
+  const all = await loadDecisions();
+  const prev = all[id];
+  const base: Decision =
+    prev !== undefined && prev.fingerprint === fingerprint
+      ? prev
+      : { status: "pending", fingerprint, at: "", snoozeUntil: "", approvedFor: "", approvedText: "" };
+  const next: Decision = { ...base, fingerprint, at: new Date().toISOString() };
+  const patch = req.patch;
+  if (patch?.status !== undefined) {
+    next.status = patch.status;
+    next.snoozeUntil = patch.status === "snoozed" ? tomorrowMorning() : "";
+  }
+  if (patch?.approve !== undefined && item?.action !== null && item?.action !== undefined) {
+    next.approvedFor = patch.approve ? item.action.hash : "";
+    next.approvedText = patch.approve ? (patch.text ?? item.action.text) : "";
+  }
+  if (req.sent !== undefined) {
+    next.status = "done";
+    next.at = req.sent.at || next.at;
+    next.sent = req.sent;
+  }
+  if (req.prApproved !== undefined) {
+    next.status = "done";
+    next.at = req.prApproved.at || next.at;
+    next.prApproved = req.prApproved;
+  }
+  all[id] = next;
+  await writeDecisions(all);
+  return next;
+}
+
 export async function saveDecision(id: string, patch: DecisionPatch): Promise<unknown> {
   if (id.startsWith(NOTE_PREFIX) && patch.status !== undefined) {
     const updated = await updateNote(id.slice(NOTE_PREFIX.length), {
@@ -593,25 +601,17 @@ export async function saveDecision(id: string, patch: DecisionPatch): Promise<un
   }
   const item = (await loadItems()).find((i) => i.id === id);
   if (item === undefined) return null;
-  const all = await loadDecisions();
-  const prev = all[id];
-  const base: Decision =
-    prev !== undefined && prev.fingerprint === item.fingerprint
-      ? prev
-      : { status: "pending", fingerprint: item.fingerprint, at: "", snoozeUntil: "", approvedFor: "", approvedText: "" };
-  const next: Decision = { ...base, at: new Date().toISOString() };
-  if (patch.status !== undefined) {
-    next.status = patch.status;
-    next.snoozeUntil = patch.status === "snoozed" ? tomorrowMorning() : "";
+
+  // Route the write directly to the host running this item's process (single source of truth).
+  const remote = await resolveOwnerRemote(item.hostId);
+  if (remote !== null) {
+    return proxyRemoteInboxDecision<Decision>(remote, id, {
+      patch,
+      fingerprint: item.fingerprint,
+    });
   }
-  if (patch.approve !== undefined && item.action !== null) {
-    next.approvedFor = patch.approve ? item.action.hash : "";
-    next.approvedText = patch.approve ? (patch.text ?? item.action.text) : "";
-  }
-  all[id] = next;
-  await writeDecisions(all);
-  void syncDecisionsWithRemotes(all, true).catch(() => {});
-  return next;
+
+  return applyLocalDecision(id, { patch, fingerprint: item.fingerprint });
 }
 
 async function writeDecisions(all: Record<string, Decision>): Promise<void> {
@@ -627,36 +627,36 @@ export async function findItem(id: string): Promise<InboxView | undefined> {
 
 // Sending is the answer, so the item closes with it; the routine sees `sent` and stops asking.
 export async function recordSent(item: InboxView, sent: Sent): Promise<void> {
-  await saveDecision(item.id, { status: "done" });
-  const all = await loadDecisions();
-  const prev = all[item.id];
-  const base: Decision = prev ?? {
-    status: "done",
+  const remote = await resolveOwnerRemote(item.hostId);
+  if (remote !== null) {
+    await proxyRemoteInboxDecision(remote, item.id, {
+      patch: { status: "done" },
+      fingerprint: item.fingerprint,
+      sent,
+    });
+    return;
+  }
+  await applyLocalDecision(item.id, {
+    patch: { status: "done" },
     fingerprint: item.fingerprint,
-    at: "",
-    snoozeUntil: "",
-    approvedFor: "",
-    approvedText: "",
-  };
-  all[item.id] = { ...base, status: "done", at: sent.at, sent };
-  await writeDecisions(all);
-  void syncDecisionsWithRemotes(all, true).catch(() => {});
+    sent,
+  });
 }
 
 // Approving a PR directly on GitHub closes it for the current fingerprint; a new commit brings it back.
 export async function recordPrApproved(item: InboxView, prApproved: PrApproved): Promise<void> {
-  await saveDecision(item.id, { status: "done" });
-  const all = await loadDecisions();
-  const prev = all[item.id];
-  const base: Decision = prev ?? {
-    status: "done",
+  const remote = await resolveOwnerRemote(item.hostId);
+  if (remote !== null) {
+    await proxyRemoteInboxDecision(remote, item.id, {
+      patch: { status: "done" },
+      fingerprint: item.fingerprint,
+      prApproved,
+    });
+    return;
+  }
+  await applyLocalDecision(item.id, {
+    patch: { status: "done" },
     fingerprint: item.fingerprint,
-    at: "",
-    snoozeUntil: "",
-    approvedFor: "",
-    approvedText: "",
-  };
-  all[item.id] = { ...base, status: "done", fingerprint: item.fingerprint, at: prApproved.at, prApproved };
-  await writeDecisions(all);
-  void syncDecisionsWithRemotes(all, true).catch(() => {});
+    prApproved,
+  });
 }

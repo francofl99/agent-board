@@ -856,8 +856,8 @@ export async function fetchRemoteProcessInboxData(
   remote: RemoteHostConfig,
   id: ManagedProcessId,
   timeoutMs = 5000
-): Promise<ProcessInboxData> {
-  return remoteFetchJson<ProcessInboxData>(
+): Promise<ProcessInboxData & { decisions?: Record<string, unknown> }> {
+  return remoteFetchJson<ProcessInboxData & { decisions?: Record<string, unknown> }>(
     remote.url,
     remote.token,
     `/api/node/processes/${encodeURIComponent(id)}/inbox-data`,
@@ -879,19 +879,19 @@ export async function pushRemoteWatchRefs(
   );
 }
 
-export async function syncRemoteInboxDecisions<T = Record<string, unknown>>(
+export async function proxyRemoteInboxDecision<T = unknown>(
   remote: RemoteHostConfig,
-  decisions: T,
-  timeoutMs = 3500
-): Promise<T | null> {
-  const res = await remoteFetchJson<{ ok: boolean; decisions?: T }>(
+  itemId: string,
+  payload: Record<string, unknown>,
+  timeoutMs = 5000
+): Promise<T> {
+  return remoteFetchJson<T>(
     remote.url,
     remote.token,
-    "/api/node/inbox/decisions/sync",
-    { method: "POST", body: JSON.stringify({ decisions }) },
+    `/api/node/inbox/${encodeURIComponent(itemId)}/decision`,
+    { method: "POST", body: JSON.stringify(payload) },
     timeoutMs
   );
-  return res.decisions ?? null;
 }
 
 export async function proxyRemoteMarkSlackHandled(
