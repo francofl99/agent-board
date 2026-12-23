@@ -5,6 +5,7 @@ import {
   buildLightCall,
   parsePrepareForSleepLine,
   sanitizePreset,
+  toLight,
 } from "./home.js";
 
 afterEach(() => {
@@ -90,5 +91,31 @@ describe("parsePrepareForSleepLine", () => {
       parsePrepareForSleepLine("/org/freedesktop/login1: org.freedesktop.login1.Manager.SessionNew ()"),
       null
     );
+  });
+});
+
+describe("toLight", () => {
+  it("rounds fractional hs_color and kelvin values to integers for strict mobile JSON parsers", () => {
+    const light = toLight(
+      {
+        entity_id: "light.yeelink_us_134224033_color3_s_2_light",
+        state: "on",
+        attributes: {
+          friendly_name: "Mi LED Smart Bulb",
+          supported_color_modes: ["color_temp", "rgb"],
+          color_mode: "rgb",
+          brightness: 255,
+          hs_color: [223.294, 99.6],
+          min_color_temp_kelvin: 1700,
+          max_color_temp_kelvin: 6500,
+        },
+      },
+      "Living room",
+      "entry-1",
+      null
+    );
+    assert.equal(light.hue, 223);
+    assert.equal(light.sat, 100);
+    assert.equal(light.bri, 100);
   });
 });
