@@ -287,7 +287,7 @@ export function deriveAntigravityStatus(
 ): SessionStatus {
   if (!summary || summary.status === "") return raw.status;
   if (/WAITING/i.test(summary.status)) return "waiting_user";
-  if (/RUNNING/i.test(summary.status)) return "working";
+  if (/RUNNING/i.test(summary.status)) return raw.pendingQuestion !== null ? "waiting_user" : "working";
   if (/IDLE/i.test(summary.status)) return raw.messageCount > 0 ? "waiting_user" : "idle";
   return raw.status;
 }

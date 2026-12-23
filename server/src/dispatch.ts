@@ -446,12 +446,17 @@ const SAFE_TMUX_NAME_RE = /^ab-[a-z0-9-]+$/;
 // Accepts either a dispatch session name ("ab-...") or any tmux pane target ("3:0.0", "work:1.2").
 export const SAFE_TMUX_TARGET_RE = /^[a-zA-Z0-9][a-zA-Z0-9._-]*(?::\d+\.\d+)?$/;
 const DIVIDER_RE = /^\s*[─━═]{20,}\s*$/;
-const PROMPT_FOOTER_RE =
-  /(?:to navigate|enter to select|enter to confirm|space to toggle|tab to|to submit)|^\s*(?:press\s+)?esc\s+to\s+cancel\s*$/i;
-const OPTION_LINE_RE = /^(\s*)([❯›>])?\s*(\d+)\.\s+(?:\[([ xX✓✔])\]\s*)?(.+)$/;
+const NAV_FOOTER_RE =
+  /(?:(?:↑\/↓|to)\s*navigate|enter\s+(?:to\s+)?(?:select|confirm|submit)|space\s+(?:to\s+)?toggle|tab\s+to\b|to\s+submit)/i;
+const PROMPT_FOOTER_RE = new RegExp(
+  `${NAV_FOOTER_RE.source}|^\\s*(?:press\\s+)?esc\\s+to\\s+cancel\\s*$`,
+  "i"
+);
+const OPTION_LINE_RE =
+  /^(\s*)([❯›>])?\s*(?:(?:\[([ xX✓✔])\]|([☐☑☒]))\s+)?(\d+)\.\s+(?:(?:\[([ xX✓✔])\]|([☐☑☒]))\s+)?(.+)$/;
 const ASK_HEADER_RE = /^Ask\s*[·•:\-]\s*(.+)$/i;
 const CUSTOM_OPTION_RE =
-  /^(?:Type something else|Other|Chat about this|Tell Claude what to do differently|Write (?:something else|your own|a custom))/i;
+  /^(?:Type something else|Other|Chat about this|Tell Claude what to do differently|Write-?in\b|Write (?:something else|your own|a custom))/i;
 const SUBMIT_OPTION_RE = /^(?:Submit(?: answers)?|Next|Confirm|Done)$/i;
 const IDLE_STATUS_BAR_RE = /Model:\s*\S+.*Context:|auto mode on|\?\s*for shortcuts/i;
 
@@ -494,34 +499,51 @@ export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePromp
   if (footerIdx === -1) return null;
 
   const footerText = block[footerIdx].trim();
+  const hasNavFooter = NAV_FOOTER_RE.test(footerText);
   const body = block.slice(0, footerIdx);
 
   let header = "";
   const questionLines: string[] = [];
   const options: TmuxInteractiveOption[] = [];
+  let prevWasBlank = false;
 
   for (const rawLine of body) {
     const trimmed = rawLine.trim();
-    if (trimmed === "" || DIVIDER_RE.test(trimmed)) continue;
+    if (trimmed === "") {
+      prevWasBlank = true;
+      continue;
+    }
+    if (DIVIDER_RE.test(trimmed)) {
+      prevWasBlank = false;
+      continue;
+    }
 
     const m = rawLine.match(OPTION_LINE_RE);
     if (m) {
-      const num = Number(m[3]);
+      const num = Number(m[5]);
       if (num === options.length + 1) {
-        const label = m[5].trim();
-        const checkbox = m[4];
-        // A bare column-0 "> 1. ..." is the CLI user-input prompt, not an indented menu cursor.
-        const focused = Boolean(m[2]) && !(m[2] === ">" && m[1] === "");
+        const label = m[8].trim();
+        const bracketBox = m[3] ?? m[6];
+        const unicodeBox = m[4] ?? m[7];
+        const hasCheckbox = bracketBox !== undefined || unicodeBox !== undefined;
+        const selected =
+          (bracketBox !== undefined && bracketBox.trim() !== "") ||
+          unicodeBox === "☑" ||
+          unicodeBox === "☒";
+        // A bare column-0 "> 1. ..." can be a CLI user-input prompt, unless the pane
+        // explicitly displays an interactive menu navigation/selection footer (e.g. agy).
+        const focused = Boolean(m[2]) && (hasNavFooter || !(m[2] === ">" && m[1] === ""));
         options.push({
           num,
           label,
           description: "",
           focused,
-          selected: checkbox !== undefined && checkbox.trim() !== "",
-          hasCheckbox: checkbox !== undefined,
+          selected,
+          hasCheckbox,
           isCustom: CUSTOM_OPTION_RE.test(label),
           isSubmit: SUBMIT_OPTION_RE.test(label),
         });
+        prevWasBlank = false;
         continue;
       }
     }
@@ -531,17 +553,27 @@ export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePromp
         const hm = trimmed.match(ASK_HEADER_RE);
         if (hm) {
           header = hm[1].trim();
+          prevWasBlank = false;
           continue;
         }
       }
       // Skip multi-question tab navigation bars (e.g. "← □ Q1 □ Q2 ✓ Submit →").
-      if (/^←.*→$/.test(trimmed)) continue;
+      if (/^←.*→$/.test(trimmed)) {
+        prevWasBlank = false;
+        continue;
+      }
       const cleaned = trimmed.replace(/^[│┃]\s*/, "").trim();
       if (cleaned !== "") questionLines.push(cleaned);
     } else if (/^\s{3,}/.test(rawLine) && !PROMPT_FOOTER_RE.test(trimmed)) {
       const cur = options[options.length - 1];
       cur.description = cur.description !== "" ? `${cur.description} ${trimmed}` : trimmed;
+    } else if (!prevWasBlank && !PROMPT_FOOTER_RE.test(trimmed) && !/^[│┃]/.test(trimmed)) {
+      const cur = options[options.length - 1];
+      cur.label = `${cur.label} ${trimmed}`;
+      cur.isCustom = CUSTOM_OPTION_RE.test(cur.label);
+      cur.isSubmit = SUBMIT_OPTION_RE.test(cur.label);
     }
+    prevWasBlank = false;
   }
 
   if (options.length < 2) return null;
@@ -552,7 +584,7 @@ export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePromp
   return {
     ...(header !== "" ? { header } : {}),
     question: questionLines.join("\n").trim(),
-    multiSelect: options.some((o) => o.hasCheckbox) || /space to toggle/i.test(footerText),
+    multiSelect: options.some((o) => o.hasCheckbox) || /space\s+(?:to\s+)?toggle/i.test(footerText),
     allowCustom: options.some((o) => o.isCustom),
     focusedNum: focused.num,
     options,
@@ -621,7 +653,15 @@ export function enrichSessionWithTmuxPrompt(
       const nh = normalizeForMatch(q.header ?? "");
       if (paneHeader !== "" && nh !== "" && paneHeader === nh) return true;
       const nFirst = normalizeForMatch(q.options[0]?.label ?? "");
-      if (paneFirstOpt !== "" && nFirst !== "" && paneFirstOpt === nFirst) return true;
+      if (
+        paneFirstOpt !== "" &&
+        nFirst !== "" &&
+        (paneFirstOpt === nFirst ||
+          (paneFirstOpt.length >= 12 &&
+            (nFirst.startsWith(paneFirstOpt) || paneFirstOpt.startsWith(nFirst))))
+      ) {
+        return true;
+      }
       return false;
     });
 
