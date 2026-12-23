@@ -377,7 +377,7 @@ function describeActionError(e: unknown, lightId?: string): HomeIssue {
   };
 }
 
-function toLight(
+export function toLight(
   s: HaStateRaw,
   room: string | null,
   entryId: string | null,
@@ -386,6 +386,7 @@ function toLight(
   const a = s.attributes ?? {};
   const modes = a.supported_color_modes ?? [];
   const color = modes.some((m) => COLOR_MODES.includes(m));
+  const inColorMode = Boolean(a.color_mode && COLOR_MODES.includes(a.color_mode));
   return {
     id: s.entity_id,
     name: a.friendly_name ?? s.entity_id,
@@ -398,11 +399,11 @@ function toLight(
     temp: color || modes.includes("color_temp"),
     color,
     bri: a.brightness == null ? null : Math.max(1, Math.round(a.brightness / 2.55)),
-    k: a.color_temp_kelvin ?? null,
-    minK: a.min_color_temp_kelvin ?? 2000,
-    maxK: a.max_color_temp_kelvin ?? 6500,
-    hue: a.color_mode && COLOR_MODES.includes(a.color_mode) ? a.hs_color?.[0] ?? null : null,
-    sat: a.color_mode && COLOR_MODES.includes(a.color_mode) ? a.hs_color?.[1] ?? null : null,
+    k: a.color_temp_kelvin == null ? null : Math.round(a.color_temp_kelvin),
+    minK: Math.round(a.min_color_temp_kelvin ?? 2000),
+    maxK: Math.round(a.max_color_temp_kelvin ?? 6500),
+    hue: inColorMode && a.hs_color?.[0] != null ? Math.round(a.hs_color[0]) : null,
+    sat: inColorMode && a.hs_color?.[1] != null ? Math.round(a.hs_color[1]) : null,
   };
 }
 
