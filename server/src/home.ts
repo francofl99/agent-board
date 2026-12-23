@@ -1,5 +1,6 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
+import dns from "node:dns/promises";
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -864,6 +865,83 @@ function releaseSleepInhibitor(): void {
   }
 }
 
+function isNetworkManagerSleeping(): Promise<boolean> {
+  return new Promise((resolve) => {
+    execFile(
+      "busctl",
+      [
+        "get-property",
+        "org.freedesktop.NetworkManager",
+        "/org/freedesktop/NetworkManager",
+        "org.freedesktop.NetworkManager",
+        "State",
+      ],
+      { timeout: 600 },
+      (err, stdout) => {
+        if (err) return resolve(false);
+        // NMState: 10 = ASLEEP, 20 = DISCONNECTED
+        const m = String(stdout ?? "").match(/\bu\s+(\d+)/);
+        const state = m ? Number(m[1]) : 70;
+        resolve(state <= 20);
+      }
+    );
+  });
+}
+
+async function waitForNetworkReady(maxWaitMs: number, signal?: AbortSignal): Promise<void> {
+  const deadline = Date.now() + maxWaitMs;
+  while (Date.now() < deadline) {
+    if (signal?.aborted) return;
+    try {
+      await Promise.race([
+        dns.lookup("cloudflare.com"),
+        abortableSleep(1500, signal).then(() => {
+          throw new Error("dns timeout");
+        }),
+      ]);
+      // DNS + default route are up; give cloud integrations (e.g. Tuya) a moment to settle.
+      await abortableSleep(1200, signal);
+      return;
+    } catch {
+      await abortableSleep(600, signal);
+    }
+  }
+}
+
+/**
+ * Called BEFORE `systemctl suspend` when suspending via `/api/node/power`, while Wi-Fi is still
+ * fully connected (NetworkManager tears down Wi-Fi within milliseconds of `PrepareForSleep`).
+ */
+export async function prepareHomeForSuspend(): Promise<void> {
+  if (!isHomeConfigured()) return;
+  if (restoreController) {
+    restoreController.abort();
+    restoreController = null;
+  }
+  await enqueuePower(async () => {
+    const cfg = await loadHomeSettings();
+    if (!cfg.sleepLights) return;
+    const existing = await loadSleepSnapshot();
+    if (existing) return;
+    const haRes = await fetchHaHome(4000).catch((e: Error) => {
+      console.error(`[home-power] pre-suspend snapshot failed: ${e.message}`);
+      return { lights: [] as HomeLight[] };
+    });
+    const lit = haRes.lights.filter((l) => l.on && l.available).map(toLightSnapshot);
+    await saveSleepSnapshot({
+      reason: "pre-suspend",
+      savedAt: new Date().toISOString(),
+      lights: lit,
+    });
+    if (lit.length > 0) {
+      await turnAllLightsOff(6000).catch((e: Error) =>
+        console.error(`[home-power] pre-suspend ha off failed: ${e.message}`)
+      );
+    }
+    console.log(`[home-power] pre-suspend: saved ${lit.length} lit light(s) and turned all off`);
+  });
+}
+
 async function handleSystemSuspend(interruptedRestore: boolean): Promise<void> {
   try {
     const cfg = await loadHomeSettings();
@@ -871,10 +949,22 @@ async function handleSystemSuspend(interruptedRestore: boolean): Promise<void> {
     const existing = await loadSleepSnapshot();
     if (existing) {
       if (interruptedRestore) {
-        await turnAllLightsOff(2800).catch((e: Error) =>
-          console.error(`[home-power] ha off failed: ${e.message}`)
-        );
+        const nmDown = await isNetworkManagerSleeping();
+        if (!nmDown) {
+          await turnAllLightsOff(2800).catch((e: Error) =>
+            console.error(`[home-power] ha off failed: ${e.message}`)
+          );
+        }
       }
+      return;
+    }
+    // If suspend came from outside /api/node/power, NetworkManager often drops Wi-Fi immediately on
+    // PrepareForSleep. Don't send a doomed light.turn_off to HA while offline — it would stay queued
+    // inside HA and turn the lights off AFTER the server wakes up!
+    if (await isNetworkManagerSleeping()) {
+      console.warn(
+        "[home-power] suspend: NetworkManager ya desconectó la red; se omite turn_off para evitar que se ejecute al despertar"
+      );
       return;
     }
     const haRes = await fetchHaHome(2000).catch((e: Error) => {
@@ -887,9 +977,11 @@ async function handleSystemSuspend(interruptedRestore: boolean): Promise<void> {
       savedAt: new Date().toISOString(),
       lights: lit,
     });
-    await turnAllLightsOff(2500).catch((e: Error) =>
-      console.error(`[home-power] ha off failed: ${e.message}`)
-    );
+    if (lit.length > 0) {
+      await turnAllLightsOff(2500).catch((e: Error) =>
+        console.error(`[home-power] ha off failed: ${e.message}`)
+      );
+    }
     console.log(`[home-power] suspend: saved ${lit.length} lit light(s) and turned all off`);
   } finally {
     // Always release the delay inhibitor promptly so systemd proceeds with suspend.
@@ -916,18 +1008,18 @@ async function handleSystemResume(reason: string): Promise<void> {
   const ac = new AbortController();
   restoreController = ac;
   try {
-    // Give network / Home Assistant container a moment after wake.
-    await abortableSleep(1500, ac.signal);
+    // Wait until Wi-Fi + DHCP + DNS are actually back up after wake (USB Wi-Fi can take 4-8s).
+    await waitForNetworkReady(15_000, ac.signal);
     if (ac.signal.aborted) return;
 
     let remaining = [...toRestore];
-    const delays = [1000, 2000, 3000, 4000];
+    const delays = [2000, 3000, 5000, 8000];
     for (let attempt = 0; attempt <= delays.length && remaining.length; attempt++) {
       if (ac.signal.aborted) return;
       const results = await Promise.allSettled(
         remaining.map((l) => {
           const [service, data] = buildLightCall(l.id, l);
-          return haRequest(`/api/services/${service}`, data, 6000);
+          return haRequest(`/api/services/${service}`, data, 8000);
         })
       );
       if (ac.signal.aborted) return;

@@ -110,3 +110,27 @@ test("scheduleNodePowerAction runs suspend after delay and deduplicates concurre
 
   _resetPowerScheduleForTests();
 });
+
+test("scheduleNodePowerAction awaits beforeSuspend hook before running suspend command", async () => {
+  _resetPowerScheduleForTests();
+  const order: string[] = [];
+
+  scheduleNodePowerAction("suspend", {
+    platform: "linux",
+    delayMs: 10,
+    nowMs: 5000,
+    beforeSuspend: async () => {
+      order.push("hook-start");
+      await new Promise((r) => setTimeout(r, 25));
+      order.push("hook-end");
+    },
+    run: async (file) => {
+      order.push(`run:${file}`);
+      return { stdout: "", stderr: "" };
+    },
+  });
+
+  await new Promise((r) => setTimeout(r, 70));
+  assert.deepEqual(order, ["hook-start", "hook-end", "run:systemctl"]);
+  _resetPowerScheduleForTests();
+});

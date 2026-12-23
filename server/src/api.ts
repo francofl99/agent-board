@@ -40,6 +40,7 @@ import {
   getHomeState,
   HomeActionError,
   isHomeConfigured,
+  prepareHomeForSuspend,
   reloadHomeIntegration,
   startHomePowerWatcher,
   stopHomePowerWatcher,
@@ -600,7 +601,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       json(res, check.status, { error: check.error ?? "No se puede suspender este servidor" });
       return;
     }
-    const scheduled = scheduleNodePowerAction(action);
+    const scheduled = scheduleNodePowerAction(action, {
+      beforeSuspend: isHomeConfigured() ? prepareHomeForSuspend : undefined,
+    });
     json(res, 202, {
       ok: true,
       action,
