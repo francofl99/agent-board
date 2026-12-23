@@ -96,6 +96,7 @@ export interface RemoteNodeInfo {
   nodeMode: boolean;
   tailscaleDnsName: string;
   timeWindowDays: number;
+  home?: boolean;
 }
 
 export interface RemoteRawTimeEntry {
@@ -1065,4 +1066,70 @@ export async function proxyRemoteCopyRawCredential(
     { method: "POST", body: "{}" },
     8000
   );
+}
+
+export interface RemoteHomeProxyResult {
+  status: number;
+  contentType: string;
+  raw: string;
+}
+
+const homeRemoteCache = new Map<string, { supported: boolean; checkedAt: number }>();
+const HOME_REMOTE_TTL_MS = 60_000;
+
+export async function selectHomeRemote(
+  remotes: RemoteHostConfig[]
+): Promise<RemoteHostConfig | null> {
+  const enabled = remotes.filter((r) => r.enabled && r.url.trim() !== "");
+  if (enabled.length === 0) return null;
+  const now = Date.now();
+  for (const r of enabled) {
+    const cached = homeRemoteCache.get(r.id);
+    if (cached && now - cached.checkedAt < HOME_REMOTE_TTL_MS) {
+      if (cached.supported) return r;
+      continue;
+    }
+    try {
+      const info = await remoteFetchJson<RemoteNodeInfo>(
+        r.url,
+        r.token,
+        "/api/node/info",
+        { method: "GET" },
+        3500
+      );
+      const supported = Boolean(info.home);
+      homeRemoteCache.set(r.id, { supported, checkedAt: now });
+      if (supported) return r;
+    } catch {
+      homeRemoteCache.set(r.id, { supported: false, checkedAt: now });
+    }
+  }
+  return null;
+}
+
+export async function proxyRemoteHome(
+  remote: RemoteHostConfig,
+  pathname: string,
+  method: string,
+  body?: unknown,
+  timeoutMs = 15_000
+): Promise<RemoteHomeProxyResult> {
+  const url = `${remote.url.replace(/\/+$/, "")}${pathname}`;
+  const headers: Record<string, string> = {};
+  const hasBody = body !== undefined && method !== "GET" && method !== "HEAD" && method !== "DELETE";
+  if (hasBody) headers["content-type"] = "application/json";
+  if (remote.token.trim() !== "") headers["authorization"] = `Bearer ${remote.token.trim()}`;
+
+  const res = await fetch(url, {
+    method,
+    headers,
+    body: hasBody ? JSON.stringify(body) : undefined,
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const raw = res.status === 204 ? "" : await res.text().catch(() => "");
+  return {
+    status: res.status,
+    contentType: res.headers.get("content-type") ?? "application/json; charset=utf-8",
+    raw,
+  };
 }

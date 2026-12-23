@@ -32,6 +32,22 @@ import {
 } from "./dispatch.js";
 import { isDismissed, scanFleet } from "./fleet.js";
 import {
+  activateScene,
+  applyLightAction,
+  applyPreset,
+  createPreset,
+  deletePreset,
+  getHomeState,
+  HomeActionError,
+  isHomeConfigured,
+  reloadHomeIntegration,
+  startHomePowerWatcher,
+  stopHomePowerWatcher,
+  turnAllLightsOff,
+  updateHomeSettings,
+  updatePreset,
+} from "./home.js";
+import {
   attachRemoteTmux,
   defaultTarget,
   openLink,
@@ -60,6 +76,7 @@ import {
   maskRemote,
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
+  proxyRemoteHome,
   proxyRemoteInboxApprove,
   proxyRemoteInboxAutopilot,
   proxyRemoteMarkSlackHandled,
@@ -73,6 +90,7 @@ import {
   proxyRemoteThreadRetry,
   RemoteFetchError,
   sanitizeRemoteId,
+  selectHomeRemote,
   testRemoteConnection,
   triggerRemotePowerAction,
   validateRemoteUrl,
@@ -410,8 +428,126 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       nodeMode: NODE_MODE,
       tailscaleDnsName: ts?.dnsName ?? "",
       timeWindowDays: appCfg.timeWindowDays,
+      home: isHomeConfigured(),
     });
     return;
+  }
+
+  // --- Home Assistant lights, scenes, presets & suspend auto-off ---
+  if (p === "/api/home" || p.startsWith("/api/home/")) {
+    const isWrite = req.method !== "GET";
+    if (isWrite && !fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+
+    if (!isHomeConfigured()) {
+      if (!NODE_MODE) {
+        const appCfg = await loadAppConfig();
+        const remote = await selectHomeRemote(appCfg.remotes);
+        if (remote) {
+          const body = isWrite && req.method !== "DELETE" ? await readBody(req) : undefined;
+          try {
+            const proxied = await proxyRemoteHome(remote, p, req.method ?? "GET", body, 20_000);
+            if (proxied.status === 204) {
+              res.writeHead(204).end();
+            } else {
+              res.writeHead(proxied.status, {
+                "content-type": proxied.contentType,
+                "cache-control": "no-store",
+              });
+              res.end(proxied.raw);
+            }
+            return;
+          } catch (e) {
+            json(res, 502, { error: `No se pudo contactar a ${remote.name}: ${(e as Error).message}` });
+            return;
+          }
+        }
+      }
+      json(res, 503, { error: "No lights configured" });
+      return;
+    }
+
+    const sendHomeErr = (e: unknown): void => {
+      if (e instanceof HomeActionError) {
+        json(res, e.status, {
+          error: e.message,
+          ...(e.issue ? { issue: e.issue } : {}),
+        });
+        return;
+      }
+      json(res, 502, { error: e instanceof Error ? e.message : String(e) });
+    };
+
+    try {
+      if (p === "/api/home" && req.method === "GET") {
+        json(res, 200, await getHomeState());
+        return;
+      }
+      if (p === "/api/home/off" && req.method === "POST") {
+        await turnAllLightsOff();
+        res.writeHead(204).end();
+        return;
+      }
+      if (p === "/api/home/settings" && req.method === "PATCH") {
+        const body = await readBody(req);
+        if (typeof body?.sleepLights !== "boolean") {
+          json(res, 400, { error: "sleepLights boolean required" });
+          return;
+        }
+        json(res, 200, await updateHomeSettings({ sleepLights: body.sleepLights }));
+        return;
+      }
+      const lightMatch = p.match(/^\/api\/home\/lights\/(light\.\w+)$/);
+      if (lightMatch && req.method === "POST") {
+        const body = await readBody(req);
+        await applyLightAction(lightMatch[1], body ?? {});
+        res.writeHead(204).end();
+        return;
+      }
+      const sceneMatch = p.match(/^\/api\/home\/scenes\/(scene\.\w+)$/);
+      if (sceneMatch && req.method === "POST") {
+        await activateScene(sceneMatch[1]);
+        res.writeHead(204).end();
+        return;
+      }
+      const reloadMatch = p.match(/^\/api\/home\/integrations\/([\w-]+)\/reload$/);
+      if (reloadMatch && req.method === "POST") {
+        await reloadHomeIntegration(reloadMatch[1]);
+        res.writeHead(204).end();
+        return;
+      }
+      const presetMatch = p.match(/^\/api\/home\/presets(?:\/(p-[0-9a-f]{8}))?$/);
+      if (presetMatch) {
+        const presetId = presetMatch[1];
+        if (!presetId && req.method === "POST") {
+          const body = await readBody(req);
+          json(res, 201, await createPreset(body ?? {}));
+          return;
+        }
+        if (presetId && req.method === "PUT") {
+          const body = await readBody(req);
+          json(res, 200, await updatePreset(presetId, body ?? {}));
+          return;
+        }
+        if (presetId && req.method === "DELETE") {
+          await deletePreset(presetId);
+          res.writeHead(204).end();
+          return;
+        }
+        if (presetId && req.method === "POST") {
+          const preset = await applyPreset(presetId);
+          json(res, 200, { ok: true, preset });
+          return;
+        }
+      }
+      json(res, 404, { error: "home route not found" });
+      return;
+    } catch (e) {
+      sendHomeErr(e);
+      return;
+    }
   }
 
   if (p === "/api/node/metrics" && req.method === "GET") {
@@ -2496,6 +2632,9 @@ server.listen(cfgPort, "127.0.0.1", () => {
   warmTimeCache(cfg, { calendar: !NODE_MODE });
   // Start per-process watchers in both Hub and Node mode; disabled processes stay completely idle.
   void startProcessesWatcher();
+  if (isHomeConfigured()) {
+    startHomePowerWatcher();
+  }
   if (NODE_MODE) {
     startMetricsSampler();
     void (async () => {
@@ -2515,3 +2654,10 @@ server.listen(cfgPort, "127.0.0.1", () => {
     })();
   }
 });
+
+for (const sig of ["SIGINT", "SIGTERM"] as const) {
+  process.on(sig, () => {
+    stopHomePowerWatcher();
+    process.exit(0);
+  });
+}
