@@ -101,11 +101,19 @@ export interface FleetResponse {
   refreshMs: number;
 }
 
+export interface TimelineQuestionItem {
+  header?: string;
+  question: string;
+  options?: string[];
+  answer?: string;
+}
+
 export interface TimelineEvent {
   at: string;
   kind: "prompt" | "assistant" | "tool";
   text: string;
   meta: string;
+  qa?: TimelineQuestionItem[];
 }
 
 export interface OpenOption {
