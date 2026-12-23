@@ -162,6 +162,7 @@ const DOMAIN_NAMES: Record<string, string> = {
 const AUTH_ERR = /re-?auth|auth(?:entication)? failed|token|login|credential|sign invalid|expired|unauthorized/i;
 const REJECT_ERR = /rejected the command|sign invalid|re-?auth|unauthorized|401/i;
 const TIMEOUT_ERR = /failed to send|timed? ?out|timeout|aborted|network|unreachable|connection/i;
+const TRANSIENT_HA_ERR = /failed to send the command to the tuya cloud|signature is invalid|sign invalid|timed? ?out|timeout|connection reset/i;
 
 const LIGHT_ID_RE = /^(?:light\.\w+|ble\.light|hid\.(?:keyboard|mouse))$/;
 const HA_LIGHT_ID_RE = /^light\.\w+$/;
@@ -589,6 +590,69 @@ export async function deletePreset(id: string): Promise<void> {
   await savePresets(list.filter((_, i) => i !== idx));
 }
 
+export async function callHaServiceWithRetry(
+  service: string,
+  data: Record<string, unknown>,
+  timeoutMs = 8000,
+  retries = 1,
+  fetchImpl: typeof fetch = fetch,
+  retryDelayMs = 500
+): Promise<void> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= retries; attempt++) {
+    try {
+      await haRequest(`/api/services/${service}`, data, timeoutMs, fetchImpl);
+      return;
+    } catch (e) {
+      lastErr = e;
+      const msg = e instanceof Error ? e.message : String(e);
+      if (attempt < retries && TRANSIENT_HA_ERR.test(msg)) {
+        await abortableSleep(retryDelayMs * (attempt + 1));
+        continue;
+      }
+      throw e;
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Runs light service calls grouped by HA config entry: different integrations run in parallel,
+ * while lights sharing an integration (e.g. Tuya cloud) run sequentially to avoid concurrent
+ * token-refresh / signature-invalid races in tuya-device-sharing-sdk.
+ */
+async function runLightCallsByIntegration(
+  calls: { lightId: string; service: string; data: Record<string, unknown> }[],
+  timeoutMs = 8000,
+  retries = 1,
+  fetchImpl: typeof fetch = fetch
+): Promise<{ lightId: string; error: unknown }[]> {
+  if (!calls.length) return [];
+  if (!lightIntegrations.size && calls.length > 1) {
+    await fetchHaHome(Math.min(timeoutMs, 4000), fetchImpl).catch(() => {});
+  }
+  const groups = new Map<string, typeof calls>();
+  for (const c of calls) {
+    const key = lightIntegrations.get(c.lightId)?.entryId ?? "__unknown__";
+    const list = groups.get(key) ?? [];
+    list.push(c);
+    groups.set(key, list);
+  }
+  const failures: { lightId: string; error: unknown }[] = [];
+  await Promise.all(
+    [...groups.values()].map(async (group) => {
+      for (const c of group) {
+        try {
+          await callHaServiceWithRetry(c.service, c.data, timeoutMs, retries, fetchImpl);
+        } catch (error) {
+          failures.push({ lightId: c.lightId, error });
+        }
+      }
+    })
+  );
+  return failures;
+}
+
 export async function applyPreset(
   id: string,
   fetchImpl: typeof fetch = fetch
@@ -597,20 +661,19 @@ export async function applyPreset(
   const preset = list.find((p) => p.id === id);
   if (!preset) throw new HomeActionError("Preset no encontrado", 404);
   const haLights = preset.lights.filter((l) => HA_LIGHT_ID_RE.test(l.id));
-  await Promise.all(
-    haLights.map(async (l) => {
-      const [service, data] = buildLightCall(l.id, l);
-      try {
-        await haRequest(`/api/services/${service}`, data, 8000, fetchImpl);
-      } catch (e) {
-        throw new HomeActionError(
-          e instanceof Error ? e.message : String(e),
-          502,
-          describeActionError(e, l.id)
-        );
-      }
-    })
-  );
+  const calls = haLights.map((l) => {
+    const [service, data] = buildLightCall(l.id, l);
+    return { lightId: l.id, service, data };
+  });
+  const failures = await runLightCallsByIntegration(calls, 8000, 1, fetchImpl);
+  if (failures.length > 0) {
+    const first = failures[0];
+    throw new HomeActionError(
+      first.error instanceof Error ? first.error.message : String(first.error),
+      502,
+      describeActionError(first.error, first.lightId)
+    );
+  }
   return preset;
 }
 
@@ -717,7 +780,7 @@ export async function applyLightAction(
   if (!HA_LIGHT_ID_RE.test(lightId)) throw new HomeActionError("Invalid light id", 400);
   const [service, data] = buildLightCall(lightId, body);
   try {
-    await haRequest(`/api/services/${service}`, data, 8000, fetchImpl);
+    await callHaServiceWithRetry(service, data, 8000, 1, fetchImpl);
   } catch (e) {
     throw new HomeActionError(
       e instanceof Error ? e.message : String(e),
@@ -734,7 +797,7 @@ export async function activateScene(
   if (!isHomeConfigured()) throw new HomeActionError("Not configured", 503);
   if (!HA_SCENE_ID_RE.test(sceneId)) throw new HomeActionError("Invalid scene id", 400);
   try {
-    await haRequest("/api/services/scene/turn_on", { entity_id: sceneId }, 8000, fetchImpl);
+    await callHaServiceWithRetry("scene/turn_on", { entity_id: sceneId }, 8000, 1, fetchImpl);
   } catch (e) {
     throw new HomeActionError(
       e instanceof Error ? e.message : String(e),
@@ -749,8 +812,33 @@ export async function turnAllLightsOff(
   fetchImpl: typeof fetch = fetch
 ): Promise<void> {
   if (!isHomeConfigured()) throw new HomeActionError("Not configured", 503);
+  let litIds: string[] | null = null;
   try {
-    await haRequest("/api/services/light/turn_off", { entity_id: "all" }, timeoutMs, fetchImpl);
+    const { lights } = await fetchHaHome(Math.min(timeoutMs, 4000), fetchImpl);
+    litIds = lights.filter((l) => l.on && l.available).map((l) => l.id);
+  } catch {
+    litIds = null;
+  }
+  if (litIds !== null) {
+    if (litIds.length === 0) return;
+    const calls = litIds.map((lightId) => ({
+      lightId,
+      service: "light/turn_off",
+      data: { entity_id: lightId },
+    }));
+    const failures = await runLightCallsByIntegration(calls, timeoutMs, 1, fetchImpl);
+    if (failures.length > 0) {
+      const first = failures[0];
+      throw new HomeActionError(
+        first.error instanceof Error ? first.error.message : String(first.error),
+        502,
+        describeActionError(first.error, first.lightId)
+      );
+    }
+    return;
+  }
+  try {
+    await callHaServiceWithRetry("light/turn_off", { entity_id: "all" }, timeoutMs, 1, fetchImpl);
   } catch (e) {
     throw new HomeActionError(
       e instanceof Error ? e.message : String(e),
@@ -1017,18 +1105,14 @@ async function handleSystemResume(reason: string): Promise<void> {
     const delays = [2000, 3000, 5000, 8000];
     for (let attempt = 0; attempt <= delays.length && remaining.length; attempt++) {
       if (ac.signal.aborted) return;
-      const results = await Promise.allSettled(
-        remaining.map((l) => {
-          const [service, data] = buildLightCall(l.id, l);
-          return haRequest(`/api/services/${service}`, data, 8000);
-        })
-      );
+      const calls = remaining.map((l) => {
+        const [service, data] = buildLightCall(l.id, l);
+        return { lightId: l.id, service, data };
+      });
+      const failures = await runLightCallsByIntegration(calls, 8000, 0);
       if (ac.signal.aborted) return;
-      const next: HomePresetLight[] = [];
-      for (let i = 0; i < results.length; i++) {
-        if (results[i].status === "rejected") next.push(remaining[i]);
-      }
-      remaining = next;
+      const failedIds = new Set(failures.map((f) => f.lightId));
+      remaining = remaining.filter((l) => failedIds.has(l.id));
       if (remaining.length && attempt < delays.length) {
         await abortableSleep(delays[attempt], ac.signal);
       }

@@ -3,6 +3,7 @@ import { afterEach, describe, it } from "node:test";
 import {
   _resetHomeStateForTests,
   buildLightCall,
+  callHaServiceWithRetry,
   parsePrepareForSleepLine,
   sanitizePreset,
   toLight,
@@ -117,5 +118,35 @@ describe("toLight", () => {
     assert.equal(light.hue, 223);
     assert.equal(light.sat, 100);
     assert.equal(light.bri, 100);
+  });
+});
+
+describe("callHaServiceWithRetry", () => {
+  it("retries once on transient Tuya cloud errors and succeeds", async () => {
+    const prevUrl = process.env.HA_URL;
+    const prevTok = process.env.HA_TOKEN;
+    process.env.HA_URL = "http://127.0.0.1:8123";
+    process.env.HA_TOKEN = "test-token";
+    let attempts = 0;
+    try {
+      const mockFetch = (async () => {
+        attempts++;
+        if (attempts === 1) {
+          return new Response(
+            JSON.stringify({ message: "Failed to send the command to the Tuya cloud" }),
+            { status: 500, headers: { "content-type": "application/json" } }
+          );
+        }
+        return new Response("[]", { status: 200, headers: { "content-type": "application/json" } });
+      }) as typeof fetch;
+
+      await callHaServiceWithRetry("light/turn_off", { entity_id: "light.tuya_1" }, 2000, 1, mockFetch, 10);
+      assert.equal(attempts, 2);
+    } finally {
+      if (prevUrl === undefined) delete process.env.HA_URL;
+      else process.env.HA_URL = prevUrl;
+      if (prevTok === undefined) delete process.env.HA_TOKEN;
+      else process.env.HA_TOKEN = prevTok;
+    }
   });
 });
