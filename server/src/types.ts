@@ -30,6 +30,24 @@ export interface PendingQuestion {
   at?: string;
 }
 
+export interface SessionContextMetrics {
+  usedTokens: number;
+  windowTokens: number | null;
+  usedPct: number | null;
+  remainingTokens: number | null;
+  windowSource: "transcript" | "model" | "unknown";
+  lastInputTokens: number;
+  lastCacheReadTokens: number;
+  lastCacheWriteTokens: number;
+  lastOutputTokens: number;
+  lastTurnAt: string;
+  turnCount: number;
+  compactions: number;
+  lastCompactedAt: string;
+  compactedAfterLastTurn: boolean;
+  preCompactTokens?: number;
+}
+
 export interface RawSession {
   id: string;
   provider: Provider;
@@ -52,6 +70,7 @@ export interface RawSession {
   tokensIn: number; // fresh input tokens (cache reads/writes counted apart)
   cacheReadTokens: number;
   cacheWriteTokens: number;
+  context?: SessionContextMetrics;
   startedAt: string; // ISO of the first timestamped event
   recentMessages: { role: string; text: string }[]; // last few text messages, for summarization
   scheduledTask: string; // routine name if this is a scheduled-task run, else ""

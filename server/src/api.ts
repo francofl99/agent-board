@@ -2660,13 +2660,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     }
 
     if (action === "" && req.method === "GET") {
-      const t = await readTranscript(s.filePath, s.provider);
+      const t = await readTranscript(s.filePath, s.provider, s.model);
+      const context = t.context ?? s.context;
       json(res, 200, {
-        session: s,
+        session: context ? { ...s, context } : s,
         timeline: t.events,
         totalEvents: t.totalEvents,
         files: t.files,
         prs: t.prs,
+        ...(context ? { context } : {}),
         openOptions: optionsFor(s.provider, s.id),
         defaultTarget: defaultTarget(s.provider, s.client),
       });

@@ -404,6 +404,7 @@ export interface RemoteDetailWire {
   totalEvents: number;
   files: string[];
   prs: string[];
+  context?: FleetSession["context"];
   openOptions: OpenOption[];
   defaultTarget: string;
 }

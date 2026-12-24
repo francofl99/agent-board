@@ -4,6 +4,7 @@ import readline from "node:readline";
 import os from "node:os";
 import type { Client, PendingQuestion, PendingQuestionItem, PendingQuestionOption, RawSession, SessionStatus } from "./types.js";
 import { deriveAntigravityStatus, primaryWorkspace, readAntigravityState, readGitBranch } from "./antigravity.js";
+import { buildContextMetrics, createContextAccumulator, recordTranscriptContext } from "./pricing.js";
 import { collectPrUrls } from "./timeline.js";
 
 export const PROJECTS_DIR = path.join(os.homedir(), ".claude", "projects");
@@ -214,6 +215,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
   let tokensIn = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
+  const ctxAcc = createContextAccumulator();
   let entrypoint = "";
   let startedAt = "";
   let lastActivityMs = 0;
@@ -233,6 +235,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
       continue;
     }
     const type = o.type;
+    recordTranscriptContext(ctxAcc, "claude", o);
     if (typeof o.entrypoint === "string" && o.entrypoint !== "") entrypoint = o.entrypoint;
     if (typeof o.timestamp === "string" && startedAt === "") startedAt = o.timestamp;
     let questionJustAdded: PendingQuestion | null = null;
@@ -384,6 +387,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
     tokensIn,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
+    context: buildContextMetrics(ctxAcc, model, "claude"),
     startedAt: startedAt || lastActivity,
     recentMessages: recent,
     scheduledTask,
@@ -432,6 +436,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
   let tokensIn = 0;
   let cacheRead = 0;
   let cacheWrite = 0;
+  const ctxAcc = createContextAccumulator();
   let originator = "";
   let threadSource = "";
   let startedAt = "";
@@ -457,6 +462,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
       continue;
     }
     const p = o.payload ?? {};
+    recordTranscriptContext(ctxAcc, "codex", o);
     if (typeof p.model === "string") model = p.model;
     if (typeof o.timestamp === "string" && startedAt === "") startedAt = o.timestamp;
     const tu = p.info?.total_token_usage ?? p.total_token_usage;
@@ -569,6 +575,7 @@ export async function parseCodexSession(filePath: string): Promise<RawSession | 
     tokensIn,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: cacheWrite,
+    context: buildContextMetrics(ctxAcc, model, "codex"),
     startedAt: startedAt || lastActivity,
     recentMessages: recent,
     scheduledTask: threadSource === "automation" ? "codex-automation" : "",
@@ -631,6 +638,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
   let tokensOut = 0;
   let tokensIn = 0;
   let cacheRead = 0;
+  const ctxAcc = createContextAccumulator();
   let startedAt = "";
   let lastActivityMs = 0;
   const prs = new Set<string>();
@@ -651,6 +659,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
     }
     if (typeof o.created_at === "string" && startedAt === "") startedAt = o.created_at;
     const type = o.type;
+    recordTranscriptContext(ctxAcc, "antigravity", o);
 
     if (type === "USER_INPUT") {
       touchActivity(o.created_at);
@@ -673,6 +682,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
       }
     } else if (type === "PLANNER_RESPONSE") {
       touchActivity(o.created_at);
+      if (model === "" && typeof o.model === "string" && o.model.trim() !== "") model = o.model.trim();
       tokensIn += Number(o.input_tokens ?? 0) || 0;
       cacheRead += Number(o.cache_read_tokens ?? 0) || 0;
       tokensOut += Number(o.output_tokens ?? 0) || 0;
@@ -745,6 +755,7 @@ export async function parseAntigravitySession(filePath: string): Promise<RawSess
     tokensIn,
     cacheReadTokens: cacheRead,
     cacheWriteTokens: 0,
+    context: buildContextMetrics(ctxAcc, model, "antigravity"),
     startedAt: startedAt || lastActivity,
     recentMessages: recent,
     scheduledTask,

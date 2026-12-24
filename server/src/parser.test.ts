@@ -5,6 +5,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { isDismissed } from "./fleet.js";
 import { parseAntigravitySession, parseCodexSession, parseSession } from "./parser.js";
+import { readTranscript } from "./timeline.js";
 
 async function withTempFile(name: string, lines: unknown[], fn: (filePath: string) => Promise<void>): Promise<void> {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-parser-test-"));
@@ -390,4 +391,173 @@ test("parseSession clears pendingQuestion once AskUserQuestion gets a tool_resul
       assert.equal(s.pendingQuestion, null);
     }
   );
+});
+
+test("parseSession extracts current context metrics, deduplicates streamed turns, ignores synthetic, and tracks compaction", async () => {
+  await withTempFile(
+    "claude-context.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-23T10:00:00.000Z",
+        message: { role: "user", content: "Hola" },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-23T10:00:05.000Z",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          stop_reason: "tool_use",
+          usage: { input_tokens: 100, cache_read_input_tokens: 40000, cache_creation_input_tokens: 9900, output_tokens: 500 },
+          content: [{ type: "text", text: "Leyendo…" }],
+        },
+      },
+      // Streamed duplicate of msg_1 should not double-count turnCount
+      {
+        type: "assistant",
+        timestamp: "2026-12-23T10:00:05.100Z",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-5",
+          stop_reason: "tool_use",
+          usage: { input_tokens: 100, cache_read_input_tokens: 40000, cache_creation_input_tokens: 9900, output_tokens: 500 },
+          content: [{ type: "text", text: "Leyendo…" }],
+        },
+      },
+      // Synthetic assistant error should not overwrite real context usage
+      {
+        type: "assistant",
+        timestamp: "2026-12-23T10:00:08.000Z",
+        message: {
+          id: "msg_err",
+          model: "<synthetic>",
+          usage: { input_tokens: 0, output_tokens: 0 },
+          content: [{ type: "text", text: "Interrupted" }],
+        },
+      },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        timestamp: "2026-12-23T10:05:00.000Z",
+        compactMetadata: { preTokens: 150000 },
+      },
+      {
+        type: "user",
+        isCompactSummary: true,
+        timestamp: "2026-12-23T10:05:00.050Z",
+        message: { role: "user", content: "Summary..." },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s?.context);
+      assert.equal(s.context.usedTokens, 50000);
+      assert.equal(s.context.windowTokens, 200000);
+      assert.equal(s.context.usedPct, 25);
+      assert.equal(s.context.remainingTokens, 150000);
+      assert.equal(s.context.turnCount, 1);
+      assert.equal(s.context.compactions, 1);
+      assert.equal(s.context.lastCompactedAt, "2026-12-23T10:05:00.000Z");
+      assert.equal(s.context.compactedAfterLastTurn, true);
+      assert.equal(s.context.preCompactTokens, 150000);
+
+      const tr = await readTranscript(filePath, "claude", s.model);
+      assert.deepEqual(tr.context, s.context);
+    }
+  );
+});
+
+test("parseCodexSession uses transcript model_context_window and subtracts cached subset from input_tokens", async () => {
+  await withTempFile(
+    "codex-context.jsonl",
+    [
+      {
+        type: "session_meta",
+        timestamp: "2026-12-23T10:00:00.000Z",
+        payload: { id: "codex-ctx", cwd: "/tmp/repo", originator: "codex_cli_rs" },
+      },
+      {
+        type: "event_msg",
+        timestamp: "2026-12-23T10:01:00.000Z",
+        payload: {
+          type: "token_count",
+          model: "gpt-5.3-codex",
+          info: {
+            model_context_window: 258400,
+            total_token_usage: { input_tokens: 180000, cached_input_tokens: 140000, output_tokens: 3200 },
+            last_token_usage: { input_tokens: 64600, cached_input_tokens: 60000, output_tokens: 800 },
+          },
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseCodexSession(filePath);
+      assert.ok(s?.context);
+      assert.equal(s.context.windowTokens, 258400);
+      assert.equal(s.context.windowSource, "transcript");
+      assert.equal(s.context.usedTokens, 64600);
+      assert.equal(s.context.lastInputTokens, 4600);
+      assert.equal(s.context.lastCacheReadTokens, 60000);
+      assert.equal(s.context.lastOutputTokens, 800);
+      assert.equal(s.context.usedPct, 25);
+      assert.equal(s.context.remainingTokens, 193800);
+      assert.equal(s.context.turnCount, 1);
+    }
+  );
+});
+
+test("parseAntigravitySession tracks CHECKPOINT compaction and post-compaction PLANNER_RESPONSE context", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-agy-ctx-"));
+  const filePath = path.join(dir, "brain", "conv-ctx-1", ".system_generated", "logs", "transcript.jsonl");
+  await fs.mkdir(path.dirname(filePath), { recursive: true });
+  const lines = [
+    {
+      type: "USER_INPUT",
+      source: "USER_EXPLICIT",
+      created_at: "2026-12-23T21:00:00Z",
+      content: "<USER_REQUEST>Seguimos</USER_REQUEST><USER_SETTINGS_CHANGE>The user changed setting `Model Selection` from None to Gemini Neon (High).</USER_SETTINGS_CHANGE>",
+    },
+    {
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-23T21:10:00Z",
+      model: "gemini-4-neon-high",
+      input_tokens: 12000,
+      cache_read_tokens: 500000,
+      output_tokens: 900,
+      content: "Avanzando...",
+    },
+    {
+      type: "CHECKPOINT",
+      created_at: "2026-12-23T21:14:22Z",
+      input_tokens: 13277,
+      cache_read_tokens: 507083,
+      output_tokens: 3971,
+      content: "# Resuming from a compaction",
+    },
+    {
+      type: "PLANNER_RESPONSE",
+      created_at: "2026-12-23T21:15:05Z",
+      model: "gemini-4-neon-high",
+      input_tokens: 17573,
+      cache_read_tokens: 0,
+      output_tokens: 258,
+      content: "Listo tras compactar.",
+    },
+  ];
+  await fs.writeFile(filePath, lines.map((l) => JSON.stringify(l)).join("\n") + "\n", "utf8");
+  try {
+    const s = await parseAntigravitySession(filePath);
+    assert.ok(s?.context);
+    assert.equal(s.context.windowTokens, 1000000);
+    assert.equal(s.context.usedTokens, 17573);
+    assert.equal(s.context.usedPct, 1.8);
+    assert.equal(s.context.compactions, 1);
+    assert.equal(s.context.lastCompactedAt, "2026-12-23T21:14:22Z");
+    assert.equal(s.context.compactedAfterLastTurn, false);
+    assert.equal(s.context.preCompactTokens, 520360);
+    assert.equal(s.context.turnCount, 2);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true }).catch(() => {});
+  }
 });
