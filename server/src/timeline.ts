@@ -1,6 +1,7 @@
 import { createReadStream } from "node:fs";
 import readline from "node:readline";
-import type { Provider } from "./types.js";
+import { buildContextMetrics, createContextAccumulator, recordTranscriptContext } from "./pricing.js";
+import type { Provider, SessionContextMetrics } from "./types.js";
 
 export type EventKind = "prompt" | "assistant" | "tool";
 
@@ -24,6 +25,7 @@ export interface Transcript {
   totalEvents: number;
   files: string[]; // files the agent read or wrote, most recent first
   prs: string[];
+  context?: SessionContextMetrics;
 }
 
 const PR_RE = /https?:\/\/github\.com\/([\w.-]+)\/([\w.-]+)\/pull\/(\d+)/g;
@@ -293,13 +295,15 @@ function antigravityToolMeta(args: any, files: string[]): string {
   return first !== "" ? clean(first, 120) : "";
 }
 
-export async function readTranscript(filePath: string, provider: Provider): Promise<Transcript> {
+export async function readTranscript(filePath: string, provider: Provider, modelHint = ""): Promise<Transcript> {
   const events: TimelineEvent[] = [];
   const files: string[] = [];
   const prs = new Set<string>();
   const pendingToolQa = new Map<string, TimelineEvent>();
   let pendingAgyQa: TimelineEvent | null = null;
   let total = 0;
+  let model = modelHint;
+  const ctxAcc = createContextAccumulator();
 
   const rl = readline.createInterface({ input: createReadStream(filePath), crlfDelay: Infinity });
   for await (const line of rl) {
@@ -309,6 +313,14 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
       o = JSON.parse(line);
     } catch {
       continue;
+    }
+    recordTranscriptContext(ctxAcc, provider, o);
+    if (provider === "claude" && o.type === "assistant" && typeof o.message?.model === "string" && o.message.model !== "<synthetic>") {
+      model = o.message.model;
+    } else if (provider === "antigravity" && o.type === "PLANNER_RESPONSE" && model === "" && typeof o.model === "string" && o.model.trim() !== "") {
+      model = o.model.trim();
+    } else if (provider === "codex" && typeof o.payload?.model === "string" && o.payload.model !== "") {
+      model = o.payload.model;
     }
     const at = typeof o.timestamp === "string" ? o.timestamp : typeof o.created_at === "string" ? o.created_at : "";
     const add = (kind: EventKind, text: string, meta: string, qa?: TimelineQuestionItem[]): TimelineEvent | null => {
@@ -439,5 +451,11 @@ export async function readTranscript(filePath: string, provider: Provider): Prom
     }
   }
 
-  return { events, totalEvents: total, files: files.slice(0, 12), prs: [...prs] };
+  return {
+    events,
+    totalEvents: total,
+    files: files.slice(0, 12),
+    prs: [...prs],
+    context: buildContextMetrics(ctxAcc, model, provider),
+  };
 }
