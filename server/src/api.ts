@@ -30,7 +30,7 @@ import {
   type DispatchHostOptions,
   type DispatchProvider,
 } from "./dispatch.js";
-import { isDismissed, scanFleet } from "./fleet.js";
+import { DEFAULT_HISTORY_DAYS, isDismissed, MAX_HISTORY_DAYS, scanFleet } from "./fleet.js";
 import {
   activateScene,
   applyLightAction,
@@ -71,6 +71,7 @@ import {
   fetchAllRemoteAiUsage,
   fetchAllRemoteFleets,
   fetchAllRemoteMetrics,
+  fetchAllRemoteSessionHistory,
   fetchRemoteDetail,
   fetchRemoteDispatchOptions,
   getCachedRemoteStatus,
@@ -218,14 +219,46 @@ const MIME: Record<string, string> = {
 // The Fleet poll and a detail request that follows it would otherwise scan the same
 // transcripts twice within milliseconds.
 let last: { at: number; result: ScanResult } | null = null;
+let lastHistory: { at: number; days: number; result: ScanResult } | null = null;
 let lastRemoteSessions = new Map<string, FleetSession>();
 const SCAN_TTL_MS = 1000;
+const HISTORY_SCAN_TTL_MS = 15_000;
+
+function clearScanCaches(): void {
+  last = null;
+  lastHistory = null;
+}
 
 async function scan(): Promise<ScanResult> {
   if (last !== null && Date.now() - last.at < SCAN_TTL_MS) return last.result;
   const result = await scanFleet(await loadAppConfig());
   last = { at: Date.now(), result };
   return result;
+}
+
+async function scanHistory(days = DEFAULT_HISTORY_DAYS): Promise<ScanResult> {
+  const clampedDays = Math.max(1, Math.min(MAX_HISTORY_DAYS, Math.round(days)));
+  if (
+    lastHistory !== null &&
+    lastHistory.days === clampedDays &&
+    Date.now() - lastHistory.at < HISTORY_SCAN_TTL_MS
+  ) {
+    return lastHistory.result;
+  }
+  const result = await scanFleet(await loadAppConfig(), {
+    windowHours: clampedDays * 24,
+    historicalOutsideLiveWindow: true,
+  });
+  lastHistory = { at: Date.now(), days: clampedDays, result };
+  return result;
+}
+
+async function findLocalSession(id: string): Promise<FleetSession | undefined> {
+  const { sessions } = await scan();
+  const hit = sessions.find((x) => x.id === id);
+  if (hit !== undefined) return hit;
+  const { sessions: historical } = await scanHistory(DEFAULT_HISTORY_DAYS);
+  return historical.find((x) => x.id === id);
 }
 
 function json(res: http.ServerResponse, code: number, body: unknown): void {
@@ -1216,6 +1249,53 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       dispatches,
       ...(remoteFleet.statuses.length > 0 ? { remotes: remoteFleet.statuses } : {}),
       refreshMs: cfg.refreshMs,
+    });
+    return;
+  }
+
+  if (p === "/api/sessions/history" && req.method === "GET") {
+    const cfg = await loadAppConfig();
+    const localOnly = url.searchParams.get("localOnly") === "1" || NODE_MODE;
+    const rawDays = Number(url.searchParams.get("days"));
+    const windowDays =
+      Number.isFinite(rawDays) && rawDays > 0
+        ? Math.max(1, Math.min(MAX_HISTORY_DAYS, Math.round(rawDays)))
+        : DEFAULT_HISTORY_DAYS;
+
+    const [result, remoteHist, hubUserData] = await Promise.all([
+      scanHistory(windowDays),
+      !localOnly && cfg.remotes.length > 0
+        ? fetchAllRemoteSessionHistory(cfg.remotes, windowDays)
+        : Promise.resolve({ sessions: [], statuses: [] }),
+      !localOnly && cfg.remotes.length > 0 ? loadUserData() : Promise.resolve({}),
+    ]);
+
+    const remoteSessions = remoteHist.sessions.map((s) => {
+      const ud = userDataFor(hubUserData, s.id);
+      return {
+        ...s,
+        group: ud.group,
+        notes: ud.notes,
+        dismissed: isDismissed(s.lastActivity, ud.dismissedAt),
+        dismissedAt: ud.dismissedAt,
+      };
+    });
+
+    if (!localOnly) {
+      for (const rs of remoteSessions) {
+        if (!lastRemoteSessions.has(rs.id)) lastRemoteSessions.set(rs.id, rs);
+      }
+    }
+
+    const sessions = [...result.sessions, ...remoteSessions].sort((a, b) =>
+      b.lastActivity.localeCompare(a.lastActivity)
+    );
+
+    json(res, 200, {
+      sessions,
+      scannedAt: result.scannedAt,
+      windowDays,
+      ...(remoteHist.statuses.length > 0 ? { remotes: remoteHist.statuses } : {}),
     });
     return;
   }
@@ -2573,8 +2653,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
     }
 
-    const { sessions } = await scan();
-    const s = sessions.find((x) => x.id === id);
+    const s = await findLocalSession(id);
     if (s === undefined) {
       json(res, 404, { error: "session not found" });
       return;
@@ -2604,7 +2683,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           ? { dismissedAt: body.dismissed ? s.lastActivity : "" }
           : {}),
       });
-      last = null; // the next scan must re-read what the user just wrote
+      clearScanCaches(); // the next scan must re-read what the user just wrote
       json(res, 200, saved);
       return;
     }
@@ -2632,7 +2711,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         if (s.dismissed) {
           await saveUserData(s.id, { dismissedAt: "" }).catch(() => {});
         }
-        last = null;
+        clearScanCaches();
         json(res, 200, { ok: true, ...resumed });
       } catch (e) {
         json(res, 400, { error: (e as Error).message });

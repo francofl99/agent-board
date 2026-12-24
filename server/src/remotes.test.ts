@@ -9,6 +9,7 @@ import {
   fetchRemoteDetail,
   fetchRemoteDispatchOptions,
   fetchRemoteFleet,
+  fetchRemoteSessionHistory,
   fetchRemoteTimeEntries,
   maskRemote,
   proxyRemoteDispatchAction,
@@ -159,6 +160,56 @@ async function startMockNode(token: string) {
           ],
           paths: [{ path: "/home/franco/.gemini/antigravity-cli", found: 1 }],
           scannedAt: "2026-12-18T19:11:00.000Z",
+        })
+      );
+      return;
+    }
+
+    if (u.pathname === "/api/sessions/history") {
+      res.end(
+        JSON.stringify({
+          sessions: [
+            {
+              id: "agy-old-10d",
+              provider: "antigravity",
+              client: "cli",
+              status: "waiting_user",
+              projectSlug: "agent-board",
+              projectPath: "/home/franco/Projects/agent-board",
+              gitBranch: "main",
+              title: "Older remote task",
+              preview: "All done",
+              lastMessage: "All done",
+              lastMessageRole: "assistant",
+              pullRequests: [],
+              running: [],
+              model: "gemini-pro",
+              tokensOut: 80,
+              tokensIn: 300,
+              cacheReadTokens: 0,
+              cacheWriteTokens: 0,
+              startedAt: "2026-12-08T10:00:00.000Z",
+              recentMessages: [{ role: "assistant", text: "All done" }],
+              scheduledTask: "",
+              syncKey: "agy-old-10d",
+              messageCount: 2,
+              lastActivity: "2026-12-08T10:15:00.000Z",
+              sizeBytes: 900,
+              active: false,
+              filePath: "/home/franco/.gemini/antigravity-cli/brain/agy-old-10d/transcript.jsonl",
+              name: "Older remote task",
+              processName: "",
+              pid: null,
+              liveStatus: "ended",
+              costUsd: 0.02,
+              group: "",
+              notes: "",
+              dismissed: false,
+              dismissedAt: "",
+            },
+          ],
+          scannedAt: "2026-12-18T19:11:00.000Z",
+          windowDays: Number(u.searchParams.get("days")) || 30,
         })
       );
       return;
@@ -415,6 +466,15 @@ test("remote federation end-to-end against mock node server", async () => {
     assert.equal(fleet.sessions[0].sshHost, "franco@pop-os");
     assert.equal(fleet.dispatches[0].tmuxSession, "remote:pop-os:ab-agy-agent-board-190000");
     assert.ok(mock.requests.some((r) => r.url === "/api/fleet?localOnly=1"));
+
+    // 2b. Historical sessions fetch namespaces IDs and forwards days + localOnly=1
+    const hist = await fetchRemoteSessionHistory(remote, 30);
+    assert.equal(hist.status.online, true);
+    assert.equal(hist.sessions.length, 1);
+    assert.equal(hist.sessions[0].id, "remote:pop-os:agy-old-10d");
+    assert.equal(hist.sessions[0].hostId, "pop-os");
+    assert.equal(hist.sessions[0].liveStatus, "ended");
+    assert.ok(mock.requests.some((r) => r.url === "/api/sessions/history?days=30&localOnly=1"));
 
     // 3. Detail fetch returns SSH open options
     const detail = await fetchRemoteDetail(remote, "agy-1");
