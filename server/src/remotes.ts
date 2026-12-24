@@ -327,6 +327,77 @@ export async function fetchAllRemoteFleets(remotes: RemoteHostConfig[]): Promise
   };
 }
 
+export async function fetchRemoteSessionHistory(
+  remote: RemoteHostConfig,
+  days: number,
+  timeoutMs = 15_000
+): Promise<{
+  status: RemoteHostStatus;
+  sessions: FleetSession[];
+}> {
+  if (!remote.enabled) {
+    return { status: getCachedRemoteStatus(remote), sessions: [] };
+  }
+  const qs = new URLSearchParams({ days: String(days), localOnly: "1" });
+  try {
+    const data = await remoteFetchJson<RemoteFleetWire>(
+      remote.url,
+      remote.token,
+      `/api/sessions/history?${qs.toString()}`,
+      { method: "GET" },
+      timeoutMs
+    );
+    const sessions = Array.isArray(data.sessions)
+      ? data.sessions.map((s) => decorateRemoteSession(remote, s))
+      : [];
+    const prev = statusCache.get(remote.id);
+    const st: RemoteHostStatus = {
+      id: remote.id,
+      name: remote.name,
+      url: remote.url,
+      sshHost: remote.sshHost,
+      enabled: true,
+      online: true,
+      sessionCount: prev?.sessionCount ?? sessions.length,
+      lastOkAt: new Date().toISOString(),
+    };
+    return { status: st, sessions };
+  } catch (e) {
+    const prev = statusCache.get(remote.id);
+    return {
+      status: {
+        id: remote.id,
+        name: remote.name,
+        url: remote.url,
+        sshHost: remote.sshHost,
+        enabled: true,
+        online: false,
+        sessionCount: prev?.sessionCount ?? 0,
+        error: (e as Error).message,
+        ...(prev?.lastOkAt ? { lastOkAt: prev.lastOkAt } : {}),
+      },
+      sessions: [],
+    };
+  }
+}
+
+export async function fetchAllRemoteSessionHistory(
+  remotes: RemoteHostConfig[],
+  days: number
+): Promise<{
+  sessions: FleetSession[];
+  statuses: RemoteHostStatus[];
+}> {
+  if (remotes.length === 0) {
+    return { sessions: [], statuses: [] };
+  }
+  const chunks = await Promise.all(remotes.map((r) => fetchRemoteSessionHistory(r, days)));
+  return {
+    sessions: chunks.flatMap((c) => c.sessions),
+    statuses: chunks.map((c) => c.status),
+  };
+}
+
 export interface RemoteDetailWire {
   session: FleetSession;
   timeline: { at: string; kind: "prompt" | "assistant" | "tool"; text: string; meta: string }[];

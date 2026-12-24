@@ -105,13 +105,43 @@ async function parseCached(c: Candidate): Promise<RawSession | null> {
   return s;
 }
 
+export const DEFAULT_HISTORY_DAYS = 30;
+export const MAX_HISTORY_DAYS = 90;
+
+export interface ScanFleetOptions {
+  /** Override cfg.fleetWindowHours (e.g. 30 * 24 for historical sessions). */
+  windowHours?: number;
+  /**
+   * When true, sessions whose transcript mtime is older than cfg.fleetWindowHours
+   * (and without a verified live Claude PID) are forced to liveStatus "ended".
+   * This prevents old Antigravity/Codex threads from appearing as live/waiting
+   * just because their host app is running.
+   */
+  historicalOutsideLiveWindow?: boolean;
+}
+
 export interface ScanResult {
   sessions: FleetSession[];
   scannedAt: string;
   paths: { path: string; found: number }[];
 }
 
-export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
+async function mapPool<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let next = 0;
+  const workers = Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (true) {
+      const idx = next++;
+      if (idx >= items.length) return;
+      results[idx] = await fn(items[idx]);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Promise<ScanResult> {
   const [claude, codex, agyScan, live, codexIndex, codexState, agyState, pricing, userData, inboxIndex] =
     await Promise.all([
       claudeCandidates(cfg),
@@ -128,23 +158,31 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
   const antigravity = agyScan.candidates;
 
   const liveByFileId = new Set([...live.values()].map((l) => l.sessionId));
-  const cutoff = Date.now() - cfg.fleetWindowHours * 3600_000;
+  const now = Date.now();
+  const liveWindowCutoff = now - cfg.fleetWindowHours * 3600_000;
+  const effectiveWindowHours =
+    typeof opts.windowHours === "number" && Number.isFinite(opts.windowHours) && opts.windowHours > 0
+      ? opts.windowHours
+      : cfg.fleetWindowHours;
+  const cutoff = now - effectiveWindowHours * 3600_000;
+  const forceEndedOutsideLive =
+    opts.historicalOutsideLiveWindow ?? effectiveWindowHours > cfg.fleetWindowHours;
   const candidates = [...claude, ...codex, ...antigravity].filter(
     (c) => c.mtimeMs >= cutoff || liveByFileId.has(path.basename(c.filePath, ".jsonl"))
   );
 
-  const sessions: FleetSession[] = [];
-  for (const c of candidates) {
+  const parsed = await mapPool(candidates, 8, async (c): Promise<FleetSession | null> => {
     if (c.provider === "antigravity") {
       const summary = agyState.summaries.get(c.slug);
-      if (summary && (summary.nestingDepth > 0 || summary.parentId !== "")) continue;
+      if (summary && (summary.nestingDepth > 0 || summary.parentId !== "")) return null;
     }
     const raw = await parseCached(c);
-    if (raw === null || raw.scheduledTask !== "") continue; // routines are automation noise
+    if (raw === null || raw.scheduledTask !== "") return null; // routines are automation noise
     const proc = live.get(raw.id) ?? null;
     const idx = codexIndex.get(raw.id);
     const ud = userDataFor(userData, raw.id);
     const dismissed = isDismissed(raw.lastActivity, ud.dismissedAt);
+    const outsideLiveWindow = forceEndedOutsideLive && c.mtimeMs < liveWindowCutoff && proc === null;
 
     let title = raw.title;
     let status = raw.status;
@@ -172,11 +210,11 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       projectPath = ws.projectPath;
       projectSlug = ws.projectSlug;
       gitBranch = ws.singleWorkspace ? await readGitBranch(ws.projectPath) : null;
-      alive = antigravityAlive(raw.id, agyState);
+      alive = outsideLiveWindow ? false : antigravityAlive(raw.id, agyState);
       running = alive ? [...raw.running, ...(agyState.runningChildren.get(raw.id) ?? [])] : [];
     } else if (raw.provider === "codex") {
       curatedName = idx?.threadName ?? "";
-      alive = codexAlive(raw, projectPath, codexState);
+      alive = outsideLiveWindow ? false : codexAlive(raw, projectPath, codexState);
       running = alive ? raw.running : [];
     } else {
       alive = proc !== null;
@@ -194,7 +232,7 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
     const name = sessionName({ ...raw, title }, proc, curatedName);
     const inboxProcess = resolveInboxProcess(raw, proc, name, inboxIndex);
 
-    sessions.push({
+    return {
       ...raw,
       title,
       status,
@@ -221,9 +259,10 @@ export async function scanFleet(cfg: AppConfig): Promise<ScanResult> {
       notes: ud.notes,
       dismissed,
       dismissedAt: ud.dismissedAt,
-    });
-  }
+    };
+  });
 
+  const sessions = parsed.filter((s): s is FleetSession => s !== null);
   sessions.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
   return {
     sessions,
@@ -303,7 +342,11 @@ function deriveLiveStatus(
   return "idle";
 }
 
-export async function findSession(cfg: AppConfig, id: string): Promise<FleetSession | null> {
-  const { sessions } = await scanFleet(cfg);
+export async function findSession(
+  cfg: AppConfig,
+  id: string,
+  opts: ScanFleetOptions = {}
+): Promise<FleetSession | null> {
+  const { sessions } = await scanFleet(cfg, opts);
   return sessions.find((s) => s.id === id) ?? null;
 }
