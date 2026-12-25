@@ -10,6 +10,7 @@ import {
   readGitBranch,
   type AntigravityState,
 } from "./antigravity.js";
+import { readAllDispatchHistory, resolveDispatchNames, type DispatchRecord } from "./dispatch.js";
 import { costUsd, loadPricing } from "./pricing.js";
 import { loadUserData, userDataFor } from "./store.js";
 import { antigravityDirs, type AppConfig, type ManagedProcessId } from "./config.js";
@@ -18,7 +19,7 @@ import {
   loadInboxSessionIndex,
   type InboxSessionIndex,
 } from "./mentions.js";
-import type { FleetSession, RawSession } from "./types.js";
+import type { Client, FleetSession, RawSession } from "./types.js";
 
 interface CacheEntry {
   mtimeMs: number;
@@ -118,6 +119,8 @@ export interface ScanFleetOptions {
    * just because their host app is running.
    */
   historicalOutsideLiveWindow?: boolean;
+  /** Optional override for dispatch history records (primarily for tests). */
+  dispatchHistory?: DispatchRecord[];
 }
 
 export interface ScanResult {
@@ -142,19 +145,31 @@ async function mapPool<T, R>(items: T[], concurrency: number, fn: (item: T) => P
 }
 
 export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Promise<ScanResult> {
-  const [claude, codex, agyScan, live, codexIndex, codexState, agyState, pricing, userData, inboxIndex] =
-    await Promise.all([
-      claudeCandidates(cfg),
-      codexCandidates(cfg),
-      antigravityCandidates(cfg),
-      scanLiveClaude(cfg),
-      readCodexIndex(cfg),
-      readCodexState(),
-      readAntigravityState(antigravityDirs(cfg)),
-      loadPricing(),
-      loadUserData(),
-      loadInboxSessionIndex(),
-    ]);
+  const [
+    claude,
+    codex,
+    agyScan,
+    live,
+    codexIndex,
+    codexState,
+    agyState,
+    pricing,
+    userData,
+    inboxIndex,
+    dispatchHistory,
+  ] = await Promise.all([
+    claudeCandidates(cfg),
+    codexCandidates(cfg),
+    antigravityCandidates(cfg),
+    scanLiveClaude(cfg),
+    readCodexIndex(cfg),
+    readCodexState(),
+    readAntigravityState(antigravityDirs(cfg)),
+    loadPricing(),
+    loadUserData(),
+    loadInboxSessionIndex(),
+    opts.dispatchHistory !== undefined ? Promise.resolve(opts.dispatchHistory) : readAllDispatchHistory(),
+  ]);
   const antigravity = agyScan.candidates;
 
   const liveByFileId = new Set([...live.values()].map((l) => l.sessionId));
@@ -210,8 +225,11 @@ export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Pr
       projectPath = ws.projectPath;
       projectSlug = ws.projectSlug;
       gitBranch = ws.singleWorkspace ? await readGitBranch(ws.projectPath) : null;
-      alive = outsideLiveWindow ? false : antigravityAlive(raw.id, agyState);
-      running = alive ? [...raw.running, ...(agyState.runningChildren.get(raw.id) ?? [])] : [];
+      alive = outsideLiveWindow ? false : antigravityAlive(raw.id, client, agyState);
+      if (alive && !agyState.appRunning && status === "working") {
+        status = raw.messageCount > 0 ? "waiting_user" : "idle";
+      }
+      running = alive && agyState.appRunning ? [...raw.running, ...(agyState.runningChildren.get(raw.id) ?? [])] : [];
     } else if (raw.provider === "codex") {
       curatedName = idx?.threadName ?? "";
       alive = outsideLiveWindow ? false : codexAlive(raw, projectPath, codexState);
@@ -263,6 +281,12 @@ export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Pr
   });
 
   const sessions = parsed.filter((s): s is FleetSession => s !== null);
+  const dispatchNames = resolveDispatchNames(sessions, dispatchHistory);
+  for (const s of sessions) {
+    const ud = userDataFor(userData, s.id);
+    const persisted = ud.customName?.trim() || dispatchNames.get(s.id) || "";
+    if (persisted !== "") s.name = persisted;
+  }
   sessions.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
   return {
     sessions,
@@ -314,11 +338,14 @@ function codexAlive(raw: RawSession, projectPath: string | null, state: CodexSta
   return state.appRunning;
 }
 
-function antigravityAlive(id: string, state: AntigravityState): boolean {
-  if (!state.appRunning) return false;
+function antigravityAlive(id: string, client: Client, state: AntigravityState): boolean {
   const summary = state.summaries.get(id);
   if (summary && (summary.killed || summary.archived)) return false;
-  return true;
+  // Antigravity CLI threads on headless/Linux servers don't have a persistent desktop host app;
+  // keep non-dismissed threads within the live window visible (resumable via `agy --resume`)
+  // instead of vanishing whenever the last `agy` process exits and reappearing when another starts.
+  if (client === "cli") return true;
+  return state.appRunning;
 }
 
 export function isDismissed(lastActivity: string, dismissedAt: string): boolean {

@@ -10,6 +10,8 @@ export interface UserData {
   // When you closed the book on a session. Kept as a timestamp, not a boolean, so the
   // flag clears itself: any later activity in the transcript outranks it.
   dismissedAt: string;
+  // Explicit user-given session name persisted across server restarts.
+  customName?: string;
 }
 
 const FILE = path.join(CONFIG_DIR, "user-data.json");

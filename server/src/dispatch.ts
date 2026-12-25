@@ -714,23 +714,108 @@ async function inspectTmuxPane(
   return { state: "running", snippet, interactivePrompt };
 }
 
-export async function readRecentDispatches(tmuxBin: string | null, limit = 12): Promise<DispatchRecord[]> {
-  const [raw, aliveSet] = await Promise.all([
-    fs.readFile(HISTORY_FILE, "utf8").catch(() => ""),
-    activeTmuxSessions(tmuxBin),
-  ]);
+const dispatchHistoryCache = new Map<string, { mtimeMs: number; size: number; records: DispatchRecord[] }>();
+
+export async function readAllDispatchHistory(historyFile = HISTORY_FILE): Promise<DispatchRecord[]> {
+  const st = await fs.stat(historyFile).catch(() => null);
+  if (st === null || !st.isFile()) return [];
+  const hit = dispatchHistoryCache.get(historyFile);
+  if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.records;
+
+  const raw = await fs.readFile(historyFile, "utf8").catch(() => "");
   if (raw === "") return [];
   const records: DispatchRecord[] = [];
   for (const line of raw.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
     try {
-      const rec = JSON.parse(trimmed) as DispatchRecord;
-      records.push(rec);
+      records.push(JSON.parse(trimmed) as DispatchRecord);
     } catch {
       /* ignore corrupt line */
     }
   }
+  dispatchHistoryCache.set(historyFile, { mtimeMs: st.mtimeMs, size: st.size, records });
+  return records;
+}
+
+/**
+ * Resolves custom user-given dispatch names for both live and historical sessions so
+ * session names survive tmux exits and server restarts.
+ * Original launch dispatches (no `sessionId`) take precedence over later resume records
+ * (which may have captured an auto-generated title after a restart).
+ */
+export function resolveDispatchNames(
+  sessions: {
+    id: string;
+    provider: string;
+    projectPath: string | null;
+    startedAt: string;
+  }[],
+  dispatches: DispatchRecord[]
+): Map<string, string> {
+  const out = new Map<string, string>();
+  if (sessions.length === 0 || dispatches.length === 0) return out;
+
+  const namedDispatches = dispatches.filter(
+    (d) => typeof d.name === "string" && d.name.trim() !== ""
+  );
+  if (namedDispatches.length === 0) return out;
+
+  const launchDispatches = namedDispatches.filter((d) => !d.sessionId);
+  const resumeDispatches = namedDispatches.filter((d) => Boolean(d.sessionId));
+  const claimedLaunch = new Set<string>();
+
+  // Pass 1: match original launch dispatches by provider + cwd + start timestamp window.
+  // Process earliest sessions first for deterministic 1-to-1 matching.
+  const ordered = [...sessions].sort((a, b) => a.startedAt.localeCompare(b.startedAt));
+  for (const s of ordered) {
+    const sStart = Date.parse(s.startedAt);
+    if (!Number.isFinite(sStart)) continue;
+
+    let best: { d: DispatchRecord; delta: number } | null = null;
+    for (const d of launchDispatches) {
+      if (claimedLaunch.has(d.id)) continue;
+      if (d.provider !== s.provider) continue;
+      const dStart = Date.parse(d.at);
+      if (!Number.isFinite(dStart)) continue;
+      const diff = sStart - dStart;
+      if (diff < -60_000 || diff > 30 * 60_000) continue;
+
+      const pathMatches =
+        s.projectPath !== null
+          ? s.projectPath === d.cwd || s.projectPath.startsWith(d.cwd + "/")
+          : Math.abs(diff) <= 30_000;
+      if (!pathMatches) continue;
+
+      const delta = Math.abs(diff);
+      if (best === null || delta < best.delta) best = { d, delta };
+    }
+
+    if (best !== null && best.d.name) {
+      claimedLaunch.add(best.d.id);
+      out.set(s.id, best.d.name.trim());
+    }
+  }
+
+  // Pass 2: fallback to explicit sessionId on resume records when no original launch matched.
+  for (const d of resumeDispatches) {
+    const sid = d.sessionId;
+    const nm = d.name?.trim();
+    if (!sid || !nm || out.has(sid)) continue;
+    if (sessions.some((s) => s.id === sid)) {
+      out.set(sid, nm);
+    }
+  }
+
+  return out;
+}
+
+export async function readRecentDispatches(tmuxBin: string | null, limit = 12): Promise<DispatchRecord[]> {
+  const [records, aliveSet] = await Promise.all([
+    readAllDispatchHistory(),
+    activeTmuxSessions(tmuxBin),
+  ]);
+  if (records.length === 0) return [];
   const latest = records.slice(-limit).reverse();
   return Promise.all(
     latest.map(async (rec) => {
@@ -1698,6 +1783,21 @@ export function composePrompt(
   return parts.join("\n\n").trim();
 }
 
+async function launchDetachedTmux(tmuxBin: string, args: string[]): Promise<void> {
+  // On Linux under systemd user services, starting tmux directly puts the tmux server inside
+  // agent-board-node.service's cgroup, so restarting the service kills every running agent session.
+  // Wrapping the launch in a transient user scope detaches tmux into its own cgroup.
+  if (process.platform === "linux") {
+    try {
+      await run("systemd-run", ["--user", "--scope", "--quiet", "--collect", "--", tmuxBin, ...args]);
+      return;
+    } catch {
+      // Fall back to direct tmux invocation (e.g. non-systemd environments / containers).
+    }
+  }
+  await run(tmuxBin, args);
+}
+
 export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput): Promise<DispatchRecord> {
   const options = await listDispatchOptions(cfg);
   if (!options.tmuxAvailable) {
@@ -1842,7 +1942,7 @@ export async function launchDispatch(cfg: AppConfig, input: LaunchDispatchInput)
   await fs.writeFile(scriptFile, scriptLines.join("\n") + "\n", { mode: 0o700 });
 
   // Launch detached tmux session so it works even when the screen is locked or headless.
-  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, shellBin, scriptFile]);
+  await launchDetachedTmux(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", env.cwd, shellBin, scriptFile]);
 
   const record: DispatchRecord = {
     id: dispatchId,
@@ -2007,7 +2107,7 @@ export async function resumeSessionInTmux(
   ];
 
   await fs.writeFile(scriptFile, scriptLines.join("\n") + "\n", { mode: 0o700 });
-  await run(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", cwd, shellBin, scriptFile]);
+  await launchDetachedTmux(tmuxBin, ["new-session", "-d", "-s", tmuxSession, "-c", cwd, shellBin, scriptFile]);
 
   const record: DispatchRecord = {
     id: dispatchId,

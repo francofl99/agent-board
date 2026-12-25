@@ -15,6 +15,7 @@ import {
   proxyRemoteDispatchAction,
   proxyRemoteDispatchLaunch,
   proxyRemoteSessionResume,
+  proxyRemoteSessionUser,
   sanitizeRemoteId,
   testRemoteConnection,
   triggerRemotePowerAction,
@@ -389,6 +390,17 @@ async function startMockNode(token: string) {
       return;
     }
 
+    if (u.pathname === "/api/sessions/agy-1/user" && req.method === "PATCH") {
+      res.end(
+        JSON.stringify({
+          group: body?.group ?? "",
+          notes: body?.notes ?? "",
+          dismissedAt: body?.dismissed ? "2026-12-18T19:10:00.000Z" : "",
+        })
+      );
+      return;
+    }
+
     if (u.pathname === "/api/sessions/agy-1/resume" && req.method === "POST") {
       res.end(
         JSON.stringify({
@@ -517,6 +529,10 @@ test("remote federation end-to-end against mock node server", async () => {
     assert.equal(resumed.dispatch.hostId, "pop-os");
     assert.equal(resumed.dispatch.tmuxSession, "remote:pop-os:ab-agy-agent-board-194500");
     assert.equal(resumed.dispatch.sessionId, "remote:pop-os:agy-1");
+
+    const userSaved = await proxyRemoteSessionUser(remote, "agy-1", { dismissed: true });
+    assert.equal(userSaved.dismissedAt, "2026-12-18T19:10:00.000Z");
+    assert.ok(mock.requests.some((r) => r.method === "PATCH" && r.url === "/api/sessions/agy-1/user"));
 
     // 5b. Remote power action (suspend)
     const suspended = await triggerRemotePowerAction(remote, "suspend");
