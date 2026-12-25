@@ -592,6 +592,23 @@ export async function proxyRemoteDispatchAction(
   };
 }
 
+export async function proxyRemoteSessionUser(
+  remote: RemoteHostConfig,
+  rawSessionId: string,
+  patch: { group?: string; notes?: string; dismissed?: boolean; name?: string }
+): Promise<Record<string, unknown>> {
+  return remoteFetchJson<Record<string, unknown>>(
+    remote.url,
+    remote.token,
+    `/api/sessions/${encodeURIComponent(rawSessionId)}/user`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    },
+    6000
+  );
+}
+
 export async function proxyRemoteSessionResume(
   remote: RemoteHostConfig,
   rawSessionId: string

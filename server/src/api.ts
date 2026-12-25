@@ -86,6 +86,7 @@ import {
   proxyRemoteProcessConfig,
   proxyRemoteProcessRun,
   proxyRemoteSessionResume,
+  proxyRemoteSessionUser,
   proxyRemoteSlackDmAuthor,
   proxyRemoteSlackSend,
   proxyRemoteThreadLog,
@@ -220,9 +221,11 @@ const MIME: Record<string, string> = {
 // transcripts twice within milliseconds.
 let last: { at: number; result: ScanResult } | null = null;
 let lastHistory: { at: number; days: number; result: ScanResult } | null = null;
+let inFlightScan: Promise<ScanResult> | null = null;
+let inFlightHistory: { days: number; promise: Promise<ScanResult> } | null = null;
 let lastRemoteSessions = new Map<string, FleetSession>();
 const SCAN_TTL_MS = 1000;
-const HISTORY_SCAN_TTL_MS = 15_000;
+const HISTORY_SCAN_TTL_MS = 60_000;
 
 function clearScanCaches(): void {
   last = null;
@@ -231,9 +234,18 @@ function clearScanCaches(): void {
 
 async function scan(): Promise<ScanResult> {
   if (last !== null && Date.now() - last.at < SCAN_TTL_MS) return last.result;
-  const result = await scanFleet(await loadAppConfig());
-  last = { at: Date.now(), result };
-  return result;
+  if (inFlightScan !== null) return inFlightScan;
+  const p = (async () => {
+    const result = await scanFleet(await loadAppConfig());
+    last = { at: Date.now(), result };
+    return result;
+  })();
+  inFlightScan = p;
+  try {
+    return await p;
+  } finally {
+    if (inFlightScan === p) inFlightScan = null;
+  }
 }
 
 async function scanHistory(days = DEFAULT_HISTORY_DAYS): Promise<ScanResult> {
@@ -245,12 +257,55 @@ async function scanHistory(days = DEFAULT_HISTORY_DAYS): Promise<ScanResult> {
   ) {
     return lastHistory.result;
   }
-  const result = await scanFleet(await loadAppConfig(), {
-    windowHours: clampedDays * 24,
-    historicalOutsideLiveWindow: true,
-  });
-  lastHistory = { at: Date.now(), days: clampedDays, result };
-  return result;
+  if (inFlightHistory !== null && inFlightHistory.days === clampedDays) {
+    return inFlightHistory.promise;
+  }
+  const p = (async () => {
+    const result = await scanFleet(await loadAppConfig(), {
+      windowHours: clampedDays * 24,
+      historicalOutsideLiveWindow: true,
+    });
+    lastHistory = { at: Date.now(), days: clampedDays, result };
+    return result;
+  })();
+  inFlightHistory = { days: clampedDays, promise: p };
+  try {
+    return await p;
+  } finally {
+    if (inFlightHistory?.promise === p) inFlightHistory = null;
+  }
+}
+
+function mergeRemoteSessionUserData(
+  s: FleetSession,
+  ud: ReturnType<typeof userDataFor>
+): FleetSession {
+  const hubDis = ud.dismissedAt || "";
+  const remDis = s.dismissedAt || "";
+  let mergedDismissedAt = "";
+  if (hubDis && remDis) {
+    const hMs = Date.parse(hubDis);
+    const rMs = Date.parse(remDis);
+    mergedDismissedAt =
+      Number.isFinite(hMs) && Number.isFinite(rMs)
+        ? hMs >= rMs
+          ? hubDis
+          : remDis
+        : hubDis >= remDis
+          ? hubDis
+          : remDis;
+  } else {
+    mergedDismissedAt = hubDis || remDis;
+  }
+  const customName = ud.customName?.trim();
+  return {
+    ...s,
+    ...(customName ? { name: customName } : {}),
+    group: ud.group || s.group,
+    notes: ud.notes || s.notes,
+    dismissed: isDismissed(s.lastActivity, mergedDismissedAt),
+    dismissedAt: mergedDismissedAt,
+  };
 }
 
 async function findLocalSession(id: string): Promise<FleetSession | undefined> {
@@ -1203,7 +1258,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       if (!matched) return s;
       const { tmuxSession, interactivePrompt } = matched;
       const dispatch = dispatchByTmux.get(tmuxSession);
-      const customName = dispatch?.name?.trim();
+      const customName = !dispatch?.sessionId ? dispatch?.name?.trim() : "";
       const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
       const keepAlive =
         !s.dismissed &&
@@ -1218,16 +1273,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       };
     });
 
-    const remoteSessions = remoteFleet.sessions.map((s) => {
-      const ud = userDataFor(hubUserData, s.id);
-      return {
-        ...s,
-        group: ud.group,
-        notes: ud.notes,
-        dismissed: isDismissed(s.lastActivity, ud.dismissedAt),
-        dismissedAt: ud.dismissedAt,
-      };
-    });
+    const remoteSessions = remoteFleet.sessions.map((s) =>
+      mergeRemoteSessionUserData(s, userDataFor(hubUserData, s.id))
+    );
 
     if (!localOnly) {
       lastRemoteSessions = new Map(remoteSessions.map((s) => [s.id, s]));
@@ -1270,16 +1318,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       !localOnly && cfg.remotes.length > 0 ? loadUserData() : Promise.resolve({}),
     ]);
 
-    const remoteSessions = remoteHist.sessions.map((s) => {
-      const ud = userDataFor(hubUserData, s.id);
-      return {
-        ...s,
-        group: ud.group,
-        notes: ud.notes,
-        dismissed: isDismissed(s.lastActivity, ud.dismissedAt),
-        dismissedAt: ud.dismissedAt,
-      };
-    });
+    const remoteSessions = remoteHist.sessions.map((s) =>
+      mergeRemoteSessionUserData(s, userDataFor(hubUserData, s.id))
+    );
 
     if (!localOnly) {
       for (const rs of remoteSessions) {
@@ -2542,13 +2583,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           const cached = lastRemoteSessions.get(id);
           const detail = await fetchRemoteDetail(remote, remoteRef.rawId, cached);
           const ud = userDataFor(hubUserData, id);
-          detail.session = {
-            ...detail.session,
-            group: ud.group,
-            notes: ud.notes,
-            dismissed: isDismissed(detail.session.lastActivity, ud.dismissedAt),
-            dismissedAt: ud.dismissedAt,
-          };
+          detail.session = mergeRemoteSessionUserData(detail.session, ud);
           lastRemoteSessions.set(id, detail.session);
           json(res, 200, detail);
         } catch (e) {
@@ -2567,17 +2602,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           const detail = await fetchRemoteDetail(remote, remoteRef.rawId).catch(() => null);
           lastActivity = detail?.session.lastActivity || new Date().toISOString();
         }
-        const saved = await saveUserData(id, {
+        const remotePatch = {
           ...(typeof body.group === "string" ? { group: body.group } : {}),
           ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
-          ...(typeof body.dismissed === "boolean"
-            ? { dismissedAt: body.dismissed ? lastActivity : "" }
-            : {}),
-        });
+          ...(typeof body.dismissed === "boolean" ? { dismissed: body.dismissed } : {}),
+          ...(typeof body.name === "string" ? { name: body.name.trim() } : {}),
+        };
+        const [saved] = await Promise.all([
+          saveUserData(id, {
+            ...(typeof body.group === "string" ? { group: body.group } : {}),
+            ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+            ...(typeof body.name === "string" ? { customName: body.name.trim() } : {}),
+            ...(typeof body.dismissed === "boolean"
+              ? { dismissedAt: body.dismissed ? lastActivity : "" }
+              : {}),
+          }),
+          // Propagate user-data changes to the owning remote node so mobile/direct clients stay in sync.
+          Object.keys(remotePatch).length > 0
+            ? proxyRemoteSessionUser(remote, remoteRef.rawId, remotePatch).catch(() => null)
+            : Promise.resolve(null),
+        ]);
         const cached = lastRemoteSessions.get(id);
         if (cached) {
           lastRemoteSessions.set(id, {
             ...cached,
+            ...(saved.customName?.trim() ? { name: saved.customName.trim() } : {}),
             group: saved.group,
             notes: saved.notes,
             dismissedAt: saved.dismissedAt,
@@ -2680,6 +2729,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const saved = await saveUserData(id, {
         ...(typeof body.group === "string" ? { group: body.group } : {}),
         ...(typeof body.notes === "string" ? { notes: body.notes } : {}),
+        ...(typeof body.name === "string" ? { customName: body.name.trim() } : {}),
         // Stamped against the session's last activity, so a reply reopens it.
         ...(typeof body.dismissed === "boolean"
           ? { dismissedAt: body.dismissed ? s.lastActivity : "" }
@@ -2744,6 +2794,10 @@ cfgPort = Number(process.env.AGENT_BOARD_PORT) || cfg.port;
 server.listen(cfgPort, "127.0.0.1", () => {
   console.log(`Agent Board${NODE_MODE ? " (node mode)" : ""} → http://127.0.0.1:${cfgPort}`);
   warmTimeCache(cfg, { calendar: !NODE_MODE });
+  // Pre-warm the 30-day historical transcript mtime cache in the background so opening History is fast.
+  setTimeout(() => {
+    void scanHistory(DEFAULT_HISTORY_DAYS).catch(() => {});
+  }, 2500).unref();
   // Start per-process watchers in both Hub and Node mode; disabled processes stay completely idle.
   void startProcessesWatcher();
   if (isHomeConfigured()) {
