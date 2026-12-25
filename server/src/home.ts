@@ -148,7 +148,9 @@ const LIGHT_META_TEMPLATE =
 const COLOR_MODES = ["hs", "xy", "rgb", "rgbw", "rgbww"];
 const DOMAIN_NAMES: Record<string, string> = {
   tuya: "Tuya",
+  tuya_local: "Tuya Local",
   xiaomi_home: "Xiaomi Home",
+  xiaomi_miot: "Xiaomi Miot",
   yeelight: "Yeelight",
   hue: "Philips Hue",
   lifx: "LIFX",
@@ -447,12 +449,19 @@ export async function fetchHaHome(
   const entryById = new Map(entries.map((e) => [e.entry_id, e]));
   const rawLights = states.filter((s) => s.entity_id.startsWith("light."));
   const lightsByEntry = new Map<string, string[]>();
+  const unavailableByEntry = new Map<string, string[]>();
   for (const s of rawLights) {
     const eid = entryOf.get(s.entity_id);
     if (!eid) continue;
+    const label = s.attributes?.friendly_name ?? s.entity_id;
     const list = lightsByEntry.get(eid) ?? [];
-    list.push(s.attributes?.friendly_name ?? s.entity_id);
+    list.push(label);
     lightsByEntry.set(eid, list);
+    if (s.state === "unavailable") {
+      const ulist = unavailableByEntry.get(eid) ?? [];
+      ulist.push(label);
+      unavailableByEntry.set(eid, ulist);
+    }
   }
 
   const issues: HomeIssue[] = [];
@@ -476,6 +485,21 @@ export async function fetchHaHome(
       const issue = describeEntryIssue(entry, names, cfg);
       issues.push(issue);
       issueByEntry.set(eid, issue.kind);
+    } else if (!entry.disabled_by && unavailableByEntry.has(eid)) {
+      const unavail = unavailableByEntry.get(eid)!;
+      issues.push({
+        id: eid,
+        entryId: eid,
+        domain: entry.domain,
+        name: info.name,
+        kind: "retry",
+        tone: "warn",
+        title: `${info.name}: luz no disponible`,
+        detail: `Si ${unavail.length === 1 ? "la luz está encendida" : "las luces están encendidas"} físicamente, probá recargar ${info.name}.`,
+        lights: unavail,
+        url: haIntegrationUrl(cfg, entry.domain),
+      });
+      issueByEntry.set(eid, "retry");
     }
   }
   lightIntegrations = nextIntegrations;
