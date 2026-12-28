@@ -39,10 +39,14 @@ import {
   deletePreset,
   getHomeState,
   HomeActionError,
+  isBleConfigured,
   isHomeConfigured,
   prepareHomeForSuspend,
   reloadHomeIntegration,
+  restartHomeBleHelper,
+  startHomeBleHelper,
   startHomePowerWatcher,
+  stopHomeBleHelper,
   stopHomePowerWatcher,
   turnAllLightsOff,
   updateHomeSettings,
@@ -590,10 +594,15 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         json(res, 200, await updateHomeSettings({ sleepLights: body.sleepLights }));
         return;
       }
-      const lightMatch = p.match(/^\/api\/home\/lights\/(light\.\w+)$/);
+      const lightMatch = p.match(/^\/api\/home\/lights\/(light\.\w+|ble\.light)$/);
       if (lightMatch && req.method === "POST") {
         const body = await readBody(req);
         await applyLightAction(lightMatch[1], body ?? {});
+        res.writeHead(204).end();
+        return;
+      }
+      if (p === "/api/home/ble/restart" && req.method === "POST") {
+        await restartHomeBleHelper();
         res.writeHead(204).end();
         return;
       }
@@ -2800,6 +2809,9 @@ server.listen(cfgPort, "127.0.0.1", () => {
   }, 2500).unref();
   // Start per-process watchers in both Hub and Node mode; disabled processes stay completely idle.
   void startProcessesWatcher();
+  if (isBleConfigured()) {
+    startHomeBleHelper();
+  }
   if (isHomeConfigured()) {
     startHomePowerWatcher();
   }
@@ -2825,6 +2837,7 @@ server.listen(cfgPort, "127.0.0.1", () => {
 
 for (const sig of ["SIGINT", "SIGTERM"] as const) {
   process.on(sig, () => {
+    stopHomeBleHelper();
     stopHomePowerWatcher();
     process.exit(0);
   });
