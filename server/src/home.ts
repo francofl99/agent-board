@@ -1,9 +1,11 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
-import { promises as fs } from "node:fs";
+import { existsSync, promises as fs } from "node:fs";
+import { connect } from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { CONFIG_DIR } from "./config.js";
 
 export interface HomeLight {
@@ -186,6 +188,39 @@ const HID_SPEED_MAX: Record<string, number> = {
 const PRESETS_FILE = () => path.join(CONFIG_DIR, "home-presets.json");
 const SETTINGS_FILE = () => path.join(CONFIG_DIR, "home-settings.json");
 const SLEEP_STATE_FILE = () => path.join(CONFIG_DIR, "home-sleep-state.json");
+const BLE_STATE_FILE = () => path.join(CONFIG_DIR, "home-ble.json");
+const BAR_ID = "ble.light";
+const BLE_HELPER_SCRIPT = fileURLToPath(new URL("../ble/console-ble-linux.py", import.meta.url));
+
+export interface BleConfig {
+  name: string;
+  room: string | null;
+  device: string;
+  port: number;
+}
+
+export interface BleBarState {
+  on: boolean;
+  bri: number;
+  k: number;
+  hue: number | null;
+  sat: number;
+}
+
+const BAR_DEFAULT: BleBarState = { on: false, bri: 100, k: 4000, hue: null, sat: 100 };
+
+export function getBleConfig(): BleConfig | null {
+  const name = (process.env.BLE_LIGHT ?? "").trim();
+  if (!name) return null;
+  const room = (process.env.BLE_ROOM ?? "").trim() || null;
+  const device = (process.env.BLE_DEVICE ?? "VC-BLELIGHT").trim() || "VC-BLELIGHT";
+  const port = Number(process.env.BLE_PORT ?? 4401) || 4401;
+  return { name, room, device, port };
+}
+
+export function isBleConfigured(): boolean {
+  return getBleConfig() !== null;
+}
 
 export function getHaConfig(): HaConfig | null {
   const rawUrl = (process.env.HA_URL ?? "").trim();
@@ -209,7 +244,231 @@ export function getHaConfig(): HaConfig | null {
 }
 
 export function isHomeConfigured(): boolean {
-  return getHaConfig() !== null;
+  return getHaConfig() !== null || getBleConfig() !== null;
+}
+
+// --- Bluetooth LE light bar (Raingel / VC-BLELIGHT via console-ble-linux.py) ---
+
+let cachedBarState: BleBarState | null = null;
+let bleProc: ChildProcess | null = null;
+let bleStopping = false;
+
+async function loadBarState(): Promise<BleBarState> {
+  if (cachedBarState) return cachedBarState;
+  try {
+    const raw = await fs.readFile(BLE_STATE_FILE(), "utf8");
+    const parsed = JSON.parse(raw) as Partial<BleBarState>;
+    cachedBarState = { ...BAR_DEFAULT, ...(parsed && typeof parsed === "object" ? parsed : {}) };
+  } catch (e) {
+    if ((e as NodeJS.ErrnoException).code === "ENOENT") {
+      cachedBarState = { ...BAR_DEFAULT };
+    } else {
+      throw e;
+    }
+  }
+  return cachedBarState;
+}
+
+async function saveBarState(next: BleBarState): Promise<void> {
+  cachedBarState = next;
+  await writeJsonAtomic(BLE_STATE_FILE(), next);
+}
+
+const toHex = (bytes: number[]): string =>
+  bytes.map((v) => v.toString(16).padStart(2, "0")).join("");
+
+export function hsRGB(h: number, s: number): [number, number, number] {
+  const ch = (n: number): number => {
+    const k = (n + h / 60) % 6;
+    return Math.round(255 * (1 - (s / 100) * Math.max(0, Math.min(k, 4 - k, 1))));
+  };
+  return [ch(5), ch(3), ch(1)];
+}
+
+// Tanner Helland's blackbody approximation; the bar only has RGB LEDs.
+export function kelvinRGB(k: number): [number, number, number] {
+  const t = k / 100;
+  const r = t <= 66 ? 255 : 329.698727446 * (t - 60) ** -0.1332047592;
+  const g =
+    t <= 66
+      ? 99.4708025861 * Math.log(t) - 161.1195681661
+      : 288.1221695283 * (t - 60) ** -0.0755148492;
+  const b = t >= 66 ? 255 : t <= 19 ? 0 : 138.5177312231 * Math.log(t - 10) - 305.0447927307;
+  return [
+    clampInt(r, 0, 255) ?? 0,
+    clampInt(g, 0, 255) ?? 0,
+    clampInt(b, 0, 255) ?? 0,
+  ];
+}
+
+// Commands from the Raingel app: 01 00 off, 01 01 on, 03 RRGGBB 000000 colour, 02 XX brightness 1-100.
+export function buildBarCommands(
+  prev: BleBarState,
+  b: LightActionPayload
+): { cmd: string; next: BleBarState } {
+  if (b.on === false) {
+    return { cmd: "0100", next: { ...prev, on: false } };
+  }
+  const hue = clampInt(b.hue, 0, 360);
+  const k = clampInt(b.k, 2700, 6500);
+  const next: BleBarState = {
+    on: true,
+    bri: clampInt(b.bri, 1, 100) ?? prev.bri,
+    k: k ?? prev.k,
+    hue: hue ?? (k == null ? prev.hue : null),
+    sat: clampInt(b.sat, 0, 100) ?? prev.sat,
+  };
+  const rgb = next.hue == null ? kelvinRGB(next.k) : hsRGB(next.hue, next.sat);
+  return {
+    cmd: `0101 03${toHex(rgb)}000000 02${toHex([next.bri])}`,
+    next,
+  };
+}
+
+function bleSend(line: string, timeoutMs = 12_000): Promise<void> {
+  const ble = getBleConfig();
+  if (!ble) return Promise.reject(new Error("BLE not configured"));
+  return new Promise((resolve, reject) => {
+    let out = "";
+    const s = connect({ host: "127.0.0.1", port: ble.port, timeout: timeoutMs }, () => {
+      s.end(`${line}\n`);
+    });
+    s.setEncoding("utf8").on("data", (d: string) => (out += d));
+    s.on("end", () => {
+      if (out.startsWith("ok")) resolve();
+      else reject(new Error(out.trim().replace(/^err\s+/i, "") || "no reply"));
+    });
+    s.on("timeout", () => s.destroy(new Error("timeout")));
+    s.on("error", reject);
+  });
+}
+
+async function barLight(): Promise<HomeLight | null> {
+  const ble = getBleConfig();
+  if (!ble) return null;
+  const [bar, available] = await Promise.all([
+    loadBarState(),
+    bleSend("status", 3000).then(
+      () => true,
+      () => false
+    ),
+  ]);
+  return {
+    id: BAR_ID,
+    name: ble.name,
+    room: ble.room,
+    entryId: null,
+    issue: null,
+    on: bar.on,
+    available,
+    dim: true,
+    temp: true,
+    color: true,
+    bri: bar.bri,
+    k: bar.hue == null ? bar.k : null,
+    minK: 2700,
+    maxK: 6500,
+    hue: bar.hue,
+    sat: bar.hue == null ? null : bar.sat,
+  };
+}
+
+async function barAction(b: LightActionPayload, timeoutMs = 14_000): Promise<void> {
+  const ble = getBleConfig();
+  if (!ble) throw new HomeActionError("Not configured", 503);
+  const prev = await loadBarState();
+  const { cmd, next } = buildBarCommands(prev, b);
+  try {
+    await bleSend(cmd, timeoutMs);
+    await saveBarState(next);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    throw new HomeActionError(`Bluetooth ${msg}`, 502, {
+      id: BAR_ID,
+      entryId: null,
+      domain: "ble",
+      name: ble.name,
+      kind: "ble",
+      tone: "bad",
+      title: `No se pudo controlar ${ble.name}`,
+      detail: `El puente Bluetooth devolvió un error (${msg}). Probá reiniciarlo con «Reiniciar Bluetooth».`,
+      lights: [ble.name],
+      url: null,
+    });
+  }
+}
+
+function spawnBleHelper(): void {
+  const ble = getBleConfig();
+  if (!ble || bleStopping || bleProc) return;
+  if (process.platform !== "linux" || !existsSync(BLE_HELPER_SCRIPT)) return;
+  const child = spawn("python3", [BLE_HELPER_SCRIPT, ble.device, String(ble.port)], {
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  bleProc = child;
+  child.stderr?.setEncoding("utf8").on("data", (d: string) => {
+    const msg = d.trim();
+    if (msg) console.error(`[home-ble] ${msg}`);
+  });
+  child.on("error", (e) => {
+    console.error(`[home-ble] spawn failed: ${e.message}`);
+    if (bleProc === child) bleProc = null;
+  });
+  child.on("exit", (code, sig) => {
+    if (bleProc === child) bleProc = null;
+    if (!bleStopping) {
+      console.error(`[home-ble] helper exited (${sig ?? code}); restarting in 3s`);
+      setTimeout(spawnBleHelper, 3000).unref();
+    }
+  });
+}
+
+export function startHomeBleHelper(): void {
+  if (!isBleConfigured()) return;
+  bleStopping = false;
+  spawnBleHelper();
+}
+
+export function stopHomeBleHelper(): void {
+  bleStopping = true;
+  const proc = bleProc;
+  bleProc = null;
+  if (proc && !proc.killed) {
+    try {
+      proc.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+}
+
+export async function restartHomeBleHelper(): Promise<void> {
+  const ble = getBleConfig();
+  if (!ble) throw new HomeActionError("Not configured", 503);
+  const old = bleProc;
+  bleProc = null;
+  if (old && !old.killed) {
+    try {
+      old.kill("SIGTERM");
+    } catch {
+      // ignore
+    }
+  }
+  const helperUp = () =>
+    bleSend("status", 1500).then(
+      () => true,
+      () => false
+    );
+  for (let i = 0; i < 16 && (await helperUp()); i++) {
+    await abortableSleep(200);
+  }
+  bleStopping = false;
+  spawnBleHelper();
+  for (let i = 0; i < 20; i++) {
+    if (await helperUp()) return;
+    await abortableSleep(250);
+  }
+  throw new HomeActionError("ConsoleBLE no pudo iniciar", 502);
 }
 
 export function clampInt(v: unknown, lo: number, hi: number): number | undefined {
@@ -684,12 +943,16 @@ export async function applyPreset(
   const list = await loadPresets();
   const preset = list.find((p) => p.id === id);
   if (!preset) throw new HomeActionError("Preset no encontrado", 404);
-  const haLights = preset.lights.filter((l) => HA_LIGHT_ID_RE.test(l.id));
+  const haLights = getHaConfig() ? preset.lights.filter((l) => HA_LIGHT_ID_RE.test(l.id)) : [];
+  const barSpec = isBleConfigured() ? preset.lights.find((l) => l.id === BAR_ID) ?? null : null;
   const calls = haLights.map((l) => {
     const [service, data] = buildLightCall(l.id, l);
     return { lightId: l.id, service, data };
   });
-  const failures = await runLightCallsByIntegration(calls, 8000, 1, fetchImpl);
+  const [failures, barRes] = await Promise.all([
+    runLightCallsByIntegration(calls, 8000, 1, fetchImpl),
+    barSpec ? barAction(barSpec).then(() => null, (e) => e) : Promise.resolve(null),
+  ]);
   if (failures.length > 0) {
     const first = failures[0];
     throw new HomeActionError(
@@ -697,6 +960,10 @@ export async function applyPreset(
       502,
       describeActionError(first.error, first.lightId)
     );
+  }
+  if (barRes) {
+    if (barRes instanceof HomeActionError) throw barRes;
+    throw new HomeActionError(barRes instanceof Error ? barRes.message : String(barRes), 502);
   }
   return preset;
 }
@@ -772,13 +1039,16 @@ export async function getHomeState(
     throw new HomeActionError("No lights configured", 503);
   }
   try {
-    const [{ lights, scenes, issues }, presets, settings] = await Promise.all([
-      fetchHaHome(timeoutMs, fetchImpl),
+    const [{ lights, scenes, issues }, bar, presets, settings] = await Promise.all([
+      getHaConfig() ? fetchHaHome(timeoutMs, fetchImpl) : Promise.resolve({ lights: [] as HomeLight[], scenes: [] as HomeScene[], issues: [] as HomeIssue[] }),
+      barLight(),
       loadPresets(),
       loadHomeSettings(),
     ]);
+    const allLights = bar ? [...lights, bar] : lights;
+    allLights.sort((a, b) => (a.room ?? "\uffff").localeCompare(b.room ?? "\uffff") || a.name.localeCompare(b.name));
     return {
-      lights,
+      lights: allLights,
       scenes,
       presets,
       issues,
@@ -801,6 +1071,10 @@ export async function applyLightAction(
   fetchImpl: typeof fetch = fetch
 ): Promise<void> {
   if (!isHomeConfigured()) throw new HomeActionError("Not configured", 503);
+  if (lightId === BAR_ID) {
+    await barAction(body);
+    return;
+  }
   if (!HA_LIGHT_ID_RE.test(lightId)) throw new HomeActionError("Invalid light id", 400);
   const [service, data] = buildLightCall(lightId, body);
   try {
@@ -836,40 +1110,51 @@ export async function turnAllLightsOff(
   fetchImpl: typeof fetch = fetch
 ): Promise<void> {
   if (!isHomeConfigured()) throw new HomeActionError("Not configured", 503);
-  let litIds: string[] | null = null;
-  try {
-    const { lights } = await fetchHaHome(Math.min(timeoutMs, 4000), fetchImpl);
-    litIds = lights.filter((l) => l.on && l.available).map((l) => l.id);
-  } catch {
-    litIds = null;
+  const tasks: Promise<void>[] = [];
+  if (isBleConfigured()) {
+    tasks.push(barAction({ on: false }, Math.min(timeoutMs, 10_000)).catch(() => {}));
   }
-  if (litIds !== null) {
-    if (litIds.length === 0) return;
-    const calls = litIds.map((lightId) => ({
-      lightId,
-      service: "light/turn_off",
-      data: { entity_id: lightId },
-    }));
-    const failures = await runLightCallsByIntegration(calls, timeoutMs, 1, fetchImpl);
-    if (failures.length > 0) {
-      const first = failures[0];
-      throw new HomeActionError(
-        first.error instanceof Error ? first.error.message : String(first.error),
-        502,
-        describeActionError(first.error, first.lightId)
-      );
-    }
-    return;
-  }
-  try {
-    await callHaServiceWithRetry("light/turn_off", { entity_id: "all" }, timeoutMs, 1, fetchImpl);
-  } catch (e) {
-    throw new HomeActionError(
-      e instanceof Error ? e.message : String(e),
-      502,
-      describeActionError(e)
+  if (getHaConfig()) {
+    tasks.push(
+      (async () => {
+        let litIds: string[] | null = null;
+        try {
+          const { lights } = await fetchHaHome(Math.min(timeoutMs, 4000), fetchImpl);
+          litIds = lights.filter((l) => l.on && l.available).map((l) => l.id);
+        } catch {
+          litIds = null;
+        }
+        if (litIds !== null) {
+          if (litIds.length === 0) return;
+          const calls = litIds.map((lightId) => ({
+            lightId,
+            service: "light/turn_off",
+            data: { entity_id: lightId },
+          }));
+          const failures = await runLightCallsByIntegration(calls, timeoutMs, 1, fetchImpl);
+          if (failures.length > 0) {
+            const first = failures[0];
+            throw new HomeActionError(
+              first.error instanceof Error ? first.error.message : String(first.error),
+              502,
+              describeActionError(first.error, first.lightId)
+            );
+          }
+          return;
+        }
+        try {
+          await callHaServiceWithRetry("light/turn_off", { entity_id: "all" }, timeoutMs, 1, fetchImpl);
+        } catch (e) {
+          throw new HomeActionError(
+            e instanceof Error ? e.message : String(e),
+            502,
+            describeActionError(e)
+          );
+        }
+      })()
     );
   }
+  await Promise.all(tasks);
 }
 
 export async function reloadHomeIntegration(
@@ -1021,6 +1306,42 @@ async function waitForNetworkReady(maxWaitMs: number, signal?: AbortSignal): Pro
   }
 }
 
+async function captureLitLightsForSleep(haTimeoutMs: number): Promise<HomePresetLight[]> {
+  const [haRes, barSt] = await Promise.all([
+    getHaConfig()
+      ? fetchHaHome(haTimeoutMs).catch((e: Error) => {
+          console.error(`[home-power] ha snapshot failed: ${e.message}`);
+          return { lights: [] as HomeLight[] };
+        })
+      : Promise.resolve({ lights: [] as HomeLight[] }),
+    isBleConfigured() ? loadBarState().catch(() => null) : Promise.resolve(null),
+  ]);
+  const lit = haRes.lights.filter((l) => l.on && l.available).map(toLightSnapshot);
+  if (barSt?.on) {
+    lit.push(
+      toLightSnapshot({
+        id: BAR_ID,
+        name: "",
+        room: null,
+        entryId: null,
+        issue: null,
+        on: true,
+        available: true,
+        dim: true,
+        temp: true,
+        color: true,
+        bri: barSt.bri,
+        k: barSt.hue == null ? barSt.k : null,
+        minK: 2700,
+        maxK: 6500,
+        hue: barSt.hue,
+        sat: barSt.hue == null ? null : barSt.sat,
+      })
+    );
+  }
+  return lit;
+}
+
 /**
  * Called BEFORE `systemctl suspend` when suspending via `/api/node/power`, while Wi-Fi is still
  * fully connected (NetworkManager tears down Wi-Fi within milliseconds of `PrepareForSleep`).
@@ -1036,11 +1357,7 @@ export async function prepareHomeForSuspend(): Promise<void> {
     if (!cfg.sleepLights) return;
     const existing = await loadSleepSnapshot();
     if (existing) return;
-    const haRes = await fetchHaHome(4000).catch((e: Error) => {
-      console.error(`[home-power] pre-suspend snapshot failed: ${e.message}`);
-      return { lights: [] as HomeLight[] };
-    });
-    const lit = haRes.lights.filter((l) => l.on && l.available).map(toLightSnapshot);
+    const lit = await captureLitLightsForSleep(4000);
     await saveSleepSnapshot({
       reason: "pre-suspend",
       savedAt: new Date().toISOString(),
@@ -1080,11 +1397,7 @@ async function handleSystemSuspend(interruptedRestore: boolean): Promise<void> {
       );
       return;
     }
-    const haRes = await fetchHaHome(2000).catch((e: Error) => {
-      console.error(`[home-power] ha snapshot failed: ${e.message}`);
-      return { lights: [] as HomeLight[] };
-    });
-    const lit = haRes.lights.filter((l) => l.on && l.available).map(toLightSnapshot);
+    const lit = await captureLitLightsForSleep(2000);
     await saveSleepSnapshot({
       reason: "suspend",
       savedAt: new Date().toISOString(),
@@ -1110,7 +1423,7 @@ async function handleSystemResume(reason: string): Promise<void> {
   if (!snap) return;
 
   const toRestore = Array.isArray(snap.lights)
-    ? snap.lights.filter((l) => HA_LIGHT_ID_RE.test(l.id))
+    ? snap.lights.filter((l) => HA_LIGHT_ID_RE.test(l.id) || (l.id === BAR_ID && isBleConfigured()))
     : [];
   if (!toRestore.length) {
     await clearSleepSnapshot();
@@ -1125,17 +1438,35 @@ async function handleSystemResume(reason: string): Promise<void> {
     await waitForNetworkReady(15_000, ac.signal);
     if (ac.signal.aborted) return;
 
+    if (reason === "wake" && isBleConfigured() && toRestore.some((l) => l.id === BAR_ID)) {
+      await restartHomeBleHelper().catch((e: Error) =>
+        console.error(`[home-power] ble restart failed: ${e.message}`)
+      );
+      if (ac.signal.aborted) return;
+    }
+
     let remaining = [...toRestore];
     const delays = [2000, 3000, 5000, 8000];
     for (let attempt = 0; attempt <= delays.length && remaining.length; attempt++) {
       if (ac.signal.aborted) return;
-      const calls = remaining.map((l) => {
+      const haItems = remaining.filter((l) => HA_LIGHT_ID_RE.test(l.id));
+      const barItem = remaining.find((l) => l.id === BAR_ID) ?? null;
+      const calls = haItems.map((l) => {
         const [service, data] = buildLightCall(l.id, l);
         return { lightId: l.id, service, data };
       });
-      const failures = await runLightCallsByIntegration(calls, 8000, 0);
+      const [failures, barFailed] = await Promise.all([
+        runLightCallsByIntegration(calls, 8000, 0),
+        barItem
+          ? barAction(barItem, 10_000).then(
+              () => false,
+              () => true
+            )
+          : Promise.resolve(false),
+      ]);
       if (ac.signal.aborted) return;
       const failedIds = new Set(failures.map((f) => f.lightId));
+      if (barFailed) failedIds.add(BAR_ID);
       remaining = remaining.filter((l) => failedIds.has(l.id));
       if (remaining.length && attempt < delays.length) {
         await abortableSleep(delays[attempt], ac.signal);
@@ -1257,6 +1588,7 @@ export function _resetHomeStateForTests(): void {
   cachedPresets = null;
   cachedSettings = null;
   cachedSleepSnapshot = undefined;
+  cachedBarState = null;
   lightIntegrations = new Map();
   lightEntries = new Map();
 }

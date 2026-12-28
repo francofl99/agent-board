@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import {
   _resetHomeStateForTests,
+  buildBarCommands,
   buildLightCall,
   callHaServiceWithRetry,
   parsePrepareForSleepLine,
@@ -148,5 +149,20 @@ describe("callHaServiceWithRetry", () => {
       if (prevTok === undefined) delete process.env.HA_TOKEN;
       else process.env.HA_TOKEN = prevTok;
     }
+  });
+});
+
+describe("buildBarCommands", () => {
+  it("encodes Raingel off and RGB/brightness commands for VC-BLELIGHT", () => {
+    const prev = { on: false, bri: 100, k: 4000, hue: null, sat: 100 };
+    const off = buildBarCommands({ ...prev, on: true }, { on: false });
+    assert.equal(off.cmd, "0100");
+    assert.equal(off.next.on, false);
+
+    const red = buildBarCommands(prev, { on: true, hue: 0, sat: 100, bri: 50 });
+    assert.equal(red.cmd, "0101 03ff0000000000 0232");
+    assert.equal(red.next.on, true);
+    assert.equal(red.next.bri, 50);
+    assert.equal(red.next.hue, 0);
   });
 });
