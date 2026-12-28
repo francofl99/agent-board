@@ -50,6 +50,10 @@ export function NoteCapture() {
 
   useEffect(() => {
     document.documentElement.classList.add("note-host");
+    const focusInput = () => {
+      requestAnimationFrame(() => input.current?.focus());
+      setTimeout(() => input.current?.focus(), 40);
+    };
     const reset = (clip: string) => {
       const link = clip.trim();
       const known = detect(link) !== null;
@@ -58,11 +62,13 @@ export function NoteCapture() {
       setFromClipboard(known);
       setWhen("next");
       setState("idle");
-      setTimeout(() => input.current?.focus(), 0);
+      focusInput();
     };
     const un = tauri()?.event.listen("note-open", (e: { payload: string }) => reset(e.payload));
+    window.addEventListener("focus", focusInput);
     reset("");
     return () => {
+      window.removeEventListener("focus", focusInput);
       un?.then((f: () => void) => f());
     };
   }, []);

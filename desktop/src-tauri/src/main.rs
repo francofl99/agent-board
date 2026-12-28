@@ -2,7 +2,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use tauri::menu::{Menu, MenuItem};
@@ -32,6 +32,15 @@ const NOTCH_SNAP: (f64, f64) = (220.0, 140.0);
 // doesn't vanish under the bar the moment you head for one of its dropdowns.
 const MENU_LINGER: Duration = Duration::from_millis(1200);
 const NOTE_KEY_RETRY: Duration = Duration::from_secs(5);
+// macOS can emit a spurious resign-key right as a NonactivatingPanel opens.
+const NOTE_FOCUS_GRACE: Duration = Duration::from_millis(250);
+// Wall-clock drift above monotonic elapsed time detects macOS sleep/wake.
+const WAKE_DRIFT: Duration = Duration::from_secs(5);
+const WAKE_SETTLE: Duration = Duration::from_millis(1200);
+
+struct NoteState {
+    opened_at: Option<Instant>,
+}
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -647,11 +656,34 @@ fn note_window(app: &AppHandle) -> Option<WebviewWindow> {
     Some(w)
 }
 
+#[cfg(target_os = "macos")]
+fn is_note_active(w: &WebviewWindow) -> bool {
+    w.is_visible().unwrap_or(false) && ns_window(w).is_some_and(|ns| ns.isKeyWindow())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_note_active(w: &WebviewWindow) -> bool {
+    w.is_visible().unwrap_or(false) && w.is_focused().unwrap_or(false)
+}
+
+fn open_note_on_main(app: &AppHandle) {
+    let handle = app.clone();
+    if let Err(e) = app.run_on_main_thread(move || open_note(&handle)) {
+        eprintln!("could not dispatch note window to main thread: {e}");
+    }
+}
+
 fn open_note(app: &AppHandle) {
-    let Some(w) = note_window(app) else { return };
-    if w.is_visible().unwrap_or(false) {
-        hide_note(&w);
+    let Some(w) = note_window(app) else {
+        eprintln!("could not create or find note window");
         return;
+    };
+    if is_note_active(&w) {
+        hide_note(app, &w);
+        return;
+    }
+    if let Ok(mut st) = app.state::<Mutex<NoteState>>().lock() {
+        st.opened_at = Some(Instant::now());
     }
     #[cfg(target_os = "macos")]
     place_under_mouse(&w);
@@ -664,7 +696,6 @@ fn open_note(app: &AppHandle) {
             let _ = w.set_position(tauri::PhysicalPosition::new(x as i32, y as i32));
         }
     }
-    let _ = w.emit("note-open", clipboard_text());
     #[cfg(target_os = "macos")]
     take_focus(&w);
     #[cfg(not(target_os = "macos"))]
@@ -672,6 +703,7 @@ fn open_note(app: &AppHandle) {
         let _ = w.show();
         let _ = w.set_focus();
     }
+    let _ = w.emit("note-open", clipboard_text());
 }
 
 // Done in AppKit's own coordinates: tauri's cursor position is in physical pixels of the
@@ -694,14 +726,17 @@ fn place_under_mouse(w: &WebviewWindow) {
     ns.setFrameOrigin(NSPoint::new(x, y));
 }
 
-fn hide_note(w: &WebviewWindow) {
+fn hide_note(app: &AppHandle, w: &WebviewWindow) {
+    if let Ok(mut st) = app.state::<Mutex<NoteState>>().lock() {
+        st.opened_at = None;
+    }
     let _ = w.hide();
 }
 
 #[tauri::command]
 fn note_close(app: AppHandle) {
     if let Some(w) = app.get_webview_window(NOTE) {
-        hide_note(&w);
+        hide_note(&app, &w);
     }
 }
 
@@ -797,6 +832,7 @@ fn show_without_focus(win: &WebviewWindow) {
 #[cfg(target_os = "macos")]
 fn take_focus(win: &WebviewWindow) {
     if let Some(ns) = ns_window(win) {
+        ns.orderFrontRegardless();
         ns.makeKeyAndOrderFront(None);
     }
 }
@@ -813,27 +849,69 @@ fn give_focus_back(win: &WebviewWindow) {
     }
 }
 
-// A failed registration used to leave ⌘⇧A dead until the rail was restarted, with the
-// error lost because launchers open the app detached.
+// Registers ⌘⇧A on the main thread during setup, then keeps a watchdog running to
+// retry failures, recover dropped registrations, and re-register after macOS sleep/wake.
 fn register_note_key(app: AppHandle, key: Shortcut) {
     use tauri_plugin_global_shortcut::GlobalShortcutExt;
+    let mut registered = match app.global_shortcut().register(key) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("could not register ⌘⇧A, retrying every {}s: {e}", NOTE_KEY_RETRY.as_secs());
+            false
+        }
+    };
     thread::spawn(move || {
-        let mut failed = false;
+        let mut last_mono = Instant::now();
+        let mut last_wall = SystemTime::now();
+        let mut logged_failure = !registered;
         loop {
-            match app.global_shortcut().register(key) {
-                Ok(()) => {
-                    if failed {
-                        eprintln!("registered ⌘⇧A after retrying, notes can be captured");
-                    }
-                    return;
-                }
-                Err(e) if !failed => {
-                    eprintln!("could not register ⌘⇧A, retrying every {}s: {e}", NOTE_KEY_RETRY.as_secs());
-                    failed = true;
-                }
-                Err(_) => {}
-            }
             thread::sleep(NOTE_KEY_RETRY);
+            let now_mono = Instant::now();
+            let now_wall = SystemTime::now();
+            let mono_elapsed = now_mono.saturating_duration_since(last_mono);
+            let wall_elapsed = now_wall.duration_since(last_wall).unwrap_or(mono_elapsed);
+            last_mono = now_mono;
+            last_wall = now_wall;
+
+            let woke = wall_elapsed > mono_elapsed + WAKE_DRIFT || mono_elapsed > NOTE_KEY_RETRY + WAKE_DRIFT;
+            if woke && registered {
+                thread::sleep(WAKE_SETTLE);
+                let _ = app.global_shortcut().unregister(key);
+                match app.global_shortcut().register(key) {
+                    Ok(()) => {
+                        eprintln!("re-registered ⌘⇧A after system wake");
+                        logged_failure = false;
+                    }
+                    Err(e) => {
+                        eprintln!("could not re-register ⌘⇧A after wake, will retry: {e}");
+                        registered = false;
+                        logged_failure = true;
+                    }
+                }
+                last_mono = Instant::now();
+                last_wall = SystemTime::now();
+                continue;
+            }
+
+            if !registered || !app.global_shortcut().is_registered(key) {
+                match app.global_shortcut().register(key) {
+                    Ok(()) => {
+                        if logged_failure {
+                            eprintln!("registered ⌘⇧A after retrying, notes can be captured");
+                        }
+                        registered = true;
+                        logged_failure = false;
+                    }
+                    Err(e) if !logged_failure => {
+                        eprintln!("could not register ⌘⇧A, retrying every {}s: {e}", NOTE_KEY_RETRY.as_secs());
+                        registered = false;
+                        logged_failure = true;
+                    }
+                    Err(_) => {
+                        registered = false;
+                    }
+                }
+            }
         }
     });
 }
@@ -847,7 +925,7 @@ fn main() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
                     if *shortcut == note_key && event.state() == ShortcutState::Pressed {
-                        open_note(app);
+                        open_note_on_main(app);
                     }
                 })
                 .build(),
@@ -856,7 +934,25 @@ fn main() {
         .on_window_event(|win, event| {
             if let WindowEvent::Focused(false) = event {
                 if win.label() == NOTE {
-                    let _ = win.hide();
+                    let app = win.app_handle();
+                    let recently_opened = app
+                        .state::<Mutex<NoteState>>()
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.opened_at)
+                        .is_some_and(|t| t.elapsed() < NOTE_FOCUS_GRACE);
+                    if recently_opened {
+                        #[cfg(target_os = "macos")]
+                        if let Some(w) = app.get_webview_window(NOTE) {
+                            let _ = app.run_on_main_thread(move || take_focus(&w));
+                        }
+                        return;
+                    }
+                    if let Some(w) = app.get_webview_window(NOTE) {
+                        hide_note(app, &w);
+                    } else {
+                        let _ = win.hide();
+                    }
                     return;
                 }
                 let app = win.app_handle();
@@ -871,6 +967,7 @@ fn main() {
         .setup(move |app| {
             let placement = load_placement(app.handle());
             let notches = read_notches().unwrap_or_default();
+            app.manage(Mutex::new(NoteState { opened_at: None }));
             app.manage(Mutex::new(Rail {
                 expanded: false,
                 pinned: false,
@@ -892,17 +989,22 @@ fn main() {
             register_note_key(app.handle().clone(), note_key);
             note_window(app.handle());
 
+            let note = MenuItem::with_id(app, "note", "Anotar (⌘⇧A)", true, None::<&str>)?;
             let toggle = MenuItem::with_id(app, "toggle", "Mostrar / ocultar riel", true, None::<&str>)?;
             let edge = MenuItem::with_id(app, "edge", "Pasar al otro borde", true, None::<&str>)?;
             let monitor = MenuItem::with_id(app, "monitor", "Pasar al siguiente monitor", true, None::<&str>)?;
             let notch = MenuItem::with_id(app, "notch", "Entrar / salir del notch", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Salir", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &edge, &monitor, &notch, &quit])?;
+            let menu = Menu::with_items(app, &[&note, &toggle, &edge, &monitor, &notch, &quit])?;
             TrayIconBuilder::with_id(TRAY)
                 .title("AB")
                 .menu(&menu)
                 .show_menu_on_left_click(true)
                 .on_menu_event(|app, e| {
+                    if e.id().as_ref() == "note" {
+                        open_note_on_main(app);
+                        return;
+                    }
                     let Some(w) = app.get_webview_window("rail") else { return };
                     match e.id().as_ref() {
                         "toggle" => {
