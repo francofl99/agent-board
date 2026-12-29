@@ -17,6 +17,9 @@ import { CONFIG_DIR, loadAppConfig, resolveMobileToken, rotateMobileToken, saveA
 import {
   answerTmuxPrompt,
   attachTmuxDispatch,
+  browseDirectories,
+  createCustomEnvironment,
+  deleteCustomEnvironment,
   enrichSessionWithTmuxPrompt,
   killTmuxDispatch,
   launchDispatch,
@@ -80,7 +83,10 @@ import {
   fetchRemoteDispatchOptions,
   getCachedRemoteStatus,
   maskRemote,
+  proxyRemoteCreateEnvironment,
+  proxyRemoteDeleteEnvironment,
   proxyRemoteDispatchAction,
+  proxyRemoteDispatchDirs,
   proxyRemoteDispatchLaunch,
   proxyRemoteHome,
   proxyRemoteInboxApprove,
@@ -1688,6 +1694,108 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       recent: mergedRecent,
       hosts: [localHost, ...remoteHosts],
     });
+    return;
+  }
+
+  if (p === "/api/dispatch/dirs" && req.method === "GET") {
+    const dirPath = url.searchParams.get("path") ?? "";
+    const hostId = (url.searchParams.get("hostId") ?? "").trim();
+    const showHidden = url.searchParams.get("showHidden") === "1";
+    try {
+      if (hostId !== "" && hostId !== "local") {
+        const appCfg = await loadAppConfig();
+        const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+        if (!remote) {
+          json(res, 404, { error: `Servidor remoto no encontrado o deshabilitado: ${hostId}` });
+          return;
+        }
+        const data = await proxyRemoteDispatchDirs(remote, dirPath, showHidden);
+        json(res, 200, data);
+        return;
+      }
+      const data = await browseDirectories(dirPath, { showHidden });
+      json(res, 200, data);
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/dispatch/environments" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const hostId = typeof body?.hostId === "string" ? body.hostId.trim() : "";
+    const name = typeof body?.name === "string" ? body.name : "";
+    const cwd = typeof body?.cwd === "string" ? body.cwd : "";
+    const additionalDirs = Array.isArray(body?.additionalDirs)
+      ? body.additionalDirs.filter((d: unknown): d is string => typeof d === "string")
+      : [];
+    const rawProvider = typeof body?.provider === "string" ? body.provider.trim() : "all";
+    const provider =
+      rawProvider === "claude" || rawProvider === "codex" || rawProvider === "antigravity"
+        ? (rawProvider as DispatchProvider)
+        : "all";
+    if (!cwd.trim()) {
+      json(res, 400, { error: "cwd is required" });
+      return;
+    }
+    try {
+      if (hostId !== "" && hostId !== "local") {
+        const appCfg = await loadAppConfig();
+        const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+        if (!remote) {
+          json(res, 404, { error: `Servidor remoto no encontrado o deshabilitado: ${hostId}` });
+          return;
+        }
+        const environment = await proxyRemoteCreateEnvironment(remote, {
+          name,
+          cwd,
+          additionalDirs,
+          provider,
+        });
+        json(res, 201, { ok: true, environment });
+        return;
+      }
+      const environment = await createCustomEnvironment({ name, cwd, additionalDirs, provider });
+      json(res, 201, { ok: true, environment });
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  const dispatchEnvDeleteMatch = p.match(/^\/api\/dispatch\/environments\/([^/]+)$/);
+  if (dispatchEnvDeleteMatch !== null && req.method === "DELETE") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const envId = decodeURIComponent(dispatchEnvDeleteMatch[1]);
+    const hostId = (url.searchParams.get("hostId") ?? "").trim();
+    try {
+      if (hostId !== "" && hostId !== "local") {
+        const appCfg = await loadAppConfig();
+        const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+        if (!remote) {
+          json(res, 404, { error: `Servidor remoto no encontrado o deshabilitado: ${hostId}` });
+          return;
+        }
+        const deleted = await proxyRemoteDeleteEnvironment(remote, envId);
+        json(res, 200, { ok: true, deleted });
+        return;
+      }
+      const deleted = await deleteCustomEnvironment(envId);
+      if (!deleted) {
+        json(res, 404, { error: "Environment personalizado no encontrado" });
+        return;
+      }
+      json(res, 200, { ok: true, deleted: true });
+    } catch (e) {
+      json(res, 400, { error: (e as Error).message });
+    }
     return;
   }
 

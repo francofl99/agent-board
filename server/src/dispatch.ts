@@ -26,7 +26,39 @@ export interface DispatchEnvironment {
     projectId?: string;
     lastUsedAt?: number;
     cliTrusted?: boolean;
+    custom?: boolean;
   };
+}
+
+export interface CustomDispatchEnvironment {
+  id: string;
+  name: string;
+  cwd: string;
+  additionalDirs: string[];
+  provider?: DispatchProvider | "all";
+  createdAt: string;
+}
+
+export interface CreateCustomEnvironmentInput {
+  name?: string;
+  cwd: string;
+  additionalDirs?: string[];
+  provider?: DispatchProvider | "all";
+}
+
+export interface DirectoryEntry {
+  name: string;
+  path: string;
+  isGitRepo: boolean;
+}
+
+export interface DirectoryBrowseResponse {
+  path: string;
+  parent: string | null;
+  home: string;
+  isGitRepo: boolean;
+  roots: { label: string; path: string }[];
+  entries: DirectoryEntry[];
 }
 
 export interface DispatchProviderInfo {
@@ -132,6 +164,224 @@ export interface TailscaleSetupInfo {
 
 const DISPATCH_DIR = path.join(CONFIG_DIR, "dispatches");
 const HISTORY_FILE = path.join(DISPATCH_DIR, "history.jsonl");
+const CUSTOM_ENVS_FILE = path.join(CONFIG_DIR, "dispatch-environments.json");
+const MAX_CUSTOM_EXTRA_DIRS = 12;
+
+export function expandHomeDir(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const home = os.homedir();
+  const expanded =
+    trimmed === "~"
+      ? home
+      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
+        ? path.join(home, trimmed.slice(2))
+        : trimmed;
+  return path.resolve(expanded);
+}
+
+async function isGitDir(dirPath: string): Promise<boolean> {
+  const st = await fs.stat(path.join(dirPath, ".git")).catch(() => null);
+  return st !== null;
+}
+
+export async function loadCustomEnvironments(
+  filePath = CUSTOM_ENVS_FILE
+): Promise<CustomDispatchEnvironment[]> {
+  const raw = await fs.readFile(filePath, "utf8").catch(() => "");
+  if (raw.trim() === "") return [];
+  try {
+    const parsed = JSON.parse(raw);
+    const list: unknown[] = Array.isArray(parsed)
+      ? parsed
+      : Array.isArray(parsed?.environments)
+        ? parsed.environments
+        : [];
+    const checked = await Promise.all(
+      list.map(async (item): Promise<CustomDispatchEnvironment | null> => {
+        if (!item || typeof item !== "object") return null;
+        const r = item as Record<string, unknown>;
+        const id = typeof r.id === "string" ? r.id.trim() : "";
+        const cwd = typeof r.cwd === "string" ? expandHomeDir(r.cwd) : "";
+        if (!id || !cwd || !(await dirExists(cwd))) return null;
+        const name =
+          typeof r.name === "string" && r.name.trim() !== ""
+            ? r.name.trim().slice(0, 80)
+            : path.basename(cwd) || cwd;
+        const rawExtras = Array.isArray(r.additionalDirs)
+          ? r.additionalDirs.filter((d): d is string => typeof d === "string" && d.trim() !== "")
+          : [];
+        const extraSet = new Set<string>();
+        const validExtras: string[] = [];
+        for (const d of rawExtras) {
+          const resolved = expandHomeDir(d);
+          if (!resolved || resolved === cwd || extraSet.has(resolved)) continue;
+          if (await dirExists(resolved)) {
+            extraSet.add(resolved);
+            validExtras.push(resolved);
+          }
+        }
+        const providerRaw = r.provider;
+        const provider: DispatchProvider | "all" =
+          providerRaw === "claude" || providerRaw === "codex" || providerRaw === "antigravity"
+            ? providerRaw
+            : "all";
+        const createdAt =
+          typeof r.createdAt === "string" && r.createdAt.trim() !== ""
+            ? r.createdAt
+            : new Date(0).toISOString();
+        return { id, name, cwd, additionalDirs: validExtras, provider, createdAt };
+      })
+    );
+    return checked.filter((e): e is CustomDispatchEnvironment => e !== null);
+  } catch {
+    return [];
+  }
+}
+
+async function saveCustomEnvironments(
+  items: CustomDispatchEnvironment[],
+  filePath = CUSTOM_ENVS_FILE
+): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify({ environments: items }, null, 2) + "\n", { mode: 0o600 });
+  await fs.rename(tmp, filePath);
+}
+
+export async function createCustomEnvironment(
+  input: CreateCustomEnvironmentInput,
+  filePath = CUSTOM_ENVS_FILE
+): Promise<CustomDispatchEnvironment> {
+  const cwd = expandHomeDir(typeof input.cwd === "string" ? input.cwd : "");
+  if (!cwd) throw new Error("Seleccioná al menos una carpeta principal");
+  if (!(await dirExists(cwd))) {
+    throw new Error(`La carpeta no existe o no es un directorio: ${cwd}`);
+  }
+
+  const rawExtras = Array.isArray(input.additionalDirs) ? input.additionalDirs : [];
+  if (rawExtras.length > MAX_CUSTOM_EXTRA_DIRS) {
+    throw new Error(`Máximo ${MAX_CUSTOM_EXTRA_DIRS} carpetas adicionales`);
+  }
+  const extraSet = new Set<string>();
+  const additionalDirs: string[] = [];
+  for (const raw of rawExtras) {
+    if (typeof raw !== "string" || !raw.trim()) continue;
+    const resolved = expandHomeDir(raw);
+    if (!resolved || resolved === cwd || extraSet.has(resolved)) continue;
+    if (!(await dirExists(resolved))) {
+      throw new Error(`La carpeta adicional no existe: ${resolved}`);
+    }
+    extraSet.add(resolved);
+    additionalDirs.push(resolved);
+  }
+
+  const name =
+    typeof input.name === "string" && input.name.trim() !== ""
+      ? input.name.trim().slice(0, 80)
+      : path.basename(cwd) || cwd;
+  const provider: DispatchProvider | "all" =
+    input.provider === "claude" || input.provider === "codex" || input.provider === "antigravity"
+      ? input.provider
+      : "all";
+
+  const id = `custom-${slugify(name)}-${crypto.randomBytes(3).toString("hex")}`;
+  const created: CustomDispatchEnvironment = {
+    id,
+    name,
+    cwd,
+    additionalDirs,
+    provider,
+    createdAt: new Date().toISOString(),
+  };
+
+  const existing = await loadCustomEnvironments(filePath);
+  await saveCustomEnvironments([created, ...existing], filePath);
+  return created;
+}
+
+export async function deleteCustomEnvironment(
+  id: string,
+  filePath = CUSTOM_ENVS_FILE
+): Promise<boolean> {
+  const cleanId = id.trim();
+  if (!cleanId) return false;
+  const existing = await loadCustomEnvironments(filePath);
+  const next = existing.filter((e) => e.id !== cleanId);
+  if (next.length === existing.length) return false;
+  await saveCustomEnvironments(next, filePath);
+  return true;
+}
+
+export async function browseDirectories(
+  rawDir?: string,
+  opts?: { showHidden?: boolean }
+): Promise<DirectoryBrowseResponse> {
+  const home = os.homedir();
+  const rootCandidates = [
+    { label: "Projects", path: path.join(home, "Projects") },
+    { label: "projects", path: path.join(home, "projects") },
+    { label: "Home", path: home },
+    { label: "Desktop", path: path.join(home, "Desktop") },
+    { label: "Documents", path: path.join(home, "Documents") },
+  ];
+  const seenRoots = new Set<string>();
+  const roots: { label: string; path: string }[] = [];
+  for (const r of rootCandidates) {
+    const resolved = path.resolve(r.path);
+    if (seenRoots.has(resolved)) continue;
+    if (await dirExists(resolved)) {
+      seenRoots.add(resolved);
+      roots.push({ label: r.label, path: resolved });
+    }
+  }
+
+  let target = typeof rawDir === "string" && rawDir.trim() !== "" ? expandHomeDir(rawDir) : "";
+  if (!target) {
+    target = roots[0]?.path ?? home;
+  }
+  if (!(await dirExists(target))) {
+    throw new Error(`La carpeta no existe: ${target}`);
+  }
+
+  const showHidden = opts?.showHidden === true;
+  const rawEntries = await fs.readdir(target, { withFileTypes: true }).catch(() => {
+    throw new Error(`Sin permisos para leer la carpeta: ${target}`);
+  });
+
+  const entries: DirectoryEntry[] = [];
+  const candidates = rawEntries.filter((e) => {
+    if (e.name === ".git" || e.name === "node_modules") return false;
+    if (!showHidden && e.name.startsWith(".")) return false;
+    return e.isDirectory() || e.isSymbolicLink();
+  });
+
+  const checked = await Promise.all(
+    candidates.map(async (e): Promise<DirectoryEntry | null> => {
+      const full = path.join(target, e.name);
+      if (e.isSymbolicLink() && !(await dirExists(full))) return null;
+      return {
+        name: e.name,
+        path: full,
+        isGitRepo: await isGitDir(full),
+      };
+    })
+  );
+  for (const item of checked) {
+    if (item) entries.push(item);
+  }
+  entries.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base" }));
+
+  const parentDir = path.dirname(target);
+  return {
+    path: target,
+    parent: parentDir !== target ? parentDir : null,
+    home,
+    isGitRepo: await isGitDir(target),
+    roots,
+    entries,
+  };
+}
 
 async function isExecutable(filePath: string): Promise<boolean> {
   if (!filePath) return false;
@@ -1513,12 +1763,14 @@ export async function answerTmuxPrompt(
   };
 }
 
-async function discoverProjectWorkspaces(): Promise<{ dir: string; name: string; mtimeMs: number }[]> {
+async function discoverProjectWorkspaces(
+  extraDirs?: Iterable<string>
+): Promise<{ dir: string; name: string; mtimeMs: number }[]> {
   const roots = [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "projects")];
   const found = new Map<string, { dir: string; name: string; mtimeMs: number }>();
 
   async function inspect(dir: string, depth: number): Promise<void> {
-    if (depth > 2) return;
+    if (depth > 3) return;
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
       if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
@@ -1531,27 +1783,65 @@ async function discoverProjectWorkspaces(): Promise<{ dir: string; name: string;
         }
         continue;
       }
-      if (depth < 2) await inspect(full, depth + 1);
+      if (depth < 3) await inspect(full, depth + 1);
     }
   }
 
   for (const r of roots) {
     if (await dirExists(r)) await inspect(r, 1);
   }
+
+  // Also include git repos the user already opened/trusted in CLI tools outside ~/Projects.
+  if (extraDirs) {
+    const home = os.homedir();
+    await Promise.all(
+      [...extraDirs].map(async (rawDir) => {
+        const full = path.resolve(rawDir);
+        if (!full || full === "/" || full === home || found.has(full)) return;
+        if (!(await dirExists(full)) || !(await isGitDir(full))) return;
+        const st = await fs.stat(full).catch(() => null);
+        found.set(full, { dir: full, name: path.basename(full) || full, mtimeMs: st?.mtimeMs ?? 0 });
+      })
+    );
+  }
+
   return [...found.values()].sort((a, b) => b.mtimeMs - a.mtimeMs);
 }
 
 function mergeWorkspaceEnvs(
   provider: DispatchProvider,
   existing: DispatchEnvironment[],
+  customEnvs: CustomDispatchEnvironment[],
   workspaces: { dir: string; name: string; mtimeMs: number }[],
   trusted?: Set<string>
 ): DispatchEnvironment[] {
-  const existingCwds = new Set(existing.map((e) => e.cwd));
   const out = [...existing];
+  const seenIds = new Set(out.map((e) => e.id));
+  const coveredCwds = new Set(out.map((e) => e.cwd));
+
+  for (const c of customEnvs) {
+    if (c.provider && c.provider !== "all" && c.provider !== provider) continue;
+    if (seenIds.has(c.id)) continue;
+    seenIds.add(c.id);
+    coveredCwds.add(c.cwd);
+    const allDirs = [c.cwd, ...c.additionalDirs];
+    out.push({
+      id: c.id,
+      provider,
+      name: c.name,
+      cwd: c.cwd,
+      additionalDirs: c.additionalDirs,
+      meta: {
+        custom: true,
+        lastUsedAt: Date.parse(c.createdAt) || 0,
+        ...(trusted ? { cliTrusted: allDirs.every((dir) => trusted.has(dir)) } : {}),
+      },
+    });
+  }
+
   for (const ws of workspaces) {
-    if (existingCwds.has(ws.dir)) continue;
-    existingCwds.add(ws.dir);
+    if (coveredCwds.has(ws.dir)) continue;
+    coveredCwds.add(ws.dir);
     out.push({
       id: `dir:${ws.dir}`,
       provider,
@@ -1578,7 +1868,7 @@ export async function listDispatchOptions(cfg: AppConfig): Promise<DispatchOptio
     agyEnvsRaw,
     claudeEnvsRaw,
     codexEnvsRaw,
-    workspaces,
+    customEnvs,
     claudeTrusted,
     codexTrusted,
   ] = await Promise.all([
@@ -1607,18 +1897,18 @@ export async function listDispatchOptions(cfg: AppConfig): Promise<DispatchOptio
     loadAntigravityEnvironments(d.antigravityProjectsDir),
     loadClaudeEnvironments(d.claudePresetsFile),
     loadCodexEnvironments(d.codexGlobalStateFile),
-    discoverProjectWorkspaces(),
+    loadCustomEnvironments(),
     readClaudeTrustedDirs(),
     readCodexTrustedDirs(),
   ]);
 
-  // On Linux/CLI-only servers without desktop preset files, expose git repos under ~/Projects
-  // as launchable environments so remote Dispatch works out of the box.
-  const agyEnvs = mergeWorkspaceEnvs("antigravity", agyEnvsRaw, workspaces);
-  const claudeEnvs =
-    claudeEnvsRaw.length > 0 ? claudeEnvsRaw : mergeWorkspaceEnvs("claude", claudeEnvsRaw, workspaces, claudeTrusted);
-  const codexEnvs =
-    codexEnvsRaw.length > 0 ? codexEnvsRaw : mergeWorkspaceEnvs("codex", codexEnvsRaw, workspaces, codexTrusted);
+  const workspaces = await discoverProjectWorkspaces([...claudeTrusted, ...codexTrusted]);
+
+  // Merge native desktop presets + user-created custom environments + auto-discovered git repos
+  // across all providers so newly cloned repos and multi-folder custom environments are always available.
+  const agyEnvs = mergeWorkspaceEnvs("antigravity", agyEnvsRaw, customEnvs, workspaces);
+  const claudeEnvs = mergeWorkspaceEnvs("claude", claudeEnvsRaw, customEnvs, workspaces, claudeTrusted);
+  const codexEnvs = mergeWorkspaceEnvs("codex", codexEnvsRaw, customEnvs, workspaces, codexTrusted);
 
   const recent = await readRecentDispatches(tmuxBin, 10);
 
