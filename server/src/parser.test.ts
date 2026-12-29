@@ -453,9 +453,9 @@ test("parseSession extracts current context metrics, deduplicates streamed turns
       const s = await parseSession(filePath, "repo");
       assert.ok(s?.context);
       assert.equal(s.context.usedTokens, 50000);
-      assert.equal(s.context.windowTokens, 200000);
-      assert.equal(s.context.usedPct, 25);
-      assert.equal(s.context.remainingTokens, 150000);
+      assert.equal(s.context.windowTokens, 1000000);
+      assert.equal(s.context.usedPct, 5);
+      assert.equal(s.context.remainingTokens, 950000);
       assert.equal(s.context.turnCount, 1);
       assert.equal(s.context.compactions, 1);
       assert.equal(s.context.lastCompactedAt, "2026-12-23T10:05:00.000Z");
@@ -464,6 +464,99 @@ test("parseSession extracts current context metrics, deduplicates streamed turns
 
       const tr = await readTranscript(filePath, "claude", s.model);
       assert.deepEqual(tr.context, s.context);
+    }
+  );
+});
+
+test("parseSession uses 1M window for Claude 4.6+/5+ models below 200K and preserves 1M after compaction", async () => {
+  // 1) claude-opus-5-6 at 184K must report 1M (not 92% of 200K)
+  await withTempFile(
+    "claude-opus-5-6-1m.jsonl",
+    [
+      {
+        type: "assistant",
+        timestamp: "2026-12-29T13:02:00.000Z",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-6",
+          usage: { input_tokens: 2, cache_read_input_tokens: 170000, cache_creation_input_tokens: 13400, output_tokens: 876 },
+          content: [{ type: "text", text: "Ok" }],
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s?.context);
+      assert.equal(s.context.windowTokens, 1000000);
+      assert.equal(s.context.usedTokens, 183402);
+      assert.equal(s.context.usedPct, 18.3);
+    }
+  );
+
+  // 2) Older 200K model that crossed 200K before compaction must NOT snap back to 200K after compacting
+  await withTempFile(
+    "claude-4-5-sticky-1m.jsonl",
+    [
+      {
+        type: "assistant",
+        timestamp: "2026-12-29T12:00:00.000Z",
+        message: {
+          id: "msg_1",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 100, cache_read_input_tokens: 240000, cache_creation_input_tokens: 5000, output_tokens: 400 },
+          content: [{ type: "text", text: "Working" }],
+        },
+      },
+      {
+        type: "system",
+        subtype: "compact_boundary",
+        timestamp: "2026-12-29T12:05:00.000Z",
+        compactMetadata: { preTokens: 245100 },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-29T12:10:00.000Z",
+        message: {
+          id: "msg_2",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 50, cache_read_input_tokens: 80000, cache_creation_input_tokens: 2000, output_tokens: 200 },
+          content: [{ type: "text", text: "After compact" }],
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s?.context);
+      assert.equal(s.context.windowTokens, 1000000);
+      assert.equal(s.context.usedTokens, 82050);
+    }
+  );
+
+  // 3) Older 200K model with context-1m beta in api-request reports exact 1M immediately
+  await withTempFile(
+    "claude-4-5-beta-1m.jsonl",
+    [
+      {
+        type: "api-request",
+        querySource: "repl_main_thread",
+        params: { model: "claude-sonnet-4-5-20250929", betas: ["context-1m-2025-08-07"] },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-29T12:00:00.000Z",
+        message: {
+          id: "msg_1",
+          model: "claude-sonnet-4-5-20250929",
+          usage: { input_tokens: 100, cache_read_input_tokens: 50000, cache_creation_input_tokens: 0, output_tokens: 100 },
+          content: [{ type: "text", text: "Hello" }],
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "repo");
+      assert.ok(s?.context);
+      assert.equal(s.context.windowTokens, 1000000);
+      assert.equal(s.context.windowSource, "transcript");
     }
   );
 });
