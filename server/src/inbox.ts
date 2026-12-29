@@ -16,7 +16,7 @@ import {
   type ThreadStatus,
 } from "./mentions.js";
 import { loadNotes, type Note, updateNote } from "./notes.js";
-import { prRefOf } from "./pr-review.js";
+import { linkedPrFromItem, prRefOf, prUrlOf } from "./pr-review.js";
 import {
   fetchRemoteProcessInboxData,
   proxyRemoteInboxDecision,
@@ -97,6 +97,13 @@ export interface PrApproved {
   text: string;
 }
 
+export interface LinkedPr {
+  repo: string;
+  number: number;
+  url: string;
+  approved?: PrApproved;
+}
+
 export interface Decision {
   status: InboxStatus;
   fingerprint: string;
@@ -120,6 +127,7 @@ export interface InboxView extends InboxItem {
   noteText: string;
   canSend: boolean;
   canApprove: boolean;
+  linkedPr?: LinkedPr | null;
   sent: Sent | null;
 }
 
@@ -357,11 +365,26 @@ function sendingOf(item: InboxItem, d: Decision | undefined) {
 function prApprovalOf(item: InboxItem, d: Decision | undefined) {
   const executed =
     item.executed ??
-    (d?.prApproved !== undefined && d.fingerprint === item.fingerprint
+    (item.source === "pr" && d?.prApproved !== undefined && d.fingerprint === item.fingerprint
       ? { at: d.prApproved.at, result: `Aprobado en ${d.prApproved.url}` }
       : null);
+  let linkedPr: LinkedPr | null = null;
+  if (item.source === "slack" && targetOf(item.url) !== null) {
+    const ref = linkedPrFromItem(item);
+    if (ref !== null) {
+      const url = prUrlOf(ref);
+      const approved =
+        d?.prApproved !== undefined &&
+        d.fingerprint === item.fingerprint &&
+        d.prApproved.url.toLowerCase() === url.toLowerCase()
+          ? d.prApproved
+          : undefined;
+      linkedPr = { repo: ref.repo, number: ref.number, url, ...(approved ? { approved } : {}) };
+    }
+  }
   return {
     canApprove: item.source === "pr" && prRefOf(item.url) !== null,
+    linkedPr,
     executed,
   };
 }
@@ -542,6 +565,7 @@ export interface RemoteDecisionWrite {
   fingerprint?: string;
   sent?: Sent;
   prApproved?: PrApproved;
+  keepPending?: boolean;
 }
 
 async function resolveOwnerRemote(hostId: string | undefined): Promise<RemoteHostConfig | null> {
@@ -581,7 +605,7 @@ export async function applyLocalDecision(
     next.sent = req.sent;
   }
   if (req.prApproved !== undefined) {
-    next.status = "done";
+    if (!req.keepPending) next.status = "done";
     next.at = req.prApproved.at || next.at;
     next.prApproved = req.prApproved;
   }
@@ -644,19 +668,28 @@ export async function recordSent(item: InboxView, sent: Sent): Promise<void> {
 }
 
 // Approving a PR directly on GitHub closes it for the current fingerprint; a new commit brings it back.
-export async function recordPrApproved(item: InboxView, prApproved: PrApproved): Promise<void> {
+// When approving a PR linked from a Slack item (`keepPending: true`), we record the approval without
+// closing the Slack item so the user's Slack reply still goes out (or can be retried if Slack fails).
+export async function recordPrApproved(
+  item: InboxView,
+  prApproved: PrApproved,
+  opts: { keepPending?: boolean } = {}
+): Promise<void> {
+  const keepPending = opts.keepPending === true;
   const remote = await resolveOwnerRemote(item.hostId);
   if (remote !== null) {
     await proxyRemoteInboxDecision(remote, item.id, {
-      patch: { status: "done" },
+      ...(keepPending ? {} : { patch: { status: "done" } }),
       fingerprint: item.fingerprint,
       prApproved,
+      ...(keepPending ? { keepPending: true } : {}),
     });
     return;
   }
   await applyLocalDecision(item.id, {
-    patch: { status: "done" },
+    ...(keepPending ? {} : { patch: { status: "done" } }),
     fingerprint: item.fingerprint,
     prApproved,
+    ...(keepPending ? { keepPending: true } : {}),
   });
 }

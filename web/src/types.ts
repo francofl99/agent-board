@@ -167,6 +167,13 @@ export interface InboxAction {
   hash: string;
 }
 
+export interface LinkedPr {
+  repo: string;
+  number: number;
+  url: string;
+  approved?: { at: string; url: string; text: string };
+}
+
 export interface InboxItem {
   id: string;
   label: string;
@@ -197,6 +204,7 @@ export interface InboxItem {
   noteText: string;
   canSend: boolean;
   canApprove: boolean;
+  linkedPr?: LinkedPr | null;
   sent: SentReply | null;
   processId?: ManagedProcessId;
   hostId?: string;

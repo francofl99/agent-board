@@ -108,10 +108,12 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
   const [sending, setSending] = useState<"idle" | "sending" | "error">("idle");
   const [sendError, setSendError] = useState("");
   const [approving, setApproving] = useState<"idle" | "busy" | "done">("idle");
+  const [linkedPrApproved, setLinkedPrApproved] = useState(Boolean(item.linkedPr?.approved));
   const [approveBlock, setApproveBlock] = useState<{
     reasons: string[];
     canForce: boolean;
     author: string;
+    mode?: "pr" | "approve-send";
   } | null>(null);
   const [dmOpen, setDmOpen] = useState(false);
   const [dmText, setDmText] = useState("");
@@ -124,6 +126,7 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
     setSending("idle");
     setSendError("");
     setApproving("idle");
+    setLinkedPrApproved(Boolean(item.linkedPr?.approved));
     setApproveBlock(null);
     setDmOpen(false);
     setDmText("");
@@ -133,9 +136,14 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
     setPosting("idle");
   }, [item.id]);
 
+  useEffect(() => {
+    if (item.linkedPr?.approved) setLinkedPrApproved(true);
+  }, [item.linkedPr?.approved]);
+
   const done = item.status === "done";
   const text = draft ?? (item.approved ? item.approvedText : item.action?.text ?? "");
   const sendable = item.canSend && slackReady && item.sent === null && item.status === "pending";
+  const linkedPr = sendable ? (item.linkedPr ?? null) : null;
   const canApprovePr =
     (item.canApprove || item.mention?.canApprove === true) &&
     item.executed === null &&
@@ -239,8 +247,9 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
   };
 
   const send = async () => {
-    if (!sendable || text.trim() === "" || sending === "sending") return;
+    if (!sendable || text.trim() === "" || sending === "sending" || approving === "busy") return;
     setSending("sending");
+    setSendError("");
     try {
       await onSend(text.trim());
       setSending("idle");
@@ -257,13 +266,90 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
     }
   };
 
+  const approveAndSend = async (force = false) => {
+    if (!sendable || !linkedPr || text.trim() === "" || sending === "sending" || approving === "busy") return;
+    setApproving("busy");
+    setSending("sending");
+    setSendError("");
+    if (force) setApproveBlock(null);
+    let approvedNow = linkedPrApproved || Boolean(linkedPr.approved);
+    try {
+      if (!approvedNow) {
+        await approvePrFromInbox(item.id, "", force, { prUrl: linkedPr.url, keepPending: true });
+        approvedNow = true;
+        setLinkedPrApproved(true);
+        setApproveBlock(null);
+      }
+    } catch (e) {
+      const raw = (e as Error).message.replace(/^\d+ /, "");
+      let reason = raw;
+      let parsed: { error?: string; reasons?: string[]; canForce?: boolean; author?: string } | null = null;
+      try {
+        parsed = JSON.parse(raw) as { error?: string; reasons?: string[]; canForce?: boolean; author?: string };
+        reason = parsed.error ?? raw;
+      } catch {
+        // Not the API's JSON: show as-is.
+      }
+      if (parsed && Array.isArray(parsed.reasons)) {
+        setApproveBlock({
+          reasons: parsed.reasons,
+          canForce: parsed.canForce === true,
+          author: parsed.author || item.who || "",
+          mode: "approve-send",
+        });
+      } else {
+        setApproveBlock(null);
+      }
+      setSendError(reason);
+      setSending("error");
+      setApproving("idle");
+      return;
+    }
+    try {
+      await onSend(text.trim());
+      setSending("idle");
+      setApproving("done");
+    } catch (e) {
+      const raw = (e as Error).message.replace(/^\d+ /, "");
+      let reason = raw;
+      try {
+        reason = (JSON.parse(raw) as { error?: string }).error ?? raw;
+      } catch {
+        // Not the API's JSON: show as-is.
+      }
+      setSendError(`PR aprobado en GitHub, pero falló Slack: ${reason}`);
+      setSending("error");
+      setApproving("idle");
+    }
+  };
+
   return (
     <div className={`ibody${inPanel ? " panel" : ""}`}>
       <div className="iacts">
         {sendable && (
-          <button className="primary" disabled={sending === "sending" || text.trim() === ""} onClick={send}>
-            {sending === "sending" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
+          <button
+            className="primary"
+            disabled={sending === "sending" || approving === "busy" || text.trim() === ""}
+            onClick={send}
+          >
+            {sending === "sending" && approving !== "busy" ? "Enviando…" : `Enviar ${isDm(item.url) ? "DM" : "en el hilo"}`} <kbd>⌘↵</kbd>
           </button>
+        )}
+        {sendable && linkedPr !== null && (
+          <button
+            disabled={sending === "sending" || approving === "busy" || text.trim() === ""}
+            onClick={() => void approveAndSend(false)}
+            title={
+              linkedPrApproved
+                ? `PR #${linkedPr.number} ya aprobado en GitHub · envía la respuesta en Slack`
+                : `Aprueba ${linkedPr.repo.split("/")[1] ?? linkedPr.repo}#${linkedPr.number} en GitHub y envía la respuesta en Slack`
+            }
+          >
+            {approving === "busy" ? "Aprobando y enviando…" : "Aprobar y responder en Slack"}
+          </button>
+        )}
+        {sendable && linkedPr !== null && linkedPrApproved && (
+          <span className="itag ok">PR #{linkedPr.number} aprobado</span>
         )}
         {canApprovePr && (
           <button
@@ -321,9 +407,25 @@ function DetailBody({ item, draft, onDraft, onDecide, slackReady, onSend, inPane
       {sending === "error" && (
         <div className="ierr-box">
           <p className="ierr">
-            {canPost ? "No se postuló" : approving === "idle" && canApprovePr ? "No se aprobó" : "No se envió"}: {sendError}
+            {canPost
+              ? "No se postuló"
+              : approving === "idle" && (canApprovePr || approveBlock?.mode === "approve-send")
+                ? "No se aprobó"
+                : "No se envió"}
+            : {sendError}
           </p>
-          {approveBlock?.canForce && canApprovePr && (
+          {approveBlock?.canForce && approveBlock.mode === "approve-send" && sendable && linkedPr !== null && (
+            <div className="iacts" style={{ marginTop: 6 }}>
+              <button
+                disabled={approving === "busy" || text.trim() === ""}
+                onClick={() => void approveAndSend(true)}
+                title="Aprueba el PR en GitHub ignorando conflictos, CI o draft, y luego envía la respuesta en Slack"
+              >
+                {approving === "busy" ? "Aprobando y enviando…" : "Aprobar forzado y responder en Slack"}
+              </button>
+            </div>
+          )}
+          {approveBlock?.canForce && approveBlock.mode !== "approve-send" && canApprovePr && (
             <div className="iacts" style={{ marginTop: 6 }}>
               <button
                 disabled={approving === "busy"}

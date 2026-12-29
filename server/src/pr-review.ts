@@ -34,6 +34,7 @@ export interface PrGate {
 }
 
 const PR_LINK = /https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/g;
+const PR_LINK_ANY = /(?:https?:\/\/)?github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)/gi;
 const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/(\d+)(?:[/?#].*)?$/i;
 
 export function prRefOf(url: string): PrRef | null {
@@ -50,6 +51,57 @@ export function prLinksIn(text: string, owner: string): PrRef[] {
     out.set(prKeyOf(ref), ref);
   }
   return [...out.values()];
+}
+
+export function extractPrRefs(text: string, owner = ""): PrRef[] {
+  const all = new Map<string, PrRef>();
+  for (const m of text.matchAll(PR_LINK_ANY)) {
+    const num = Number(m[3]);
+    if (!Number.isInteger(num) || num <= 0) continue;
+    const ref = { repo: `${m[1]}/${m[2]}`, number: num };
+    const key = `${m[1].toLowerCase()}/${m[2].toLowerCase()}#${num}`;
+    if (!all.has(key)) all.set(key, ref);
+  }
+  const refs = [...all.values()];
+  const cleanOwner = owner.trim().toLowerCase();
+  if (cleanOwner !== "") {
+    const owned = refs.filter((r) => r.repo.split("/")[0]?.toLowerCase() === cleanOwner);
+    if (owned.length > 0) return owned;
+  }
+  return refs;
+}
+
+export interface LinkedPrCandidateItem {
+  source?: string;
+  url?: string;
+  title?: string;
+  summary?: string;
+  hint?: string;
+  suggestion?: string;
+  noteText?: string;
+}
+
+// Resolves a single GitHub PR referenced inside a non-PR inbox item (e.g. a Slack thread asking
+// for a PR review). When multiple PR links appear, uses a `#<number>` mention in the title to
+// disambiguate; otherwise returns null so we never approve an ambiguous PR.
+export function linkedPrFromItem(item: LinkedPrCandidateItem, owner = ""): PrRef | null {
+  const text = [item.title, item.summary, item.hint, item.suggestion, item.noteText]
+    .filter((s): s is string => typeof s === "string" && s.trim() !== "")
+    .join("\n");
+  if (text === "") return null;
+  const refs = extractPrRefs(text, owner);
+  if (refs.length === 0) return null;
+  if (refs.length === 1) return refs[0];
+  const titleNums = new Set<number>();
+  for (const m of (item.title ?? "").matchAll(/#(\d+)\b/g)) {
+    const n = Number(m[1]);
+    if (Number.isInteger(n) && n > 0) titleNums.add(n);
+  }
+  if (titleNums.size > 0) {
+    const matched = refs.filter((r) => titleNums.has(r.number));
+    if (matched.length === 1) return matched[0];
+  }
+  return null;
 }
 
 export const prKeyOf = (r: PrRef) => `pr:${r.repo}#${r.number}`;

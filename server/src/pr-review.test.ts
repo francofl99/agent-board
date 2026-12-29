@@ -5,8 +5,10 @@ import {
   buildPrStatesQuery,
   buildReviewRequestedSearchArgs,
   canForceApprove,
+  extractPrRefs,
   gateOf,
   latestChecks,
+  linkedPrFromItem,
   parsePrReview,
   parsePrStatesResponse,
   pollMergeable,
@@ -368,5 +370,60 @@ test("matchSlackDmPeer resolves PR authors unambiguously and refuses ties", () =
       { login: "federf", name: "Federico Franco" }
     ),
     null
+  );
+});
+
+test("extractPrRefs and linkedPrFromItem resolve PR links in Slack items safely", () => {
+  assert.deepEqual(
+    extractPrRefs(
+      "Mirar [PR #32199](https://github.com/picallex/picallex/pull/32199) y github.com/picallex/picallex/pull/32199"
+    ),
+    [{ repo: "picallex/picallex", number: 32199 }]
+  );
+
+  // Single PR in summary -> resolves directly.
+  assert.deepEqual(
+    linkedPrFromItem({
+      source: "slack",
+      title: "Facundo pide review del PR #32199",
+      summary: "El PR pasó el CI: github.com/picallex/picallex/pull/32199",
+    }),
+    { repo: "picallex/picallex", number: 32199 }
+  );
+
+  // Multiple PRs in summary, disambiguated by title #32199 -> picks #32199.
+  assert.deepEqual(
+    linkedPrFromItem({
+      source: "slack",
+      title: "Facundo pide review del PR #32199",
+      summary:
+        "Nuevo PR https://github.com/picallex/picallex/pull/32199 sigue el patrón de https://github.com/picallex/picallex/pull/31000",
+    }),
+    { repo: "picallex/picallex", number: 32199 }
+  );
+
+  // Multiple PRs with no disambiguation in title -> null (refuses to guess).
+  assert.equal(
+    linkedPrFromItem({
+      source: "slack",
+      title: "Revisar estos PRs",
+      summary:
+        "https://github.com/picallex/picallex/pull/32199 y https://github.com/picallex/picallex/pull/32200",
+    }),
+    null
+  );
+
+  // Owner preference filters to configured org when available.
+  assert.deepEqual(
+    linkedPrFromItem(
+      {
+        source: "slack",
+        title: "Revisar",
+        summary:
+          "Upstream https://github.com/other/lib/pull/12 y nuestro https://github.com/picallex/picallex/pull/32199",
+      },
+      "picallex"
+    ),
+    { repo: "picallex/picallex", number: 32199 }
   );
 });
