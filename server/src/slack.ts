@@ -493,3 +493,47 @@ export async function searchMessages(query: string): Promise<SlackMatch[]> {
   }
   return out;
 }
+
+// Single-page recent channel search using the existing search:read scope (works for public,
+// private, and group-DM channels via <#CHANNEL_ID>). Used to detect third-party follow-up
+// replies in tracked threads without polling multi-page channel histories.
+export async function searchChannelMessages(
+  channelId: string,
+  afterDate: string,
+  count = 50
+): Promise<SlackMatch[]> {
+  const token = await userToken();
+  if (token === "") throw new Error("Falta el token de Slack (SLACK_USER_TOKEN o el Llavero)");
+  const qs = new URLSearchParams({
+    query: `in:<#${channelId}> after:${afterDate}`,
+    sort: "timestamp",
+    sort_dir: "desc",
+    count: String(Math.max(1, Math.min(100, Math.round(count)))),
+    page: "1",
+  });
+  const r = await fetch(`https://slack.com/api/search.messages?${qs}`, {
+    headers: { authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(15_000),
+  });
+  const body = (await r.json()) as {
+    ok: boolean;
+    error?: string;
+    needed?: string;
+    messages?: { matches?: RawMatch[] };
+  };
+  if (!body.ok) throw new Error(`Slack: ${body.error ?? r.status}${body.needed ? ` (falta ${body.needed})` : ""}`);
+  const out: SlackMatch[] = [];
+  for (const m of body.messages?.matches ?? []) {
+    if (!m.ts || !m.permalink || !m.channel?.id) continue;
+    out.push({
+      ts: m.ts,
+      text: m.text ?? "",
+      user: m.user ?? "",
+      username: m.username ?? "",
+      bot: m.bot_id !== undefined || m.subtype === "bot_message",
+      permalink: m.permalink,
+      channel: { id: m.channel.id, name: m.channel.name ?? "" },
+    });
+  }
+  return out;
+}

@@ -5,11 +5,18 @@ import { parseMailAnalysis } from "./gmail.js";
 import { isMirrorCandidatePreActionable, parseMirrorUpdateReview } from "./issues.js";
 import { resolveInboxProcess } from "./fleet.js";
 import {
+  collectThreadFollowUps,
   describeEvent,
+  effectiveActivityTs,
+  followUpPromptOf,
   inferInboxProcessFromName,
   inHours,
+  isDecisionClosed,
+  isFollowUpCandidate,
+  isFollowUpReady,
   isPrHandled,
   itemOf,
+  mergePendingFollowUp,
   parseAnalysis,
   plainSlack,
   prHandledReason,
@@ -521,4 +528,179 @@ test("resolveInboxProcess matches by sessionId, live pid, and Claude --name fall
     resolveInboxProcess({ id: "sess-normal", provider: "claude", title: "Refactor auth" }, null, "Refactor auth", index),
     undefined
   );
+});
+
+test("effectiveActivityTs and collectThreadFollowUps catch post-analysis third-party replies without re-triggering on pre-analysis ones", () => {
+  const thread: MentionThread = {
+    key: "C0CRAS37PK7:1798561431.831669",
+    channel: "C0CRAS37PK7",
+    channelName: "cx_cvl_pimentel",
+    threadTs: "1798561431.831669",
+    mentionTs: "1798562538.416679",
+    permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798562538416679?thread_ts=1798561431.831669",
+    who: "german",
+    text: "que nos de una mano <@U0314FC3P5H> o <@U01JLASEE07>",
+    status: "done",
+    queuedAt: "2026-12-29T16:43:14.120Z",
+    startedAt: "2026-12-29T16:43:14.866Z", // 1798562594.866
+    finishedAt: "2026-12-29T16:43:51.816Z",
+    sessionId: "s1",
+    costUsd: 0.5,
+    error: "",
+    result: {
+      title: "Germán: cadencia CVL",
+      priority: "orange",
+      needsAttention: true,
+      summary: "- Caso abierto",
+      suggestion: "- Pedir ID",
+      codeIssue: false,
+      findings: [],
+      reply: "Dale, me sumo",
+    },
+  };
+
+  // Started at 1798562594.866 > mentionTs 1798562538.416679
+  assert.ok(effectiveActivityTs(thread) > 1798562594);
+
+  const channelMessages: SlackMatch[] = [
+    // Pre-analysis reply (Valentin at 1798562561.766579 < startedAt): must NOT count as new
+    match({
+      ts: "1798562561.766579",
+      user: "U01KMCNTJ1H",
+      username: "valentin",
+      text: "Ahora subo y lo vemos",
+      channel: { id: "C0CRAS37PK7", name: "cx_cvl_pimentel" },
+      permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798562561766579?thread_ts=1798561431.831669",
+    }),
+    // Different thread in the same channel: ignored
+    match({
+      ts: "1798563700.000001",
+      user: "U0BTY5Q9L57",
+      username: "fbarosco",
+      text: "Otro tema aparte",
+      channel: { id: "C0CRAS37PK7", name: "cx_cvl_pimentel" },
+      permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798563700000001?thread_ts=1798563000.000001",
+    }),
+    // Franco's own reply: handled by markHandled, not follow-up
+    match({
+      ts: "1798563680.000001",
+      user: ME,
+      username: "franco",
+      text: "joya",
+      channel: { id: "C0CRAS37PK7", name: "cx_cvl_pimentel" },
+      permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798563680000001?thread_ts=1798561431.831669",
+    }),
+    // Post-analysis closing reply from teammate (including short closing text): MUST be captured
+    match({
+      ts: "1798563665.360299",
+      user: "U0BTY5Q9L57",
+      username: "fbarosco",
+      text: "Conversado en la oficina. Deje creada esta tarea: ITWC-2101",
+      channel: { id: "C0CRAS37PK7", name: "cx_cvl_pimentel" },
+      permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798563665360299?thread_ts=1798561431.831669",
+    }),
+    match({
+      ts: "1798563690.000001",
+      user: "U01CPP0KQTB",
+      username: "german",
+      text: "Listo!",
+      channel: { id: "C0CRAS37PK7", name: "cx_cvl_pimentel" },
+      permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798563690000001?thread_ts=1798561431.831669",
+    }),
+  ];
+
+  const hits = collectThreadFollowUps(thread, channelMessages, cfg);
+  assert.deepEqual(
+    hits.map((h) => [h.ts, h.who]),
+    [
+      ["1798563665.360299", "fbarosco"],
+      ["1798563690.000001", "german"],
+    ]
+  );
+
+  // Follow-up prompt carries previous analysis + new messages + closure instructions
+  const prompt = followUpPromptOf(
+    {
+      ...thread,
+      pendingFollowUp: mergePendingFollowUp(undefined, hits, "2026-12-29T17:02:00.000Z"),
+    },
+    cfg
+  );
+  assert.match(prompt, /Conversado en la oficina/);
+  assert.match(prompt, /CERRADO, RESUELTO o TOMADO/);
+  assert.match(prompt, /slack_read_thread con channel_id=C0CRAS37PK7 y message_ts=1798561431\.831669/);
+});
+
+test("isFollowUpCandidate and isFollowUpReady gate channels, decisions, snooze, and quiet window", () => {
+  const nowMs = Date.parse("2026-12-29T17:05:00.000Z");
+  const base: MentionThread = {
+    key: "C0CRAS37PK7:1798561431.831669",
+    channel: "C0CRAS37PK7",
+    channelName: "cx_cvl_pimentel",
+    threadTs: "1798561431.831669",
+    mentionTs: "1798562538.416679",
+    permalink: "https://picallex.slack.com/archives/C0CRAS37PK7/p1798562538416679?thread_ts=1798561431.831669",
+    who: "german",
+    text: "ayuda",
+    status: "done",
+    queuedAt: "",
+    startedAt: "2026-12-29T16:43:14.866Z",
+    finishedAt: "2026-12-29T16:43:51.816Z",
+    sessionId: "s1",
+    costUsd: 0.5,
+    error: "",
+    result: {
+      title: "Caso",
+      priority: "orange",
+      needsAttention: true,
+      summary: "- abierto",
+      suggestion: "",
+      codeIssue: false,
+      findings: [],
+      reply: "dale",
+    },
+  };
+  const state = { handled: {}, lastLaunchAt: "" };
+  const itemId = "slack:https://picallex.slack.com/archives/C0CRAS37PK7/p1798561431831669";
+
+  assert.equal(isFollowUpCandidate(base, state, {}, nowMs), true);
+  // Snoozed still qualifies so third-party closure hides it before tomorrow
+  assert.equal(
+    isFollowUpCandidate(base, state, { [itemId]: { status: "snoozed", fingerprint: base.mentionTs } }, nowMs),
+    true
+  );
+  // Done/dismissed for current fingerprint does NOT qualify
+  assert.equal(isDecisionClosed({ status: "done", fingerprint: base.mentionTs }, base.mentionTs), true);
+  assert.equal(
+    isFollowUpCandidate(base, state, { [itemId]: { status: "done", fingerprint: base.mentionTs } }, nowMs),
+    false
+  );
+  // 1-on-1 DM does NOT qualify (covered by is:dm)
+  assert.equal(isFollowUpCandidate({ ...base, channel: "D030YM6ANQ6", threadTs: "" }, state, {}, nowMs), false);
+  // Already dismissed by model does NOT qualify
+  assert.equal(
+    isFollowUpCandidate(
+      { ...base, result: { ...base.result!, needsAttention: false, priority: "info" } },
+      state,
+      {},
+      nowMs
+    ),
+    false
+  );
+
+  // Quiet window (90s) vs immediate bypass
+  const recentPending = {
+    latestTs: String((nowMs - 30_000) / 1000),
+    detectedAt: new Date(nowMs - 30_000).toISOString(),
+    messages: [{ ts: String((nowMs - 30_000) / 1000), who: "fbarosco", text: "ya quedó" }],
+  };
+  assert.equal(isFollowUpReady(recentPending, nowMs, false), false);
+  assert.equal(isFollowUpReady(recentPending, nowMs, true), true);
+
+  const settledPending = {
+    latestTs: String((nowMs - 100_000) / 1000),
+    detectedAt: new Date(nowMs - 100_000).toISOString(),
+    messages: [{ ts: String((nowMs - 100_000) / 1000), who: "fbarosco", text: "ya quedó" }],
+  };
+  assert.equal(isFollowUpReady(settledPending, nowMs, false), true);
 });
