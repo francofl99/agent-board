@@ -279,7 +279,9 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
       if (o.message?.stop_reason === "end_turn" && questionJustAdded === null) {
         pendingQuestion = null;
       }
-      if (typeof o.message?.model === "string") model = o.message.model;
+      if (typeof o.message?.model === "string" && o.message.model !== "<synthetic>") {
+        model = o.message.model;
+      }
       const u = o.message?.usage;
       tokensOut += u?.output_tokens ?? 0;
       tokensIn += u?.input_tokens ?? 0;

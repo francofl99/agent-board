@@ -92,6 +92,15 @@ export function costUsd(u: Usage, table: Record<string, Rate>): number {
   );
 }
 
+function isClaude1MModel(m: string): boolean {
+  // Claude Opus/Sonnet 4.6+ and 5+ (plus Fable 5+) ship natively with a 1M context window
+  // in Claude Code without appending "[1m]" to message.model in transcripts.
+  return (
+    /^claude[- ](?:opus|sonnet)[- ](?:4[-.](?:[6-9]|\d{2,})|[5-9]\b|[5-9][-.]|\d{2,}\b)/.test(m) ||
+    /^claude[- ]fable[- ](?:[5-9]|\d{2,})\b/.test(m)
+  );
+}
+
 export function contextWindowFor(
   model: string,
   provider: Provider,
@@ -104,11 +113,17 @@ export function contextWindowFor(
   const m = model.trim().toLowerCase();
   if (m !== "" && m !== "<synthetic>") {
     if (/\[1m\]|\b1m\b/.test(m)) return { windowTokens: 1_000_000, windowSource: "model" };
+    if (/\[200k\]|\b200k\b/.test(m)) {
+      return { windowTokens: usedTokens > 200_000 ? 1_000_000 : 200_000, windowSource: "model" };
+    }
     if (m.startsWith("gemini") || m.startsWith("orchestrator (")) {
       return { windowTokens: 1_000_000, windowSource: "model" };
     }
     if (m.startsWith("claude")) {
-      return { windowTokens: usedTokens > 200_000 ? 1_000_000 : 200_000, windowSource: "model" };
+      if (isClaude1MModel(m) || usedTokens > 200_000) {
+        return { windowTokens: 1_000_000, windowSource: "model" };
+      }
+      return { windowTokens: 200_000, windowSource: "model" };
     }
     if (m.startsWith("gpt-5") || m.includes("codex")) {
       return { windowTokens: usedTokens > 272_000 ? 400_000 : 272_000, windowSource: "model" };
@@ -129,6 +144,7 @@ export function contextWindowFor(
 
 export interface ContextAccumulator {
   usedTokens: number;
+  peakUsedTokens: number;
   reportedWindow: number | null;
   lastInputTokens: number;
   lastCacheReadTokens: number;
@@ -148,6 +164,7 @@ export interface ContextAccumulator {
 export function createContextAccumulator(): ContextAccumulator {
   return {
     usedTokens: 0,
+    peakUsedTokens: 0,
     reportedWindow: null,
     lastInputTokens: 0,
     lastCacheReadTokens: 0,
@@ -167,6 +184,14 @@ export function createContextAccumulator(): ContextAccumulator {
 export function recordTranscriptContext(acc: ContextAccumulator, provider: Provider, o: any): void {
   if (!o || typeof o !== "object") return;
   if (provider === "claude") {
+    if (o.type === "api-request") {
+      if (o.querySource !== "subagent" && Array.isArray(o.params?.betas)) {
+        if (o.params.betas.some((b: unknown) => typeof b === "string" && /^context-1m/i.test(b))) {
+          acc.reportedWindow = Math.max(acc.reportedWindow ?? 0, 1_000_000);
+        }
+      }
+      return;
+    }
     if (o.type === "assistant") {
       acc._lastCompactWasBoundary = false;
       const m = typeof o.message?.model === "string" ? o.message.model : "";
@@ -184,6 +209,7 @@ export function recordTranscriptContext(acc: ContextAccumulator, provider: Provi
             if (msgId) acc._lastClaudeMsgId = msgId;
           }
           acc.usedTokens = used;
+          if (used > acc.peakUsedTokens) acc.peakUsedTokens = used;
           acc.lastInputTokens = inTok;
           acc.lastCacheReadTokens = crTok;
           acc.lastCacheWriteTokens = cwTok;
@@ -197,7 +223,16 @@ export function recordTranscriptContext(acc: ContextAccumulator, provider: Provi
       if (typeof o.timestamp === "string" && o.timestamp !== "") acc.lastCompactedAt = o.timestamp;
       acc.compactedAfterLastTurn = true;
       acc._lastCompactWasBoundary = true;
+      const metaWin =
+        Number(
+          o.compactMetadata?.contextWindow ??
+            o.compactMetadata?.maxTokens ??
+            o.compactMetadata?.windowTokens ??
+            0
+        ) || 0;
+      if (metaWin > 0) acc.reportedWindow = metaWin;
       const pre = Number(o.compactMetadata?.preTokens ?? 0) || 0;
+      if (pre > acc.peakUsedTokens) acc.peakUsedTokens = pre;
       if (pre > 0) acc.preCompactTokens = pre;
       else if (acc.usedTokens > 0) acc.preCompactTokens = acc.usedTokens;
     } else if (o.type === "user" && o.isCompactSummary === true) {
@@ -221,6 +256,7 @@ export function recordTranscriptContext(acc: ContextAccumulator, provider: Provi
       if (used > 0) {
         acc.turnCount++;
         acc.usedTokens = used;
+        if (used > acc.peakUsedTokens) acc.peakUsedTokens = used;
         acc.lastInputTokens = inTok;
         acc.lastCacheReadTokens = crTok;
         acc.lastCacheWriteTokens = 0;
@@ -233,6 +269,7 @@ export function recordTranscriptContext(acc: ContextAccumulator, provider: Provi
       if (typeof o.created_at === "string" && o.created_at !== "") acc.lastCompactedAt = o.created_at;
       acc.compactedAfterLastTurn = true;
       const cpCtx = (Number(o.input_tokens ?? 0) || 0) + (Number(o.cache_read_tokens ?? 0) || 0);
+      if (cpCtx > acc.peakUsedTokens) acc.peakUsedTokens = cpCtx;
       if (cpCtx > 0) acc.preCompactTokens = cpCtx;
       else if (acc.usedTokens > 0) acc.preCompactTokens = acc.usedTokens;
     }
@@ -259,6 +296,7 @@ export function recordTranscriptContext(acc: ContextAccumulator, provider: Provi
         acc._lastCodexUsageSig = sig;
       }
       acc.usedTokens = used;
+      if (used > acc.peakUsedTokens) acc.peakUsedTokens = used;
       acc.lastInputTokens = freshIn;
       acc.lastCacheReadTokens = crTok;
       acc.lastCacheWriteTokens = cwTok;
@@ -284,7 +322,7 @@ export function buildContextMetrics(
     model,
     provider,
     acc.reportedWindow,
-    acc.usedTokens
+    Math.max(acc.usedTokens, acc.peakUsedTokens)
   );
   const usedPct =
     windowTokens !== null && windowTokens > 0
