@@ -4,10 +4,14 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import {
+  browseDirectories,
   buildResumeCommand,
   buildTmuxAttachCommand,
   composePrompt,
+  createCustomEnvironment,
+  deleteCustomEnvironment,
   enrichSessionWithTmuxPrompt,
+  loadCustomEnvironments,
   parseTmuxInteractivePrompt,
   SAFE_TMUX_TARGET_RE,
   saveUploadedAttachments,
@@ -432,4 +436,68 @@ test("parseTmuxInteractivePrompt parses Antigravity CLI (agy) ask_question pane"
 
   const enriched2 = enrichSessionWithTmuxPrompt(agySession, multi);
   assert.equal(enriched2.pendingQuestion?.activeIndex, 1);
+});
+
+test("browseDirectories lists subdirectories, detects git repos, and skips hidden/node_modules", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-browse-"));
+  try {
+    await fs.mkdir(path.join(dir, "alpha-repo", ".git"), { recursive: true });
+    await fs.mkdir(path.join(dir, "beta-folder"), { recursive: true });
+    await fs.mkdir(path.join(dir, ".hidden-dir"), { recursive: true });
+    await fs.mkdir(path.join(dir, "node_modules"), { recursive: true });
+    await fs.writeFile(path.join(dir, "readme.md"), "hi\n");
+
+    const res = await browseDirectories(dir);
+    assert.equal(res.path, path.resolve(dir));
+    assert.equal(res.isGitRepo, false);
+    assert.deepEqual(
+      res.entries.map((e) => ({ name: e.name, isGitRepo: e.isGitRepo })),
+      [
+        { name: "alpha-repo", isGitRepo: true },
+        { name: "beta-folder", isGitRepo: false },
+      ]
+    );
+
+    const withHidden = await browseDirectories(dir, { showHidden: true });
+    assert.ok(withHidden.entries.some((e) => e.name === ".hidden-dir"));
+    assert.ok(!withHidden.entries.some((e) => e.name === "node_modules"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("custom dispatch environments create, persist, deduplicate additionalDirs, and delete", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-custom-env-"));
+  try {
+    const mainDir = path.join(dir, "my-repo");
+    const extraDir = path.join(dir, "shared-lib");
+    const storeFile = path.join(dir, "dispatch-environments.json");
+    await fs.mkdir(mainDir, { recursive: true });
+    await fs.mkdir(extraDir, { recursive: true });
+
+    const created = await createCustomEnvironment(
+      {
+        name: "My Full Stack",
+        cwd: mainDir,
+        additionalDirs: [mainDir, extraDir, extraDir],
+      },
+      storeFile
+    );
+    assert.ok(created.id.startsWith("custom-my-full-stack-"));
+    assert.equal(created.name, "My Full Stack");
+    assert.equal(created.cwd, path.resolve(mainDir));
+    assert.deepEqual(created.additionalDirs, [path.resolve(extraDir)]);
+    assert.equal(created.provider, "all");
+
+    const loaded = await loadCustomEnvironments(storeFile);
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0].id, created.id);
+
+    const deleted = await deleteCustomEnvironment(created.id, storeFile);
+    assert.equal(deleted, true);
+    assert.deepEqual(await loadCustomEnvironments(storeFile), []);
+    assert.equal(await deleteCustomEnvironment("missing-id", storeFile), false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

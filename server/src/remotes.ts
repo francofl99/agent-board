@@ -6,7 +6,15 @@ import type {
   CredentialTestResult,
   NodeCredentialsPayload,
 } from "./credentials.js";
-import type { DispatchHostOptions, DispatchOptionsResponse, DispatchRecord, LaunchDispatchInput } from "./dispatch.js";
+import type {
+  CreateCustomEnvironmentInput,
+  CustomDispatchEnvironment,
+  DirectoryBrowseResponse,
+  DispatchHostOptions,
+  DispatchOptionsResponse,
+  DispatchRecord,
+  LaunchDispatchInput,
+} from "./dispatch.js";
 import type { LocalProcessStatus, ProcessInboxData, RunLog, WatchRefs } from "./mentions.js";
 import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
 import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
@@ -568,6 +576,55 @@ export async function proxyRemoteDispatchLaunch(
     30_000
   );
   return decorateRemoteDispatch(remote, res.dispatch);
+}
+
+export async function proxyRemoteDispatchDirs(
+  remote: RemoteHostConfig,
+  dirPath = "",
+  showHidden = false
+): Promise<DirectoryBrowseResponse> {
+  const qs = new URLSearchParams();
+  if (dirPath.trim()) qs.set("path", dirPath.trim());
+  if (showHidden) qs.set("showHidden", "1");
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return remoteFetchJson<DirectoryBrowseResponse>(
+    remote.url,
+    remote.token,
+    `/api/dispatch/dirs${suffix}`,
+    { method: "GET" },
+    8_000
+  );
+}
+
+export async function proxyRemoteCreateEnvironment(
+  remote: RemoteHostConfig,
+  input: CreateCustomEnvironmentInput
+): Promise<CustomDispatchEnvironment> {
+  const res = await remoteFetchJson<{ ok: boolean; environment: CustomDispatchEnvironment }>(
+    remote.url,
+    remote.token,
+    "/api/dispatch/environments",
+    {
+      method: "POST",
+      body: JSON.stringify(input),
+    },
+    10_000
+  );
+  return res.environment;
+}
+
+export async function proxyRemoteDeleteEnvironment(
+  remote: RemoteHostConfig,
+  id: string
+): Promise<boolean> {
+  const res = await remoteFetchJson<{ ok: boolean; deleted?: boolean }>(
+    remote.url,
+    remote.token,
+    `/api/dispatch/environments/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+    10_000
+  );
+  return res.deleted !== false;
 }
 
 export async function proxyRemoteDispatchAction(
