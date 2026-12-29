@@ -299,7 +299,7 @@ export async function parseSession(filePath: string, projectSlug: string): Promi
         if (id !== undefined) pending.delete(id);
       }
     } else if (type === "user" || type === "assistant") {
-      if (o.cwd) cwd = o.cwd;
+      if (o.cwd && cwd === null) cwd = o.cwd;
       if (o.gitBranch) gitBranch = o.gitBranch;
       for (const b of type === "user" && Array.isArray(o.message?.content) ? o.message.content : []) {
         if (b?.type !== "tool_result" || typeof b.tool_use_id !== "string") continue;

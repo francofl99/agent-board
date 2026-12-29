@@ -519,7 +519,7 @@ async function parseClaudeIncremental(
     if (typeof o.timestamp === "string") {
       pushTimestamp(state.spans, Date.parse(o.timestamp));
     }
-    if (typeof o.cwd === "string" && o.cwd !== "") state.projectPath = o.cwd;
+    if (typeof o.cwd === "string" && o.cwd !== "" && state.projectPath === null) state.projectPath = o.cwd;
     if (typeof o.gitBranch === "string" && o.gitBranch !== "") state.gitBranch = o.gitBranch;
 
     state.messageCount++;
