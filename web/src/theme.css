@@ -598,7 +598,10 @@ html.edge-notch body { overflow: hidden; }
 .rt-list li::marker { color: var(--dim2); }
 .rt strong { font-weight: 600; color: var(--txt); }
 .rt code { font-family: var(--mono); font-size: 12px; padding: 1px 5px; border-radius: 5px; background: var(--bg3); color: var(--txt); overflow-wrap: anywhere; }
-.rt a { font-size: inherit; overflow-wrap: anywhere; }
+.rt a { font-size: inherit; overflow-wrap: anywhere; text-underline-offset: 2px; }
+.rt a strong, .rt a em { color: inherit; }
+.rt a.rt-codelink { text-decoration: none; }
+.rt a code { color: inherit; text-decoration: underline; text-underline-offset: 2px; }
 .ifind { margin: 0; padding: 0; list-style: none; display: flex; flex-direction: column; gap: 6px; font-size: 13px; line-height: 1.5; color: var(--dim); }
 .ifind li { display: flex; gap: 10px; align-items: baseline; }
 .ifind code { font-family: var(--mono); font-size: 12px; color: var(--acc); }
