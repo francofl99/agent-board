@@ -468,6 +468,40 @@ test("parseSession extracts current context metrics, deduplicates streamed turns
   );
 });
 
+test("parseSession keeps initial workspace cwd as projectPath when Claude cd's into a subdirectory", async () => {
+  await withTempFile(
+    "claude-subdir-cwd.jsonl",
+    [
+      {
+        type: "user",
+        timestamp: "2026-12-29T17:16:00.000Z",
+        cwd: "/home/u/Projects/Picallex/coherence",
+        gitBranch: "main",
+        message: { role: "user", content: "Revisá el engine" },
+      },
+      {
+        type: "assistant",
+        timestamp: "2026-12-29T17:17:00.000Z",
+        cwd: "/home/u/Projects/Picallex/coherence/engine/coherence_engine",
+        gitBranch: "feat/lineamientos",
+        message: {
+          id: "msg_1",
+          model: "claude-opus-5-6",
+          stop_reason: "end_turn",
+          usage: { input_tokens: 10, cache_read_input_tokens: 1000, output_tokens: 50 },
+          content: [{ type: "text", text: "Listo" }],
+        },
+      },
+    ],
+    async (filePath) => {
+      const s = await parseSession(filePath, "-home-u-Projects-Picallex-coherence");
+      assert.ok(s);
+      assert.equal(s.projectPath, "/home/u/Projects/Picallex/coherence");
+      assert.equal(s.gitBranch, "feat/lineamientos");
+    }
+  );
+});
+
 test("parseSession uses 1M window for Claude 4.6+/5+ models below 200K and preserves 1M after compaction", async () => {
   // 1) claude-opus-5-6 at 184K must report 1M (not 92% of 200K)
   await withTempFile(
