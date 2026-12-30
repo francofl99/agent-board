@@ -25,6 +25,7 @@ import {
   launchDispatch,
   listDispatchOptions,
   listLiveDispatches,
+  loadCustomEnvironments,
   matchSessionsToTmux,
   readTailscaleSetup,
   replyToTmuxDispatch,
@@ -95,6 +96,7 @@ import {
   proxyRemotePostCandidates,
   proxyRemoteProcessConfig,
   proxyRemoteProcessRun,
+  proxyRemoteSessionFile,
   proxyRemoteSessionResume,
   proxyRemoteSessionUser,
   proxyRemoteSlackDmAuthor,
@@ -188,6 +190,7 @@ import {
   targetOf,
 } from "./slack.js";
 import { readTranscript } from "./timeline.js";
+import { readSessionFile } from "./session-file.js";
 import { addGroup, knownGroups, loadUserData, saveUserData, userDataFor } from "./store.js";
 import { loadThemes, THEMES_DIR } from "./themes.js";
 import { buildTimeReport, collectLocalTimeEntries, warmTimeCache } from "./time.js";
@@ -2719,6 +2722,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         return;
       }
 
+      if (action === "/file" && req.method === "GET") {
+        const requestedPath = (url.searchParams.get("path") ?? "").trim();
+        if (!requestedPath) {
+          json(res, 400, { error: "path query parameter is required" });
+          return;
+        }
+        try {
+          const payload = await proxyRemoteSessionFile(remote, remoteRef.rawId, requestedPath);
+          json(res, 200, payload);
+        } catch (e) {
+          const status = (e as { status?: number })?.status;
+          json(res, status && status >= 400 && status < 600 ? status : 502, { error: (e as Error).message });
+        }
+        return;
+      }
+
       if (action === "/user" && req.method === "PATCH") {
         const body = await readBody(req);
         let lastActivity =
@@ -2848,6 +2867,40 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         openOptions: optionsFor(s.provider, s.id),
         defaultTarget: defaultTarget(s.provider, s.client),
       });
+      return;
+    }
+
+    if (action === "/file" && req.method === "GET") {
+      const requestedPath = (url.searchParams.get("path") ?? "").trim();
+      if (!requestedPath) {
+        json(res, 400, { error: "path query parameter is required" });
+        return;
+      }
+      const additionalDirs: string[] = [];
+      if (s.environmentId?.startsWith("custom-")) {
+        const customs = await loadCustomEnvironments().catch(() => []);
+        const hit = customs.find((c) => c.id === s.environmentId);
+        if (hit) additionalDirs.push(...hit.additionalDirs);
+      }
+      try {
+        const payload = await readSessionFile(requestedPath, {
+          projectPath: s.projectPath,
+          additionalDirs,
+        });
+        json(res, 200, payload);
+      } catch {
+        try {
+          const t = await readTranscript(s.filePath, s.provider, s.model);
+          const payload = await readSessionFile(requestedPath, {
+            projectPath: s.projectPath,
+            additionalDirs,
+            touchedFiles: t.files,
+          });
+          json(res, 200, payload);
+        } catch (e) {
+          json(res, 404, { error: (e as Error).message });
+        }
+      }
       return;
     }
 

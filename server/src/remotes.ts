@@ -20,6 +20,7 @@ import type { NodeMetricsLive, NodeMetricsPayload } from "./metrics.js";
 import { remoteDefaultTarget, remoteOptionsFor, type OpenOption } from "./open.js";
 import type { NodePowerAction } from "./power.js";
 import type { NodeProcessesPayload, NodeProcessSummary, ProcessTransferPayload } from "./processes.js";
+import type { SessionFilePayload } from "./session-file.js";
 import type { Sent, SlackTarget } from "./slack.js";
 import type { FleetSession } from "./types.js";
 
@@ -688,6 +689,20 @@ export async function proxyRemoteSessionResume(
     },
     reused: Boolean(res.reused),
   };
+}
+
+export async function proxyRemoteSessionFile(
+  remote: RemoteHostConfig,
+  rawSessionId: string,
+  filePath: string
+): Promise<SessionFilePayload> {
+  return remoteFetchJson<SessionFilePayload>(
+    remote.url,
+    remote.token,
+    `/api/sessions/${encodeURIComponent(rawSessionId)}/file?path=${encodeURIComponent(filePath)}`,
+    { method: "GET" },
+    10_000
+  );
 }
 
 export interface RemoteHostMetrics {
