@@ -10,7 +10,7 @@ import {
   readGitBranch,
   type AntigravityState,
 } from "./antigravity.js";
-import { readAllDispatchHistory, resolveDispatchNames, type DispatchRecord } from "./dispatch.js";
+import { readAllDispatchHistory, resolveDispatchMetadata, type DispatchRecord } from "./dispatch.js";
 import { costUsd, loadPricing } from "./pricing.js";
 import { loadUserData, userDataFor } from "./store.js";
 import { antigravityDirs, type AppConfig, type ManagedProcessId } from "./config.js";
@@ -281,11 +281,14 @@ export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Pr
   });
 
   const sessions = parsed.filter((s): s is FleetSession => s !== null);
-  const dispatchNames = resolveDispatchNames(sessions, dispatchHistory);
+  const dispatchMeta = resolveDispatchMetadata(sessions, dispatchHistory);
   for (const s of sessions) {
     const ud = userDataFor(userData, s.id);
-    const persisted = ud.customName?.trim() || dispatchNames.get(s.id) || "";
+    const meta = dispatchMeta.get(s.id);
+    const persisted = ud.customName?.trim() || meta?.name || "";
     if (persisted !== "") s.name = persisted;
+    if (meta?.environmentId) s.environmentId = meta.environmentId;
+    if (meta?.environmentName) s.environmentName = meta.environmentName;
   }
   sessions.sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
   return {
