@@ -1280,6 +1280,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       const { tmuxSession, interactivePrompt } = matched;
       const dispatch = dispatchByTmux.get(tmuxSession);
       const customName = !dispatch?.sessionId ? dispatch?.name?.trim() : "";
+      const envId = !dispatch?.sessionId ? dispatch?.environmentId?.trim() : "";
+      const envName = !dispatch?.sessionId ? dispatch?.environmentName?.trim() : "";
       const enriched = enrichSessionWithTmuxPrompt(s, interactivePrompt);
       const keepAlive =
         !s.dismissed &&
@@ -1291,6 +1293,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         ...(keepAlive ? { status: "waiting_user" as const, liveStatus: "waiting_input" as const } : {}),
         tmuxSession,
         ...(customName ? { name: customName } : {}),
+        ...(!enriched.environmentId && envId ? { environmentId: envId } : {}),
+        ...(!enriched.environmentName && envName ? { environmentName: envName } : {}),
       };
     });
 

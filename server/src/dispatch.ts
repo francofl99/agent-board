@@ -994,7 +994,13 @@ export async function readAllDispatchHistory(historyFile = HISTORY_FILE): Promis
  * Original launch dispatches (no `sessionId`) take precedence over later resume records
  * (which may have captured an auto-generated title after a restart).
  */
-export function resolveDispatchNames(
+export interface ResolvedDispatchMeta {
+  name?: string;
+  environmentId?: string;
+  environmentName?: string;
+}
+
+export function resolveDispatchMetadata(
   sessions: {
     id: string;
     provider: string;
@@ -1002,17 +1008,12 @@ export function resolveDispatchNames(
     startedAt: string;
   }[],
   dispatches: DispatchRecord[]
-): Map<string, string> {
-  const out = new Map<string, string>();
+): Map<string, ResolvedDispatchMeta> {
+  const out = new Map<string, ResolvedDispatchMeta>();
   if (sessions.length === 0 || dispatches.length === 0) return out;
 
-  const namedDispatches = dispatches.filter(
-    (d) => typeof d.name === "string" && d.name.trim() !== ""
-  );
-  if (namedDispatches.length === 0) return out;
-
-  const launchDispatches = namedDispatches.filter((d) => !d.sessionId);
-  const resumeDispatches = namedDispatches.filter((d) => Boolean(d.sessionId));
+  const launchDispatches = dispatches.filter((d) => !d.sessionId);
+  const resumeDispatches = dispatches.filter((d) => Boolean(d.sessionId));
   const claimedLaunch = new Set<string>();
 
   // Pass 1: match original launch dispatches by provider + cwd + start timestamp window.
@@ -1041,22 +1042,57 @@ export function resolveDispatchNames(
       if (best === null || delta < best.delta) best = { d, delta };
     }
 
-    if (best !== null && best.d.name) {
+    if (best !== null) {
       claimedLaunch.add(best.d.id);
-      out.set(s.id, best.d.name.trim());
+      const name = best.d.name?.trim() || "";
+      const envId = best.d.environmentId?.trim() || "";
+      const envName = best.d.environmentName?.trim() || "";
+      if (name || envId || envName) {
+        out.set(s.id, {
+          ...(name ? { name } : {}),
+          ...(envId ? { environmentId: envId } : {}),
+          ...(envName ? { environmentName: envName } : {}),
+        });
+      }
     }
   }
 
   // Pass 2: fallback to explicit sessionId on resume records when no original launch matched.
   for (const d of resumeDispatches) {
     const sid = d.sessionId;
-    const nm = d.name?.trim();
-    if (!sid || !nm || out.has(sid)) continue;
-    if (sessions.some((s) => s.id === sid)) {
-      out.set(sid, nm);
+    if (!sid || !sessions.some((s) => s.id === sid)) continue;
+    const prev = out.get(sid);
+    const nm = d.name?.trim() || "";
+    const envId = d.environmentId?.trim() || "";
+    const envName = d.environmentName?.trim() || "";
+    const next: ResolvedDispatchMeta = {
+      ...(prev ?? {}),
+      ...(!prev?.name && nm ? { name: nm } : {}),
+      ...(!prev?.environmentId && envId.startsWith("custom-") ? { environmentId: envId } : {}),
+      ...(!prev?.environmentName && envId.startsWith("custom-") && envName ? { environmentName: envName } : {}),
+    };
+    if (next.name || next.environmentId || next.environmentName) {
+      out.set(sid, next);
     }
   }
 
+  return out;
+}
+
+export function resolveDispatchNames(
+  sessions: {
+    id: string;
+    provider: string;
+    projectPath: string | null;
+    startedAt: string;
+  }[],
+  dispatches: DispatchRecord[]
+): Map<string, string> {
+  const meta = resolveDispatchMetadata(sessions, dispatches);
+  const out = new Map<string, string>();
+  for (const [id, m] of meta) {
+    if (m.name) out.set(id, m.name);
+  }
   return out;
 }
 
@@ -1763,17 +1799,28 @@ export async function answerTmuxPrompt(
   };
 }
 
-async function discoverProjectWorkspaces(
-  extraDirs?: Iterable<string>
+const WORKSPACE_SKIP_DIRS = new Set([
+  "node_modules",
+  "dist",
+  "build",
+  "target",
+  "vendor",
+  "venv",
+  "__pycache__",
+]);
+
+export async function discoverProjectWorkspaces(
+  extraDirs?: Iterable<string>,
+  rootsOverride?: string[]
 ): Promise<{ dir: string; name: string; mtimeMs: number }[]> {
-  const roots = [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "projects")];
+  const roots = rootsOverride ?? [path.join(os.homedir(), "Projects"), path.join(os.homedir(), "projects")];
   const found = new Map<string, { dir: string; name: string; mtimeMs: number }>();
 
   async function inspect(dir: string, depth: number): Promise<void> {
     if (depth > 3) return;
     const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => []);
     for (const e of entries) {
-      if (!e.isDirectory() || e.name.startsWith(".") || e.name === "node_modules") continue;
+      if (!e.isDirectory() || e.name.startsWith(".") || WORKSPACE_SKIP_DIRS.has(e.name)) continue;
       const full = path.join(dir, e.name);
       const gitStat = await fs.stat(path.join(full, ".git")).catch(() => null);
       if (gitStat) {
@@ -1781,6 +1828,9 @@ async function discoverProjectWorkspaces(
         if (!found.has(full)) {
           found.set(full, { dir: full, name: e.name, mtimeMs: st?.mtimeMs ?? 0 });
         }
+        // Workspace containers (e.g. ~/Projects/Picallex) can be git repos themselves while
+        // housing nested cloned repos (coherence, interno-corestudio, etc.) as direct children.
+        if (depth === 1) await inspect(full, depth + 1);
         continue;
       }
       if (depth < 3) await inspect(full, depth + 1);

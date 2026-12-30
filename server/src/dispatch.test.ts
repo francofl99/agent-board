@@ -10,9 +10,11 @@ import {
   composePrompt,
   createCustomEnvironment,
   deleteCustomEnvironment,
+  discoverProjectWorkspaces,
   enrichSessionWithTmuxPrompt,
   loadCustomEnvironments,
   parseTmuxInteractivePrompt,
+  resolveDispatchMetadata,
   SAFE_TMUX_TARGET_RE,
   saveUploadedAttachments,
 } from "./dispatch.js";
@@ -500,4 +502,51 @@ test("custom dispatch environments create, persist, deduplicate additionalDirs, 
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }
+});
+
+test("discoverProjectWorkspaces finds nested git repos inside a top-level git container", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "ab-ws-nested-"));
+  try {
+    await fs.mkdir(path.join(root, "Picallex", ".git"), { recursive: true });
+    await fs.mkdir(path.join(root, "Picallex", "coherence", ".git"), { recursive: true });
+    await fs.mkdir(path.join(root, "Picallex", "interno-corestudio", ".git"), { recursive: true });
+    await fs.mkdir(path.join(root, "Picallex", "node_modules", "pkg", ".git"), { recursive: true });
+
+    const found = await discoverProjectWorkspaces(undefined, [root]);
+    const names = found.map((w) => w.name).sort();
+    assert.deepEqual(names, ["Picallex", "coherence", "interno-corestudio"]);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
+test("resolveDispatchMetadata carries custom environmentName even for unnamed sessions", () => {
+  const meta = resolveDispatchMetadata(
+    [
+      {
+        id: "sess-custom",
+        provider: "claude",
+        projectPath: "/home/u/Projects/Picallex/coherence",
+        startedAt: "2026-12-30T13:20:22.000Z",
+      },
+    ],
+    [
+      {
+        id: "d-1",
+        at: "2026-12-30T13:20:18.000Z",
+        provider: "claude",
+        environmentId: "custom-internos-abc123",
+        environmentName: "Internos",
+        cwd: "/home/u/Projects/Picallex/coherence",
+        tmuxSession: "ab-claude-internos-102018",
+        promptPreview: "Revisá Core Studio",
+        url: "",
+      },
+    ]
+  );
+
+  assert.deepEqual(meta.get("sess-custom"), {
+    environmentId: "custom-internos-abc123",
+    environmentName: "Internos",
+  });
 });

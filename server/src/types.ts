@@ -96,6 +96,8 @@ export interface FleetSession extends RawSession {
   dismissed: boolean; // you closed it while it was waiting; cleared by new activity
   dismissedAt: string;
   tmuxSession?: string;
+  environmentId?: string;
+  environmentName?: string;
   // Set when spawned by one of Bandeja's background analysis processes (slack, prs, mirror, mail, notes).
   inboxProcess?: ManagedProcessId;
   hostId?: string; // omitted for local sessions; set to remote.id for federated sessions
