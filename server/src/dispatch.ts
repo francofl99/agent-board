@@ -6,6 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { CONFIG_DIR, type AppConfig } from "./config.js";
+import { findLiveClaudeByTmux, findLiveClaudeTmuxSessions } from "./live.js";
 import { openTerminalTab } from "./open.js";
 import type { FleetSession, PendingQuestion } from "./types.js";
 
@@ -709,6 +710,23 @@ const CUSTOM_OPTION_RE =
   /^(?:Type something else|Other|Chat about this|Tell Claude what to do differently|Write-?in\b|Write (?:something else|your own|a custom))/i;
 const SUBMIT_OPTION_RE = /^(?:Submit(?: answers)?|Next|Confirm|Done)$/i;
 const IDLE_STATUS_BAR_RE = /Model:\s*\S+.*Context:|auto mode on|\?\s*for shortcuts/i;
+const BLOCKING_DIALOG_FOOTER_RE =
+  /(?:^|[·•|]\s*)(?:press\s+)?esc\s+to\s+(?:go\s+back|close|exit)\b/i;
+
+export function detectTmuxBlockingDialog(stdout: string): string | null {
+  if (!stdout || FINISHED_RE.test(stdout) || TRUST_PROMPT_RE.test(stdout)) return null;
+  const nonEmpty = stdout
+    .replace(/\r\n/g, "\n")
+    .split("\n")
+    .map((l) => l.trim())
+    .filter((l) => l !== "" && !DIVIDER_RE.test(l));
+  if (nonEmpty.length === 0) return null;
+  const tail = nonEmpty.slice(-6);
+  if (tail.some((l) => IDLE_STATUS_BAR_RE.test(l))) return null;
+  const footerCandidates = nonEmpty.slice(-3);
+  const hit = footerCandidates.find((l) => BLOCKING_DIALOG_FOOTER_RE.test(l));
+  return hit ?? null;
+}
 
 export function parseTmuxInteractivePrompt(stdout: string): TmuxInteractivePrompt | null {
   if (!stdout || FINISHED_RE.test(stdout) || TRUST_PROMPT_RE.test(stdout)) return null;
@@ -940,7 +958,12 @@ export function enrichSessionWithTmuxPrompt(
 async function inspectTmuxPane(
   tmuxBin: string,
   sessionName: string
-): Promise<{ state: TmuxDispatchState; snippet: string; interactivePrompt: TmuxInteractivePrompt | null }> {
+): Promise<{
+  state: TmuxDispatchState;
+  snippet: string;
+  interactivePrompt: TmuxInteractivePrompt | null;
+  blockingDialog: string | null;
+}> {
   const { stdout } = await run(tmuxBin, ["capture-pane", "-t", sessionName, "-p", "-S", "-45"]).catch(
     () => ({ stdout: "" })
   );
@@ -949,7 +972,9 @@ async function inspectTmuxPane(
     .map((l) => l.trim())
     .filter((l) => l !== "" && !/^[─━═\-]+$/.test(l));
   const snippet = lines.slice(-2).join(" · ").slice(0, 140);
-  if (FINISHED_RE.test(stdout)) return { state: "finished", snippet, interactivePrompt: null };
+  if (FINISHED_RE.test(stdout)) {
+    return { state: "finished", snippet, interactivePrompt: null, blockingDialog: null };
+  }
   if (TRUST_PROMPT_RE.test(stdout)) {
     const folderMatch = stdout.match(/Accessing workspace:\s*\n+\s*(\/[^\n]+)/i) ??
       stdout.match(/(?:directory|folder):\s*(\/[^\n]+)/i);
@@ -958,10 +983,12 @@ async function inspectTmuxPane(
       state: "needs_trust",
       snippet: folder ? `Confirmar confianza para ${folder}` : "Confirmar confianza de carpeta en CLI",
       interactivePrompt: null,
+      blockingDialog: null,
     };
   }
   const interactivePrompt = parseTmuxInteractivePrompt(stdout);
-  return { state: "running", snippet, interactivePrompt };
+  const blockingDialog = detectTmuxBlockingDialog(stdout);
+  return { state: "running", snippet, interactivePrompt, blockingDialog };
 }
 
 const dispatchHistoryCache = new Map<string, { mtimeMs: number; size: number; records: DispatchRecord[] }>();
@@ -1526,6 +1553,19 @@ export async function replyToTmuxDispatch(
   }
   if (pane.state === "finished") {
     throw new Error("La sesión CLI ya finalizó");
+  }
+  const liveClaude =
+    !pane.blockingDialog && cfg.claudeSessionsDir
+      ? await findLiveClaudeByTmux(cfg, tmuxSession).catch(() => null)
+      : null;
+  const claudeDialogOpen =
+    liveClaude !== null &&
+    liveClaude.status === "waiting" &&
+    /dialog/i.test(liveClaude.waitingFor);
+  if (pane.blockingDialog || claudeDialogOpen) {
+    throw new Error(
+      "La sesión tiene un diálogo abierto en la terminal (por ej. /mcp) y no puede recibir mensajes. Cerralo en tmux o usá «Reactivar forzado»."
+    );
   }
 
   await fs.mkdir(DISPATCH_DIR, { recursive: true, mode: 0o700 });
@@ -2310,6 +2350,54 @@ export interface ResumeSessionInput {
   projectPath: string | null;
   title?: string;
   name?: string;
+  tmuxSession?: string;
+}
+
+export interface ResumeSessionOptions {
+  force?: boolean;
+  /** Additional tmux session names known to belong to this session (e.g. matched via matchSessionsToTmux). */
+  knownTmuxSessions?: string[];
+  /** Internal/test override for dispatch history jsonl path. */
+  historyFile?: string;
+  /** Internal/test override for dispatch script directory. */
+  dispatchDir?: string;
+}
+
+export interface ResumeSessionResult {
+  dispatch: DispatchRecord;
+  reused: boolean;
+  forced: boolean;
+  killedTmuxSessions: string[];
+}
+
+export function collectForceKillTmuxTargets(
+  sessionId: string,
+  history: Pick<DispatchRecord, "sessionId" | "tmuxSession">[],
+  activeSessions: ReadonlySet<string>,
+  extraTargets: (string | undefined)[] = []
+): string[] {
+  const targets = new Set<string>();
+  for (const d of history) {
+    if (d.sessionId === sessionId && SAFE_TMUX_NAME_RE.test(d.tmuxSession) && activeSessions.has(d.tmuxSession)) {
+      targets.add(d.tmuxSession);
+    }
+  }
+  for (const raw of extraTargets) {
+    const t = typeof raw === "string" ? raw.trim() : "";
+    if (t && SAFE_TMUX_NAME_RE.test(t) && activeSessions.has(t)) {
+      targets.add(t);
+    }
+  }
+  return [...targets];
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
 }
 
 export function buildResumeCommand(
@@ -2358,8 +2446,9 @@ async function resolveProviderBinary(cfg: AppConfig, provider: DispatchProvider)
 
 export async function resumeSessionInTmux(
   cfg: AppConfig,
-  session: ResumeSessionInput
-): Promise<{ dispatch: DispatchRecord; reused: boolean }> {
+  session: ResumeSessionInput,
+  opts: ResumeSessionOptions = {}
+): Promise<ResumeSessionResult> {
   const provider = session.provider as DispatchProvider;
   if (!["antigravity", "claude", "codex"].includes(provider)) {
     throw new Error(`Proveedor no soportado para reactivar en tmux: ${session.provider}`);
@@ -2382,17 +2471,83 @@ export async function resumeSessionInTmux(
     );
   }
 
-  // Reuse an already-alive tmux dispatch explicitly linked to this sessionId.
-  const liveDispatches = await listLiveDispatches(cfg);
-  const existing = liveDispatches.find(
-    (d) =>
-      d.alive &&
-      d.tmuxState !== "finished" &&
-      d.tmuxState !== "ended" &&
-      d.sessionId === sessionId
-  );
-  if (existing) {
-    return { dispatch: existing, reused: true };
+  const force = opts.force === true;
+  const historyFile = opts.historyFile ?? HISTORY_FILE;
+  const dispatchDir = opts.dispatchDir ?? DISPATCH_DIR;
+  const killedTmuxSessions: string[] = [];
+
+  const [allHistory, activeSet] = await Promise.all([
+    readAllDispatchHistory(historyFile),
+    activeTmuxSessions(tmuxBin),
+  ]);
+
+  if (!force) {
+    // Reuse an already-alive tmux dispatch explicitly linked to this sessionId.
+    const linkedAlive = [...allHistory]
+      .reverse()
+      .filter((d) => d.sessionId === sessionId && activeSet.has(d.tmuxSession));
+    for (const d of linkedAlive) {
+      const info = await inspectTmuxPane(tmuxBin, d.tmuxSession);
+      if (info.state !== "finished") {
+        return {
+          dispatch: {
+            ...d,
+            alive: true,
+            tmuxState: info.state,
+            paneSnippet: info.snippet,
+            interactivePrompt: info.interactivePrompt,
+          },
+          reused: true,
+          forced: false,
+          killedTmuxSessions: [],
+        };
+      }
+    }
+  } else {
+    // Force-reactivate: cleanly tear down any existing Agent Board (ab-*) tmux sessions
+    // associated with this session before spawning a fresh --resume process.
+    const liveClaudeTmux =
+      provider === "claude" && cfg.claudeSessionsDir
+        ? await findLiveClaudeTmuxSessions(cfg, sessionId).catch(() => [])
+        : [];
+    const toKill = collectForceKillTmuxTargets(sessionId, allHistory, activeSet, [
+      session.tmuxSession,
+      ...(opts.knownTmuxSessions ?? []),
+      ...liveClaudeTmux,
+    ]);
+
+    if (toKill.length > 0) {
+      const { dispatchPids } = await scanTmuxPanesAndProcesses(tmuxBin).catch(() => ({
+        dispatchPids: new Map<string, Set<number>>(),
+      }));
+      const trackedPids = new Set<number>();
+      for (const name of toKill) {
+        const pids = dispatchPids.get(name);
+        if (pids) {
+          for (const pid of pids) trackedPids.add(pid);
+        }
+      }
+
+      for (const name of toKill) {
+        const killed = await run(tmuxBin, ["kill-session", "-t", name])
+          .then(() => true)
+          .catch(() => false);
+        if (killed) killedTmuxSessions.push(name);
+      }
+
+      if (killedTmuxSessions.length > 0 && trackedPids.size > 0) {
+        await delay(150);
+        for (const pid of trackedPids) {
+          if (pid === process.pid) continue;
+          if (!isPidAlive(pid)) continue;
+          try {
+            process.kill(pid, "SIGTERM");
+          } catch {
+            /* already exited or EPERM */
+          }
+        }
+      }
+    }
   }
 
   const binary = await resolveProviderBinary(cfg, provider);
@@ -2411,10 +2566,14 @@ export async function resumeSessionInTmux(
   const now = new Date();
   const dispatchId = `${now.getTime().toString(36)}-${crypto.randomBytes(3).toString("hex")}`;
   const tmuxSlug = slugify(sessionName || envName);
-  const tmuxSession = `ab-${provider === "antigravity" ? "agy" : provider}-${tmuxSlug}-${timeStampTag(now)}`;
+  const baseTmuxSession = `ab-${provider === "antigravity" ? "agy" : provider}-${tmuxSlug}-${timeStampTag(now)}`;
+  const tmuxSession =
+    activeSet.has(baseTmuxSession) || killedTmuxSessions.includes(baseTmuxSession)
+      ? `${baseTmuxSession}-${dispatchId.slice(-4)}`
+      : baseTmuxSession;
 
-  await fs.mkdir(DISPATCH_DIR, { recursive: true, mode: 0o700 });
-  const scriptFile = path.join(DISPATCH_DIR, `${dispatchId}.sh`);
+  await fs.mkdir(dispatchDir, { recursive: true, mode: 0o700 });
+  const scriptFile = path.join(dispatchDir, `${dispatchId}.sh`);
   const argv = buildResumeCommand(provider, binary, sessionId);
 
   const shellBin =
@@ -2459,14 +2618,15 @@ export async function resumeSessionInTmux(
     sessionId,
     cwd,
     tmuxSession,
-    promptPreview: "Sesión reactivada",
+    promptPreview: force ? "Sesión reactivada forzosamente" : "Sesión reactivada",
     url: "",
     alive: true,
     tmuxState: "running",
   };
 
-  await fs.appendFile(HISTORY_FILE, JSON.stringify(record) + "\n", { mode: 0o600 });
-  return { dispatch: record, reused: false };
+  await fs.mkdir(path.dirname(historyFile), { recursive: true, mode: 0o700 });
+  await fs.appendFile(historyFile, JSON.stringify(record) + "\n", { mode: 0o600 });
+  return { dispatch: record, reused: false, forced: force, killedTmuxSessions };
 }
 
 export async function readTailscaleSetup(cfg: AppConfig): Promise<TailscaleSetupInfo> {

@@ -30,6 +30,11 @@ interface CacheEntry {
 // changed: re-parsing it on every 5s refresh would read hundreds of MB for nothing.
 const cache = new Map<string, CacheEntry>();
 
+export function clearSessionParseCache(filePath?: string): void {
+  if (filePath) cache.delete(filePath);
+  else cache.clear();
+}
+
 interface Candidate {
   filePath: string;
   slug: string;
@@ -121,6 +126,8 @@ export interface ScanFleetOptions {
   historicalOutsideLiveWindow?: boolean;
   /** Optional override for dispatch history records (primarily for tests). */
   dispatchHistory?: DispatchRecord[];
+  /** When set, scan only candidates matching these session IDs (regardless of mtime window). */
+  onlySessionIds?: ReadonlySet<string>;
 }
 
 export interface ScanResult {
@@ -182,9 +189,21 @@ export async function scanFleet(cfg: AppConfig, opts: ScanFleetOptions = {}): Pr
   const cutoff = now - effectiveWindowHours * 3600_000;
   const forceEndedOutsideLive =
     opts.historicalOutsideLiveWindow ?? effectiveWindowHours > cfg.fleetWindowHours;
-  const candidates = [...claude, ...codex, ...antigravity].filter(
-    (c) => c.mtimeMs >= cutoff || liveByFileId.has(path.basename(c.filePath, ".jsonl"))
-  );
+  const candidateMatchesIds = (c: Candidate, ids: ReadonlySet<string>): boolean => {
+    if (c.provider === "antigravity") return ids.has(c.slug);
+    const base = path.basename(c.filePath, ".jsonl");
+    if (ids.has(base)) return true;
+    if (c.provider === "codex") {
+      for (const id of ids) {
+        if (base === id || base.endsWith(`-${id}`)) return true;
+      }
+    }
+    return false;
+  };
+  const candidates = [...claude, ...codex, ...antigravity].filter((c) => {
+    if (opts.onlySessionIds) return candidateMatchesIds(c, opts.onlySessionIds);
+    return c.mtimeMs >= cutoff || liveByFileId.has(path.basename(c.filePath, ".jsonl"));
+  });
 
   const parsed = await mapPool(candidates, 8, async (c): Promise<FleetSession | null> => {
     if (c.provider === "antigravity") {

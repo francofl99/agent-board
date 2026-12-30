@@ -104,6 +104,18 @@ export const openSessionInApp = (id: string, target?: string) =>
     body: JSON.stringify(target ? { target } : {}),
   });
 
+export const resumeSession = (id: string, opts: { force?: boolean } = {}) =>
+  req<{
+    ok: boolean;
+    reused: boolean;
+    forced?: boolean;
+    killedTmuxSessions?: string[];
+    dispatch: DispatchRecord;
+  }>(`/api/sessions/${encodeURIComponent(id)}/resume`, {
+    method: "POST",
+    body: JSON.stringify(opts.force ? { force: true } : {}),
+  });
+
 export const revealSessionFile = (id: string) =>
   req<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(id)}/reveal`, {
     method: "POST",

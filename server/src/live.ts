@@ -28,8 +28,8 @@ function alive(pid: number): boolean {
   }
 }
 
-export async function scanLiveClaude(cfg: AppConfig): Promise<Map<string, LiveProcess>> {
-  const out = new Map<string, LiveProcess>();
+async function scanAllLiveClaude(cfg: AppConfig): Promise<LiveProcess[]> {
+  const out: LiveProcess[] = [];
   const files = await fs.readdir(cfg.claudeSessionsDir).catch(() => [] as string[]);
   for (const f of files) {
     if (!f.endsWith(".json")) continue;
@@ -43,7 +43,7 @@ export async function scanLiveClaude(cfg: AppConfig): Promise<Map<string, LivePr
     }
     if (typeof o.pid !== "number" || typeof o.sessionId !== "string") continue;
     if (!alive(o.pid)) continue;
-    out.set(o.sessionId, {
+    out.push({
       pid: o.pid,
       sessionId: o.sessionId,
       cwd: o.cwd ?? "",
@@ -58,6 +58,38 @@ export async function scanLiveClaude(cfg: AppConfig): Promise<Map<string, LivePr
     });
   }
   return out;
+}
+
+export async function scanLiveClaude(cfg: AppConfig): Promise<Map<string, LiveProcess>> {
+  const out = new Map<string, LiveProcess>();
+  for (const proc of await scanAllLiveClaude(cfg)) {
+    out.set(proc.sessionId, proc);
+  }
+  return out;
+}
+
+/** Returns all live tmux session names registered by Claude processes for a given sessionId. */
+export async function findLiveClaudeTmuxSessions(cfg: AppConfig, sessionId: string): Promise<string[]> {
+  const names = new Set<string>();
+  for (const proc of await scanAllLiveClaude(cfg)) {
+    if (proc.sessionId !== sessionId || !proc.tmux) continue;
+    const sessName = proc.tmux.split(":")[0]?.trim();
+    if (sessName) names.add(sessName);
+  }
+  return [...names];
+}
+
+/** Returns a live Claude process attached to the given tmux session (e.g. "ab-claude-..."). */
+export async function findLiveClaudeByTmux(cfg: AppConfig, tmuxSession: string): Promise<LiveProcess | null> {
+  const base = tmuxSession.split(":")[0]?.trim();
+  if (!base) return null;
+  for (const proc of await scanAllLiveClaude(cfg)) {
+    if (!proc.tmux) continue;
+    if (proc.tmux === tmuxSession || proc.tmux.split(":")[0]?.trim() === base) {
+      return proc;
+    }
+  }
+  return null;
 }
 
 export interface CodexIndexEntry {

@@ -402,20 +402,24 @@ async function startMockNode(token: string) {
     }
 
     if (u.pathname === "/api/sessions/agy-1/resume" && req.method === "POST") {
+      const parsed = (body && typeof body === "object" ? body : {}) as { force?: boolean };
+      const forced = parsed.force === true;
       res.end(
         JSON.stringify({
           ok: true,
           reused: false,
+          forced,
+          killedTmuxSessions: forced ? ["ab-agy-agent-board-190000"] : [],
           dispatch: {
-            id: "d-resume-1",
+            id: forced ? "d-resume-force-1" : "d-resume-1",
             at: "2026-12-19T19:45:00.000Z",
             provider: "antigravity",
             environmentId: "dir:/home/franco/Projects/agent-board",
             environmentName: "agent-board",
             sessionId: "agy-1",
             cwd: "/home/franco/Projects/agent-board",
-            tmuxSession: "ab-agy-agent-board-194500",
-            promptPreview: "Sesión reactivada",
+            tmuxSession: forced ? "ab-agy-agent-board-194501" : "ab-agy-agent-board-194500",
+            promptPreview: forced ? "Sesión reactivada forzosamente" : "Sesión reactivada",
             url: "",
             alive: true,
             tmuxState: "running",
@@ -534,9 +538,18 @@ test("remote federation end-to-end against mock node server", async () => {
 
     const resumed = await proxyRemoteSessionResume(remote, "agy-1");
     assert.equal(resumed.reused, false);
+    assert.equal(resumed.forced, false);
+    assert.deepEqual(resumed.killedTmuxSessions, []);
     assert.equal(resumed.dispatch.hostId, "pop-os");
     assert.equal(resumed.dispatch.tmuxSession, "remote:pop-os:ab-agy-agent-board-194500");
     assert.equal(resumed.dispatch.sessionId, "remote:pop-os:agy-1");
+
+    const forcedResume = await proxyRemoteSessionResume(remote, "agy-1", { force: true });
+    assert.equal(forcedResume.reused, false);
+    assert.equal(forcedResume.forced, true);
+    assert.deepEqual(forcedResume.killedTmuxSessions, ["remote:pop-os:ab-agy-agent-board-190000"]);
+    assert.equal(forcedResume.dispatch.tmuxSession, "remote:pop-os:ab-agy-agent-board-194501");
+    assert.equal(forcedResume.dispatch.sessionId, "remote:pop-os:agy-1");
 
     const userSaved = await proxyRemoteSessionUser(remote, "agy-1", { dismissed: true });
     assert.equal(userSaved.dismissedAt, "2026-12-18T19:10:00.000Z");

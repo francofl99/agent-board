@@ -371,6 +371,12 @@ html.edge-notch body { overflow: hidden; }
 .lgrouphead .nm { letter-spacing: 0.09em; text-transform: uppercase; color: var(--dim2); }
 .lgrouphead.wait .nm { color: var(--wait-ink); }
 .lgrouphead.work .nm { color: var(--ok-ink); }
+.lgrouphead.ended .nm { color: var(--dim2); }
+.lgrouphead.toggle {
+  width: 100%; border: none; background: transparent; cursor: pointer; text-align: left;
+}
+.lgrouphead.toggle:hover .nm { color: var(--txt); }
+.lgrouphead.toggle .chev { color: var(--dim2); font-size: 11px; }
 .lgrouphead .n { color: var(--ended); }
 .lgrouphead .rule { flex: 1; height: 1px; background: var(--line); }
 .lgrouphead.proj .lproj { font-size: 13px; font-weight: 600; }
@@ -384,6 +390,10 @@ html.edge-notch body { overflow: hidden; }
 .lrow.open { border-radius: 18px; }
 .lrow.wait { background: var(--wait-row); }
 .lrow.work { background: var(--ok-row); }
+.lrow.ended { background: var(--bg); opacity: 0.78; }
+.lrow.ended:hover, .lrow.ended.sel { opacity: 1; }
+.lrow.ended .ldot { background: var(--ended); }
+.lcheck-spacer { width: 18px; height: 18px; flex: none; }
 .lrow.sel { box-shadow: inset 0 0 0 1px var(--line2); }
 .lrow.wait.sel { box-shadow: inset 0 0 0 1px var(--wait-line); }
 .lrow.work.sel { box-shadow: inset 0 0 0 1px var(--ok-line); }
@@ -789,6 +799,7 @@ html.edge-notch body { overflow: hidden; }
 }
 .md-pill.wait { background: var(--wait-row); color: var(--wait-ink); border: 1px solid var(--wait-line); }
 .md-pill.work { background: var(--ok-row); color: var(--ok-ink); border: 1px solid var(--ok-line); }
+.md-pill.ended { background: var(--bg2); color: var(--dim2); border: 1px solid var(--line); }
 .md-det-cost { font-size: 11.5px; color: var(--dim2); white-space: nowrap; }
 .md-det-who { font-size: 12px; color: var(--dim); }
 .md-det-title { margin: 0; font-size: 16px; font-weight: 600; line-height: 1.35; color: var(--txt); word-break: break-word; }
@@ -804,10 +815,16 @@ html.edge-notch body { overflow: hidden; }
 .md-det-acts button.primary {
   background: var(--acc); border-color: var(--acc); color: var(--acc-ink); font-weight: 600;
 }
+.md-det-acts button.warn {
+  border-color: var(--wait-line); color: var(--wait-ink); background: var(--wait-row);
+}
+.md-det-acts button.warn:hover { border-color: var(--wait-ink); color: var(--wait-ink); }
+.md-det-acts button:disabled { opacity: 0.55; cursor: not-allowed; }
 .md-det-acts button.ghost { background: none; border-color: transparent; color: var(--dim2); }
 .md-det-acts button.ghost:hover { background: var(--bg2); color: var(--txt); }
 .md-det-acts kbd { font-family: var(--mono); font-size: 10.5px; opacity: 0.65; }
 .md-det-fb { font-size: 11px; color: var(--ok-ink); }
+.md-det-fb.err { color: var(--wait-ink); }
 
 .md-det-body {
   flex: 1; min-height: 0; overflow-y: auto; padding: 16px 18px 28px;
@@ -1649,8 +1666,25 @@ button.tm-proj-pill:hover { border-color: var(--line2); background: var(--bg3); 
 }
 .msheet-strip.wait { background: var(--wait-row); color: var(--wait-ink); }
 .msheet-strip.work { background: var(--ok-row); color: var(--ok-ink); }
-.msheet-strip-left { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; }
+.msheet-strip.ended { background: var(--bg2); color: var(--dim); }
+.msheet-strip-left { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; min-width: 0; }
+.msheet-strip-right { display: inline-flex; align-items: center; gap: 8px; flex: none; }
 .msheet-strip-meta { font-size: 12px; opacity: 0.85; flex: none; }
+.msheet-force-btn {
+  padding: 4px 10px; border-radius: 99px; border: 1px solid currentColor;
+  background: transparent; color: inherit; font-size: 12px; font-weight: 600;
+  cursor: pointer; white-space: nowrap; opacity: 0.9;
+}
+.msheet-force-btn:disabled { opacity: 0.45; cursor: not-allowed; }
+.msheet-resume-msg {
+  padding: 8px 16px; font-size: 12.5px; border-bottom: 1px solid var(--line);
+}
+.msheet-resume-msg.ok { background: var(--ok-row); color: var(--ok-ink); }
+.msheet-resume-msg.err { background: var(--wait-row); color: var(--wait-ink); }
+.msheet-readonly-msg { margin-bottom: 10px; }
+.mgroup-toggle {
+  width: 100%; border: none; background: transparent; cursor: pointer; padding: 0; text-align: left;
+}
 
 .msheet-body {
   flex: 1; overflow-y: auto; padding: 16px;
