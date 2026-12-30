@@ -80,6 +80,7 @@ import {
   fetchAllRemoteFleets,
   fetchAllRemoteMetrics,
   fetchAllRemoteSessionHistory,
+  fetchAllRemoteVpn,
   fetchRemoteDetail,
   fetchRemoteDispatchOptions,
   getCachedRemoteStatus,
@@ -108,8 +109,19 @@ import {
   selectHomeRemote,
   testRemoteConnection,
   triggerRemotePowerAction,
+  triggerRemoteVpnAction,
   validateRemoteUrl,
 } from "./remotes.js";
+import {
+  buildVpnFleetState,
+  getNodeVpnState,
+  isVpnSwitchInFlight,
+  orchestrateVpnSwitch,
+  parseVpnAction,
+  runNodeVpnAction,
+  VpnActionError,
+  type VpnHostEntry,
+} from "./vpn.js";
 import {
   copyCredentialBetweenHosts,
   getHubCredentialsOverview,
@@ -769,6 +781,154 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         e instanceof RemoteFetchError && e.status && [400, 401, 403, 404, 501].includes(e.status)
           ? e.status
           : 502;
+      json(res, status, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  // --- picallex-vpn status & cross-server switcher ---
+  if (p === "/api/node/vpn" && req.method === "GET") {
+    json(res, 200, await getNodeVpnState());
+    return;
+  }
+
+  if (p === "/api/node/vpn" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const action = parseVpnAction(body?.action);
+    if (!action) {
+      json(res, 400, { error: "Acción VPN inválida (up, down o sync)" });
+      return;
+    }
+    try {
+      const vpn = await runNodeVpnAction(action);
+      json(res, 200, { ok: true, action, vpn });
+    } catch (e) {
+      const status = e instanceof VpnActionError ? e.status : 502;
+      json(res, status, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/vpn" && req.method === "GET") {
+    const localOnly = url.searchParams.get("localOnly") === "1";
+    const appCfg = localOnly ? null : await loadAppConfig();
+    const localName = process.platform === "darwin" ? "Mac" : os.hostname();
+    const [localVpn, remoteEntries] = await Promise.all([
+      getNodeVpnState(),
+      localOnly || !appCfg ? Promise.resolve([]) : fetchAllRemoteVpn(appCfg.remotes),
+    ]);
+    const localEntry: VpnHostEntry = {
+      id: "local",
+      name: localName,
+      isLocal: true,
+      online: true,
+      vpn: localVpn,
+    };
+    json(res, 200, buildVpnFleetState([localEntry, ...remoteEntries], isVpnSwitchInFlight()));
+    return;
+  }
+
+  if (p === "/api/vpn/switch" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const target = typeof body?.target === "string" ? body.target.trim() : "";
+    if (!target) {
+      json(res, 400, { error: "Falta indicar el servidor destino (target)" });
+      return;
+    }
+    const appCfg = await loadAppConfig();
+    const localName = process.platform === "darwin" ? "Mac" : os.hostname();
+    try {
+      const result = await orchestrateVpnSwitch(target, {
+        readHosts: async () => {
+          const [localVpn, remoteEntries] = await Promise.all([
+            getNodeVpnState(),
+            fetchAllRemoteVpn(appCfg.remotes),
+          ]);
+          return [
+            { id: "local", name: localName, isLocal: true, online: true, vpn: localVpn },
+            ...remoteEntries,
+          ];
+        },
+        runAction: async (hostId, action) => {
+          if (hostId === "local") return runNodeVpnAction(action);
+          const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+          if (!remote) throw new VpnActionError(`Servidor remoto no encontrado: ${hostId}`, 404);
+          try {
+            return await triggerRemoteVpnAction(remote, action);
+          } catch (e) {
+            const status =
+              e instanceof RemoteFetchError && e.status && [400, 401, 403, 404, 409, 501, 503].includes(e.status)
+                ? e.status
+                : 502;
+            throw new VpnActionError((e as Error).message, status);
+          }
+        },
+      });
+      json(res, 200, result);
+    } catch (e) {
+      const status = e instanceof VpnActionError ? e.status : 502;
+      json(res, status, { error: (e as Error).message });
+    }
+    return;
+  }
+
+  if (p === "/api/vpn/sync" && req.method === "POST") {
+    if (!fromBoard(req, cfgPort) && !authedRemote) {
+      json(res, 403, { error: "forbidden" });
+      return;
+    }
+    const body = await readBody(req);
+    const requestedHostId = typeof body?.hostId === "string" ? body.hostId.trim() : "";
+    const appCfg = await loadAppConfig();
+    const localName = process.platform === "darwin" ? "Mac" : os.hostname();
+    try {
+      const [localVpn, remoteEntries] = await Promise.all([
+        getNodeVpnState(),
+        fetchAllRemoteVpn(appCfg.remotes),
+      ]);
+      const currentHosts: VpnHostEntry[] = [
+        { id: "local", name: localName, isLocal: true, online: true, vpn: localVpn },
+        ...remoteEntries,
+      ];
+      const fleet = buildVpnFleetState(currentHosts, isVpnSwitchInFlight());
+      const hostId = requestedHostId || fleet.activeHostId || "local";
+      if (hostId === "local") {
+        await runNodeVpnAction("sync");
+      } else {
+        const remote = appCfg.remotes.find((r) => r.id === hostId && r.enabled);
+        if (!remote) {
+          json(res, 404, { error: `Servidor remoto no encontrado: ${hostId}` });
+          return;
+        }
+        await triggerRemoteVpnAction(remote, "sync");
+      }
+      const [nextLocal, nextRemotes] = await Promise.all([
+        getNodeVpnState(),
+        fetchAllRemoteVpn(appCfg.remotes),
+      ]);
+      json(res, 200, {
+        ok: true,
+        hostId,
+        state: buildVpnFleetState(
+          [{ id: "local", name: localName, isLocal: true, online: true, vpn: nextLocal }, ...nextRemotes],
+          isVpnSwitchInFlight()
+        ),
+      });
+    } catch (e) {
+      const status =
+        e instanceof VpnActionError
+          ? e.status
+          : e instanceof RemoteFetchError && e.status && [400, 401, 403, 404, 409, 501, 503].includes(e.status)
+            ? e.status
+            : 502;
       json(res, status, { error: (e as Error).message });
     }
     return;

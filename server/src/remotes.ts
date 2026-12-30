@@ -23,6 +23,7 @@ import type { NodeProcessesPayload, NodeProcessSummary, ProcessTransferPayload }
 import type { SessionFilePayload } from "./session-file.js";
 import type { Sent, SlackTarget } from "./slack.js";
 import type { FleetSession } from "./types.js";
+import type { NodeVpnState, VpnAction, VpnHostEntry } from "./vpn.js";
 
 export class RemoteFetchError extends Error {
   status?: number;
@@ -1330,4 +1331,53 @@ export async function proxyRemoteHome(
     contentType: res.headers.get("content-type") ?? "application/json; charset=utf-8",
     raw,
   };
+}
+
+export async function fetchRemoteVpn(
+  remote: RemoteHostConfig,
+  timeoutMs = 3500
+): Promise<VpnHostEntry> {
+  if (!remote.enabled) {
+    return { id: remote.id, name: remote.name, isLocal: false, online: false, vpn: null };
+  }
+  try {
+    const vpn = await remoteFetchJson<NodeVpnState>(
+      remote.url,
+      remote.token,
+      "/api/node/vpn",
+      { method: "GET" },
+      timeoutMs
+    );
+    return { id: remote.id, name: remote.name, isLocal: false, online: true, vpn };
+  } catch (e) {
+    return {
+      id: remote.id,
+      name: remote.name,
+      isLocal: false,
+      online: false,
+      vpn: null,
+      error: (e as Error).message,
+    };
+  }
+}
+
+export async function fetchAllRemoteVpn(remotes: RemoteHostConfig[]): Promise<VpnHostEntry[]> {
+  const enabled = remotes.filter((r) => r.enabled);
+  if (enabled.length === 0) return [];
+  return Promise.all(enabled.map((r) => fetchRemoteVpn(r)));
+}
+
+export async function triggerRemoteVpnAction(
+  remote: RemoteHostConfig,
+  action: VpnAction
+): Promise<NodeVpnState> {
+  const timeoutMs = action === "sync" ? 30_000 : 18_000;
+  const out = await remoteFetchJson<{ ok: boolean; vpn: NodeVpnState }>(
+    remote.url,
+    remote.token,
+    "/api/node/vpn",
+    { method: "POST", body: JSON.stringify({ action }) },
+    timeoutMs
+  );
+  return out.vpn;
 }
