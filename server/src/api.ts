@@ -68,7 +68,7 @@ import {
   type OpenTarget,
 } from "./open.js";
 import {
-  checkNodeSuspendSupport,
+  checkNodePowerSupport,
   parseNodePowerAction,
   scheduleNodePowerAction,
 } from "./power.js";
@@ -698,16 +698,22 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const body = await readBody(req);
     const action = parseNodePowerAction(body?.action);
     if (!action) {
-      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend)" });
+      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend o poweroff)" });
       return;
     }
-    const check = await checkNodeSuspendSupport();
+    const check = await checkNodePowerSupport(action);
     if (!check.ok) {
-      json(res, check.status, { error: check.error ?? "No se puede suspender este servidor" });
+      json(res, check.status, {
+        error:
+          check.error ??
+          (action === "poweroff"
+            ? "No se puede apagar este servidor"
+            : "No se puede suspender este servidor"),
+      });
       return;
     }
     const scheduled = scheduleNodePowerAction(action, {
-      beforeSuspend: isHomeConfigured() ? prepareHomeForSuspend : undefined,
+      beforeAction: isHomeConfigured() ? prepareHomeForSuspend : undefined,
     });
     json(res, 202, {
       ok: true,
@@ -736,7 +742,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const body = await readBody(req);
     const action = parseNodePowerAction(body?.action);
     if (!action) {
-      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend)" });
+      json(res, 400, { error: "Acción de energía inválida (solo se permite suspend o poweroff)" });
       return;
     }
     const appCfg = await loadAppConfig();

@@ -2,16 +2,18 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   _resetPowerScheduleForTests,
+  checkNodePowerSupport,
   checkNodeSuspendSupport,
   parseLogindCapability,
   parseNodePowerAction,
   scheduleNodePowerAction,
 } from "./power.js";
 
-test("parseNodePowerAction only accepts suspend", () => {
+test("parseNodePowerAction accepts suspend and poweroff", () => {
   assert.equal(parseNodePowerAction("suspend"), "suspend");
   assert.equal(parseNodePowerAction("  SUSPEND "), "suspend");
-  assert.equal(parseNodePowerAction("poweroff"), null);
+  assert.equal(parseNodePowerAction("poweroff"), "poweroff");
+  assert.equal(parseNodePowerAction("  POWEROFF "), "poweroff");
   assert.equal(parseNodePowerAction("reboot"), null);
   assert.equal(parseNodePowerAction(""), null);
   assert.equal(parseNodePowerAction(null), null);
@@ -132,5 +134,56 @@ test("scheduleNodePowerAction awaits beforeSuspend hook before running suspend c
 
   await new Promise((r) => setTimeout(r, 70));
   assert.deepEqual(order, ["hook-start", "hook-end", "run:systemctl"]);
+  _resetPowerScheduleForTests();
+});
+
+test("checkNodePowerSupport checks CanPowerOff on linux and rejects darwin", async () => {
+  let calledMethod = "";
+  const yes = await checkNodePowerSupport("poweroff", {
+    platform: "linux",
+    run: async (_file, args) => {
+      calledMethod = args[args.length - 1] ?? "";
+      return { stdout: 's "yes"\n', stderr: "" };
+    },
+  });
+  assert.equal(yes.ok, true);
+  assert.equal(calledMethod, "CanPowerOff");
+
+  const challenge = await checkNodePowerSupport("poweroff", {
+    platform: "linux",
+    run: async () => ({ stdout: 's "challenge"\n', stderr: "" }),
+  });
+  assert.equal(challenge.ok, false);
+  assert.equal(challenge.status, 403);
+  assert.match(challenge.error ?? "", /polkit/i);
+
+  const mac = await checkNodePowerSupport("poweroff", { platform: "darwin" });
+  assert.equal(mac.ok, false);
+  assert.equal(mac.status, 501);
+});
+
+test("scheduleNodePowerAction runs systemctl poweroff on linux", async () => {
+  _resetPowerScheduleForTests();
+  const calls: { file: string; args: string[] }[] = [];
+
+  const res = scheduleNodePowerAction("poweroff", {
+    platform: "linux",
+    delayMs: 10,
+    nowMs: 9000,
+    run: async (file, args) => {
+      calls.push({ file, args });
+      return { stdout: "", stderr: "" };
+    },
+  });
+  assert.equal(res.scheduled, true);
+  assert.equal(res.alreadyScheduled, false);
+
+  await new Promise((r) => setTimeout(r, 40));
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0], {
+    file: "systemctl",
+    args: ["poweroff", "--no-ask-password"],
+  });
+
   _resetPowerScheduleForTests();
 });

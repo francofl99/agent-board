@@ -426,8 +426,16 @@ async function startMockNode(token: string) {
     }
 
     if (u.pathname === "/api/node/power" && req.method === "POST") {
+      const parsed = (body && typeof body === "object" ? body : {}) as { action?: string };
       res.writeHead(202, { "content-type": "application/json" });
-      res.end(JSON.stringify({ ok: true, action: "suspend", scheduled: true, hostname: "pop-os" }));
+      res.end(
+        JSON.stringify({
+          ok: true,
+          action: parsed.action ?? "suspend",
+          scheduled: true,
+          hostname: "pop-os",
+        })
+      );
       return;
     }
 
@@ -534,13 +542,18 @@ test("remote federation end-to-end against mock node server", async () => {
     assert.equal(userSaved.dismissedAt, "2026-12-18T19:10:00.000Z");
     assert.ok(mock.requests.some((r) => r.method === "PATCH" && r.url === "/api/sessions/agy-1/user"));
 
-    // 5b. Remote power action (suspend)
+    // 5b. Remote power actions (suspend & poweroff)
     const suspended = await triggerRemotePowerAction(remote, "suspend");
     assert.equal(suspended.ok, true);
     assert.equal(suspended.remoteId, "pop-os");
     assert.equal(suspended.action, "suspend");
     assert.equal(suspended.scheduled, true);
     assert.equal(suspended.hostname, "pop-os");
+
+    const poweredOff = await triggerRemotePowerAction(remote, "poweroff");
+    assert.equal(poweredOff.ok, true);
+    assert.equal(poweredOff.action, "poweroff");
+    assert.equal(poweredOff.scheduled, true);
     assert.ok(mock.requests.some((r) => r.method === "POST" && r.url === "/api/node/power"));
 
     // 6. Disabled remote returns empty without hitting network

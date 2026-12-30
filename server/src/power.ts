@@ -1,6 +1,6 @@
 import { execFile } from "node:child_process";
 
-export type NodePowerAction = "suspend";
+export type NodePowerAction = "suspend" | "poweroff";
 
 export interface ExecOutput {
   stdout: string;
@@ -45,7 +45,7 @@ function defaultRun(file: string, args: string[], timeoutMs: number): Promise<Ex
 export function parseNodePowerAction(raw: unknown): NodePowerAction | null {
   if (typeof raw !== "string") return null;
   const clean = raw.trim().toLowerCase();
-  return clean === "suspend" ? "suspend" : null;
+  return clean === "suspend" || clean === "poweroff" ? clean : null;
 }
 
 export function parseLogindCapability(stdout: string): string | null {
@@ -53,14 +53,25 @@ export function parseLogindCapability(stdout: string): string | null {
   return m ? m[1].trim().toLowerCase() : null;
 }
 
-export async function checkNodeSuspendSupport(opts?: {
-  platform?: NodeJS.Platform;
-  run?: ExecRunner;
-}): Promise<PowerCheckResult> {
+export async function checkNodePowerSupport(
+  action: NodePowerAction,
+  opts?: {
+    platform?: NodeJS.Platform;
+    run?: ExecRunner;
+  }
+): Promise<PowerCheckResult> {
   const platform = opts?.platform ?? process.platform;
   const run = opts?.run ?? defaultRun;
+  const isPoweroff = action === "poweroff";
 
   if (platform === "darwin") {
+    if (isPoweroff) {
+      return {
+        ok: false,
+        status: 501,
+        error: "Apagado remoto no soportado en macOS",
+      };
+    }
     return { ok: true, status: 200 };
   }
 
@@ -68,7 +79,7 @@ export async function checkNodeSuspendSupport(opts?: {
     return {
       ok: false,
       status: 501,
-      error: `Suspensión no soportada en ${platform}`,
+      error: `${isPoweroff ? "Apagado" : "Suspensión"} no soportado en ${platform}`,
     };
   }
 
@@ -80,7 +91,7 @@ export async function checkNodeSuspendSupport(opts?: {
         "org.freedesktop.login1",
         "/org/freedesktop/login1",
         "org.freedesktop.login1.Manager",
-        "CanSuspend",
+        isPoweroff ? "CanPowerOff" : "CanSuspend",
       ],
       2500
     );
@@ -90,14 +101,18 @@ export async function checkNodeSuspendSupport(opts?: {
       return {
         ok: false,
         status: 403,
-        error: "Suspender requiere permisos sin contraseña (polkit) en este servidor",
+        error: isPoweroff
+          ? "Apagar requiere permisos sin contraseña (polkit) en este servidor"
+          : "Suspender requiere permisos sin contraseña (polkit) en este servidor",
       };
     }
     if (cap === "no" || cap === "na") {
       return {
         ok: false,
         status: 501,
-        error: "Este servidor no soporta suspensión",
+        error: isPoweroff
+          ? "Este servidor no soporta apagado remoto"
+          : "Este servidor no soporta suspensión",
       };
     }
   } catch {
@@ -116,12 +131,20 @@ export async function checkNodeSuspendSupport(opts?: {
   }
 }
 
+export async function checkNodeSuspendSupport(opts?: {
+  platform?: NodeJS.Platform;
+  run?: ExecRunner;
+}): Promise<PowerCheckResult> {
+  return checkNodePowerSupport("suspend", opts);
+}
+
 export function scheduleNodePowerAction(
   action: NodePowerAction,
   opts?: {
     delayMs?: number;
     platform?: NodeJS.Platform;
     run?: ExecRunner;
+    beforeAction?: () => Promise<void>;
     beforeSuspend?: () => Promise<void>;
     onError?: (err: Error) => void;
     nowMs?: number;
@@ -135,26 +158,28 @@ export function scheduleNodePowerAction(
   const delayMs = Math.max(0, opts?.delayMs ?? DEFAULT_DELAY_MS);
   const platform = opts?.platform ?? process.platform;
   const run = opts?.run ?? defaultRun;
-  const beforeSuspend = opts?.beforeSuspend;
+  const beforeAction = opts?.beforeAction ?? opts?.beforeSuspend;
   const onError =
     opts?.onError ?? ((err: Error) => console.error(`[power] ${action} failed: ${err.message}`));
 
-  // Reserve a generous dedupe window while optional pre-suspend hooks (e.g. turning off lights) run.
-  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + (beforeSuspend ? 10_000 : 1000));
+  // Reserve a generous dedupe window while optional pre-action hooks (e.g. turning off lights) run.
+  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + (beforeAction ? 10_000 : 1000));
 
   const timer = setTimeout(() => {
     void (async () => {
-      if (beforeSuspend) {
+      if (beforeAction) {
         try {
-          await beforeSuspend();
+          await beforeAction();
         } catch (err) {
           onError(err instanceof Error ? err : new Error(String(err)));
         }
       }
       const cmd: [string, string[]] =
-        platform === "darwin"
-          ? ["pmset", ["sleepnow"]]
-          : ["systemctl", ["suspend", "--no-ask-password"]];
+        action === "poweroff"
+          ? ["systemctl", ["poweroff", "--no-ask-password"]]
+          : platform === "darwin"
+            ? ["pmset", ["sleepnow"]]
+            : ["systemctl", ["suspend", "--no-ask-password"]];
       try {
         await run(cmd[0], cmd[1], 10_000);
       } catch (err) {
