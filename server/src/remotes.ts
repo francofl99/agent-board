@@ -669,25 +669,44 @@ export async function proxyRemoteSessionUser(
 
 export async function proxyRemoteSessionResume(
   remote: RemoteHostConfig,
-  rawSessionId: string
-): Promise<{ dispatch: DispatchRecord; reused: boolean }> {
-  const res = await remoteFetchJson<{ ok: boolean; dispatch: DispatchRecord; reused?: boolean }>(
+  rawSessionId: string,
+  opts: { force?: boolean } = {}
+): Promise<{
+  dispatch: DispatchRecord;
+  reused: boolean;
+  forced: boolean;
+  killedTmuxSessions: string[];
+}> {
+  const res = await remoteFetchJson<{
+    ok: boolean;
+    dispatch: DispatchRecord;
+    reused?: boolean;
+    forced?: boolean;
+    killedTmuxSessions?: string[];
+  }>(
     remote.url,
     remote.token,
     `/api/sessions/${encodeURIComponent(rawSessionId)}/resume`,
     {
       method: "POST",
-      body: "{}",
+      body: JSON.stringify(opts.force ? { force: true } : {}),
     },
     15_000
   );
   const decorated = decorateRemoteDispatch(remote, res.dispatch);
+  const killedTmuxSessions = Array.isArray(res.killedTmuxSessions)
+    ? res.killedTmuxSessions
+        .filter((x): x is string => typeof x === "string" && x.trim() !== "")
+        .map((x) => encodeRemoteId(remote.id, x))
+    : [];
   return {
     dispatch: {
       ...decorated,
       sessionId: encodeRemoteId(remote.id, rawSessionId),
     },
     reused: Boolean(res.reused),
+    forced: Boolean(res.forced ?? opts.force),
+    killedTmuxSessions,
   };
 }
 

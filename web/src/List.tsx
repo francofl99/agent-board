@@ -6,6 +6,7 @@ import {
   openLink,
   openSessionInApp,
   respondToDispatchTrust,
+  resumeSession,
   revealSessionFile,
 } from "./api";
 import { ago, clock, duration, shortModel, tokens, usd } from "./format";
@@ -18,6 +19,7 @@ import {
   firstLine,
   groupByProject,
   groupByStatus,
+  isLive,
   lastAgentText,
   plain,
   projectHue,
@@ -56,9 +58,13 @@ function Project({ name }: { name: string }) {
   );
 }
 
-type Kind = "wait" | "work";
+type Kind = "wait" | "work" | "ended";
 
-const kindOf = (s: Session): Kind => (s.liveStatus === "waiting_input" ? "wait" : "work");
+const kindOf = (s: Session): Kind =>
+  !isLive(s) ? "ended" : s.liveStatus === "waiting_input" ? "wait" : "work";
+
+const canResumeInTmux = (s: Session): boolean =>
+  s.provider === "claude" || s.provider === "codex" || s.provider === "antigravity";
 
 function hint(s: Session, kind: Kind): string {
   const pq = s.pendingQuestion;
@@ -120,10 +126,13 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
   const [detail, setDetail] = useState<DetailResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [feedback, setFeedback] = useState("");
+  const [feedbackErr, setFeedbackErr] = useState(false);
+  const [resuming, setResuming] = useState<"idle" | "normal" | "force">("idle");
   const [showTools, setShowTools] = useState(false);
 
   useEffect(() => {
     setShowTools(false);
+    setResuming("idle");
   }, [s?.id]);
 
   useEffect(() => {
@@ -134,6 +143,7 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
     let live = true;
     setLoading(true);
     setFeedback("");
+    setFeedbackErr(false);
     getDetail(s.id).then(
       (d) => {
         if (!live) return;
@@ -183,11 +193,51 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
 
   const handleOpen = async (target?: string) => {
     setFeedback("");
+    setFeedbackErr(false);
     try {
       await openSessionInApp(s.id, target);
       setFeedback("Sesión abierta");
     } catch (e) {
+      setFeedbackErr(true);
       setFeedback((e as Error).message);
+    }
+  };
+
+  const handleResume = async (force: boolean) => {
+    if (resuming !== "idle") return;
+    if (
+      force &&
+      !window.confirm(
+        `¿Reactivar forzosamente «${s.name}»?\n\nSe cerrará cualquier proceso tmux anterior de esta sesión y se abrirá uno nuevo con --resume.`
+      )
+    ) {
+      return;
+    }
+    setResuming(force ? "force" : "normal");
+    setFeedback("");
+    setFeedbackErr(false);
+    try {
+      const res = await resumeSession(s.id, { force });
+      const tmuxLabel = displayTmuxName(res.dispatch.tmuxSession);
+      if (force) {
+        const killed = res.killedTmuxSessions?.length ?? 0;
+        setFeedback(
+          killed > 0
+            ? `Sesión reactivada forzosamente en ${tmuxLabel} (${killed} tmux anterior cerrado)`
+            : `Sesión reactivada forzosamente en ${tmuxLabel}`
+        );
+      } else {
+        setFeedback(
+          res.reused ? `Tmux activo reutilizado (${tmuxLabel})` : `Sesión reactivada en ${tmuxLabel}`
+        );
+      }
+      onRefresh?.();
+      window.setTimeout(() => onRefresh?.(), 1200);
+    } catch (e) {
+      setFeedbackErr(true);
+      setFeedback((e as Error).message);
+    } finally {
+      setResuming("idle");
     }
   };
 
@@ -195,8 +245,10 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
     if (s.hostName) {
       try {
         await navigator.clipboard.writeText(s.projectPath || s.filePath);
+        setFeedbackErr(false);
         setFeedback(`Ruta copiada (${s.hostName})`);
       } catch {
+        setFeedbackErr(false);
         setFeedback(s.projectPath || s.filePath);
       }
       return;
@@ -209,13 +261,24 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
   };
 
   const totalTokens = s.tokensIn + s.tokensOut + s.cacheReadTokens + s.cacheWriteTokens;
+  const inactive = kind === "ended";
+  const resumable = canResumeInTmux(s);
+  const statusLabel = inactive
+    ? s.dismissed
+      ? "Cerrada"
+      : s.liveStatus === "idle"
+        ? "Inactiva"
+        : "Finalizada"
+    : kind === "wait"
+      ? "Te espera"
+      : "Trabajando";
 
   return (
     <aside className="md-detail" aria-label="Detalle de sesión">
       <div className="md-det-head">
         <div className="md-det-top">
           <span className={`md-pill ${kind}`}>
-            {kind === "wait" ? "Te espera" : "Trabajando"} · hace {ago(s.lastActivity)}
+            {statusLabel} · hace {ago(s.lastActivity)}
           </span>
           <span className={`tm-prov-pill ${s.provider}`}>
             <ProviderIcon provider={s.provider} size={11} />
@@ -250,15 +313,26 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
               className="primary"
               onClick={async () => {
                 setFeedback("");
+                setFeedbackErr(false);
                 try {
                   await attachDispatch(s.tmuxSession!);
                   setFeedback(s.hostName ? `Terminal SSH → tmux abierta (${s.hostName})` : "Terminal tmux abierta");
                 } catch (e) {
+                  setFeedbackErr(true);
                   setFeedback((e as Error).message);
                 }
               }}
             >
               {s.hostName ? `Abrir tmux (${s.hostName})` : "Abrir tmux"}
+            </button>
+          ) : inactive && resumable ? (
+            <button
+              type="button"
+              className="primary"
+              disabled={resuming !== "idle"}
+              onClick={() => handleResume(false)}
+            >
+              {resuming === "normal" ? "Reactivando…" : "Reactivar en tmux"}
             </button>
           ) : (
             primaryOption && (
@@ -267,14 +341,27 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
               </button>
             )
           )}
+          {resumable && (
+            <button
+              type="button"
+              className="warn"
+              disabled={resuming !== "idle"}
+              onClick={() => handleResume(true)}
+              title="Cierra cualquier tmux anterior de esta sesión y la relanza desde cero con --resume"
+            >
+              {resuming === "force" ? "Reactivando…" : "↻ Reactivar forzado"}
+            </button>
+          )}
           {onOpenInTime && (
             <button type="button" onClick={() => onOpenInTime(s)}>
               Ver en Tiempos
             </button>
           )}
-          <button type="button" onClick={() => onDismiss(s)}>
-            ✓ Lista <kbd>x</kbd>
-          </button>
+          {!inactive && (
+            <button type="button" onClick={() => onDismiss(s)}>
+              ✓ Lista <kbd>x</kbd>
+            </button>
+          )}
           <button
             type="button"
             className="ghost"
@@ -284,7 +371,7 @@ function SessionInspector({ s, onDismiss, onRefresh, onOpenInTime }: SessionInsp
             {s.hostName ? "Copiar ruta" : "Archivo"}
           </button>
         </div>
-        {feedback !== "" && <div className="md-det-fb mono">{feedback}</div>}
+        {feedback !== "" && <div className={`md-det-fb mono${feedbackErr ? " err" : ""}`}>{feedback}</div>}
       </div>
 
       <div className="md-det-body">
@@ -426,35 +513,41 @@ interface RowProps {
   byProject: boolean;
   onSelect: () => void;
   onDismiss: () => void;
+  onForceResume?: () => void;
   onRefresh?: () => void;
 }
 
-function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss, onRefresh }: RowProps) {
+function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss, onForceResume, onRefresh }: RowProps) {
   const kind = kindOf(s);
+  const inactive = kind === "ended";
   return (
     <div className={`lrow ${kind}${selected ? " sel" : ""}${open && compact ? " open" : ""}`} data-row={s.id}>
       <div className="lline" onClick={onSelect}>
-        <button
-          type="button"
-          className="icheck lcheck"
-          aria-label={`Marcar ${s.name} como lista`}
-          title="Marcar como lista (x)"
-          onClick={(e) => {
-            e.stopPropagation();
-            onDismiss();
-          }}
-        >
-          <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
-            <path
-              d="m5 12.5 4.5 4.5L19 7.5"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="3.4"
-              strokeLinecap="round"
-              strokeLinejoin="round"
-            />
-          </svg>
-        </button>
+        {inactive ? (
+          <span className="lcheck-spacer" aria-hidden="true" />
+        ) : (
+          <button
+            type="button"
+            className="icheck lcheck"
+            aria-label={`Marcar ${s.name} como lista`}
+            title="Marcar como lista (x)"
+            onClick={(e) => {
+              e.stopPropagation();
+              onDismiss();
+            }}
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" aria-hidden="true">
+              <path
+                d="m5 12.5 4.5 4.5L19 7.5"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="3.4"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </button>
+        )}
         <span className="lkey">{n}</span>
         <span className="lstate">
           {kind === "work" ? (
@@ -500,9 +593,20 @@ function Row({ s, n, selected, open, compact, byProject, onSelect, onDismiss, on
             <Tail s={s} />
           )}
           <div className="lside">
-            <button onClick={onDismiss}>
-              ✓ Lista <kbd>x</kbd>
-            </button>
+            {!inactive && (
+              <button onClick={onDismiss}>
+                ✓ Lista <kbd>x</kbd>
+              </button>
+            )}
+            {onForceResume && canResumeInTmux(s) && (
+              <button
+                type="button"
+                onClick={onForceResume}
+                title="Cierra cualquier tmux anterior y relanza la sesión con --resume"
+              >
+                ↻ Reactivar forzado
+              </button>
+            )}
             <span className="lmeta">
               {[shortModel(s.model), usd(s.costUsd)].filter((v) => v !== "" && v !== "—").join(" · ")}
             </span>
@@ -710,7 +814,10 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
     window.clearTimeout(undoTimer.current);
   };
   const [byProject, setByProject] = useState(readByProject);
+  const [showInactive, setShowInactive] = useState(false);
   const [hostFilter, setHostFilter] = useState<string>("all");
+  const [forceToast, setForceToast] = useState<string>("");
+  const forceToastTimer = useRef<number>(0);
   const search = useRef<HTMLInputElement>(null);
 
   const remotes = data?.remotes ?? [];
@@ -726,11 +833,41 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
     const q = filter.trim().toLowerCase();
     return q === "" ? all : groupByStatus(hostFilteredSessions.filter((s) => matches(s, q)));
   }, [all, hostFilteredSessions, filter]);
+  const inactiveSessions = useMemo(() => {
+    const q = filter.trim().toLowerCase();
+    return hostFilteredSessions
+      .filter((s) => !isLive(s) && (q === "" || matches(s, q)))
+      .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity));
+  }, [hostFilteredSessions, filter]);
+  const inactiveExpanded = showInactive || (filter.trim() !== "" && inactiveSessions.length > 0);
   const projects = useMemo(() => (byProject ? groupByProject(shown) : []), [byProject, shown]);
-  const flat = byProject
+  const activeFlat = byProject
     ? projects.flatMap((p) => [...p.waiting, ...p.working])
     : [...shown.waiting, ...shown.working];
+  const flat = inactiveExpanded ? [...activeFlat, ...inactiveSessions] : activeFlat;
   const sel = flat.find((s) => s.id === selId) ?? flat[0];
+
+  const forceResumeFromRow = async (s: Session) => {
+    if (
+      !window.confirm(
+        `¿Reactivar forzosamente «${s.name}»?\n\nSe cerrará cualquier proceso tmux anterior de esta sesión y se abrirá uno nuevo con --resume.`
+      )
+    ) {
+      return;
+    }
+    try {
+      const res = await resumeSession(s.id, { force: true });
+      setForceToast(`↻ Reactivada en ${displayTmuxName(res.dispatch.tmuxSession)}`);
+      window.clearTimeout(forceToastTimer.current);
+      forceToastTimer.current = window.setTimeout(() => setForceToast(""), 5000);
+      onRefresh?.();
+      window.setTimeout(() => onRefresh?.(), 1200);
+    } catch (e) {
+      setForceToast(`Error al reactivar: ${(e as Error).message}`);
+      window.clearTimeout(forceToastTimer.current);
+      forceToastTimer.current = window.setTimeout(() => setForceToast(""), 6000);
+    }
+  };
 
   const toggleByProject = () =>
     setByProject((on) => {
@@ -761,7 +898,7 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
           document.querySelector(`[data-row="${next.id}"]`)?.scrollIntoView({ block: "nearest" });
         }
       } else if (e.key === " " && sel !== undefined) selectRow(sel.id);
-      else if (e.key === "x" && sel !== undefined) markDone(sel);
+      else if (e.key === "x" && sel !== undefined && isLive(sel)) markDone(sel);
       else if (e.key === "/") search.current?.focus();
       else if (e.key === "p") toggleByProject();
       else return;
@@ -787,6 +924,7 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
       byProject={byProject}
       onSelect={() => selectRow(s.id)}
       onDismiss={() => markDone(s)}
+      onForceResume={() => forceResumeFromRow(s)}
       onRefresh={onRefresh}
     />
   );
@@ -814,12 +952,12 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
             </span>
           ))}
         </div>
-      ) : flat.length === 0 && filter !== "" ? (
+      ) : activeFlat.length === 0 && inactiveSessions.length === 0 && filter !== "" ? (
         <div className="lempty">
           <b>Ninguna sesión coincide con “{filter}”</b>
           <button onClick={() => setFilter("")}>Limpiar búsqueda</button>
         </div>
-      ) : flat.length === 0 && liveDispatches.length === 0 ? (
+      ) : activeFlat.length === 0 && liveDispatches.length === 0 && !inactiveExpanded ? (
         <div className="lempty">
           <b>{data === null ? "Escaneando…" : "Ningún agente activo"}</b>
           {data !== null && <span>Cuando una sesión trabaje o te espere, aparece acá.</span>}
@@ -850,6 +988,22 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
               {rows.map(row)}
             </section>
           ))
+      )}
+      {inactiveSessions.length > 0 && (
+        <section className="lgroup linactive-group">
+          <button
+            type="button"
+            className="lgrouphead ended toggle"
+            aria-expanded={inactiveExpanded}
+            onClick={() => setShowInactive((v) => !v)}
+          >
+            <span className="chev">{inactiveExpanded ? "▾" : "▸"}</span>
+            <span className="nm">Inactivas / cerradas</span>
+            <span className="n">{inactiveSessions.length}</span>
+            <span className="rule" />
+          </button>
+          {inactiveExpanded && inactiveSessions.map(row)}
+        </section>
       )}
     </div>
   );
@@ -950,6 +1104,8 @@ export function List({ data, error, onDismiss, onRefresh, onOpenInTime, active =
         <span className="lnote mono">
           {error !== "" ? (
             `sin backend — ${error}`
+          ) : forceToast !== "" ? (
+            forceToast
           ) : lastDone !== null ? (
             <span className="lundo">
               ✓ “{lastDone.name.slice(0, 34)}” marcada como lista{" "}

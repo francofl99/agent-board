@@ -8,6 +8,7 @@ import {
   getMobileToken,
   launchDispatchSession,
   respondToDispatchTrust,
+  resumeSession,
   saveDecision,
   saveUser,
   setMobileToken,
@@ -21,6 +22,7 @@ import {
   displayTmuxName,
   firstLine,
   groupByStatus,
+  isLive,
   lastAgentText,
   plain,
   projectHue,
@@ -165,8 +167,49 @@ function SessionDetailModal({
 }) {
   const [events, setEvents] = useState<TimelineEvent[] | null>(null);
   const [sentReplies, setSentReplies] = useState<{ at: string; text: string }[]>([]);
+  const [resuming, setResuming] = useState<"idle" | "normal" | "force">("idle");
+  const [resumeStatus, setResumeStatus] = useState<{ kind: "ok" | "err"; msg: string } | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const scrolledSessionRef = useRef<string>("");
+
+  const canResume = s.provider === "claude" || s.provider === "codex" || s.provider === "antigravity";
+
+  useEffect(() => {
+    setResuming("idle");
+    setResumeStatus(null);
+  }, [s.id]);
+
+  const handleResume = async (force: boolean) => {
+    if (resuming !== "idle") return;
+    if (
+      force &&
+      !window.confirm(
+        `¿Reactivar forzosamente «${s.name}»?\n\nSe cerrará cualquier tmux anterior de esta sesión y se lanzará uno nuevo con --resume.`
+      )
+    ) {
+      return;
+    }
+    setResuming(force ? "force" : "normal");
+    setResumeStatus(null);
+    try {
+      const res = await resumeSession(s.id, { force });
+      const tmuxLabel = displayTmuxName(res.dispatch.tmuxSession);
+      setResumeStatus({
+        kind: "ok",
+        msg: force
+          ? `Reactivada forzosamente en ${tmuxLabel}`
+          : res.reused
+            ? `Tmux activo reutilizado (${tmuxLabel})`
+            : `Reactivada en ${tmuxLabel}`,
+      });
+      onReplied();
+      window.setTimeout(() => onReplied(), 1200);
+    } catch (e) {
+      setResumeStatus({ kind: "err", msg: (e as Error).message });
+    } finally {
+      setResuming("idle");
+    }
+  };
 
   useEffect(() => {
     let live = true;
@@ -276,19 +319,42 @@ function SessionDetailModal({
           </span>
         </div>
 
-        <div className={`msheet-strip ${isWait ? "wait" : "work"}`}>
+        <div className={`msheet-strip ${!isLive(s) ? "ended" : isWait ? "wait" : "work"}`}>
           <span className="msheet-strip-left">
             <span className={`statusdot ${s.liveStatus}`} />
-            {isWait
-              ? "Esperando tu respuesta"
-              : running !== ""
-                ? `◆ ${running}`
-                : "Trabajando ahora"}
+            {!isLive(s)
+              ? s.dismissed
+                ? "Cerrada"
+                : s.liveStatus === "idle"
+                  ? "Inactiva"
+                  : "Finalizada"
+              : isWait
+                ? "Esperando tu respuesta"
+                : running !== ""
+                  ? `◆ ${running}`
+                  : "Trabajando ahora"}
           </span>
-          <span className="mono msheet-strip-meta">
-            {[model, cost !== "—" ? cost : ""].filter(Boolean).join(" · ")}
+          <span className="msheet-strip-right">
+            <span className="mono msheet-strip-meta">
+              {[model, cost !== "—" ? cost : ""].filter(Boolean).join(" · ")}
+            </span>
+            {canResume && (
+              <button
+                type="button"
+                className="msheet-force-btn"
+                disabled={resuming !== "idle"}
+                onClick={() => handleResume(true)}
+                title="Cierra cualquier tmux anterior y relanza la sesión desde cero"
+              >
+                {resuming === "force" ? "…" : "↻ Forzar"}
+              </button>
+            )}
           </span>
         </div>
+
+        {resumeStatus && (
+          <div className={`msheet-resume-msg ${resumeStatus.kind}`}>{resumeStatus.msg}</div>
+        )}
 
         <div className="msheet-body" ref={bodyRef}>
           {visibleMessages.length === 0 && !s.pendingQuestion ? (
@@ -356,6 +422,28 @@ function SessionDetailModal({
               />
             </div>
           )
+        ) : canResume ? (
+          <div className="msheet-foot readonly">
+            <div className="msheet-readonly-msg">Sin tmux activo para responder desde mobile</div>
+            <div className="mrow">
+              <button
+                type="button"
+                className="mbtn primary"
+                disabled={resuming !== "idle"}
+                onClick={() => handleResume(false)}
+              >
+                {resuming === "normal" ? "Reactivando…" : "Reactivar en tmux"}
+              </button>
+              <button
+                type="button"
+                className="mbtn"
+                disabled={resuming !== "idle"}
+                onClick={() => handleResume(true)}
+              >
+                {resuming === "force" ? "Reactivando…" : "↻ Reactivar forzado"}
+              </button>
+            </div>
+          </div>
         ) : (
           <div className="msheet-foot readonly">
             Sesión iniciada fuera de tmux · solo lectura desde mobile
@@ -560,6 +648,7 @@ export function MobileDispatch() {
   const [openSessionId, setOpenSessionId] = useState<string | null>(null);
   const [openInboxId, setOpenInboxId] = useState<string | null>(null);
   const [showResolvedInbox, setShowResolvedInbox] = useState(false);
+  const [showInactiveSessions, setShowInactiveSessions] = useState(false);
   const [undoToast, setUndoToast] = useState<{ label: string; undo: () => void } | null>(null);
   const undoTimerRef = useRef<number>(0);
   const historyDepthRef = useRef<number>(0);
@@ -731,6 +820,14 @@ export function MobileDispatch() {
 
   const liveSessions = useMemo(
     () => groupByStatus(fleet?.sessions ?? []),
+    [fleet?.sessions]
+  );
+
+  const inactiveSessions = useMemo(
+    () =>
+      (fleet?.sessions ?? [])
+        .filter((s) => !isLive(s))
+        .sort((a, b) => b.lastActivity.localeCompare(a.lastActivity)),
     [fleet?.sessions]
   );
 
@@ -1875,6 +1972,24 @@ export function MobileDispatch() {
                 <div className="msess-list">
                   {liveSessions.working.map((s) => renderSessionCard(s, "work"))}
                 </div>
+              </section>
+            )}
+
+            {inactiveSessions.length > 0 && (
+              <section className="msection">
+                <button
+                  type="button"
+                  className="mgroup-label mgroup-toggle"
+                  onClick={() => setShowInactiveSessions((v) => !v)}
+                >
+                  <span>{showInactiveSessions ? "▾" : "▸"} Inactivas / cerradas</span>
+                  <span className="mono">{inactiveSessions.length}</span>
+                </button>
+                {showInactiveSessions && (
+                  <div className="msess-list">
+                    {inactiveSessions.map((s) => renderSessionCard(s, "work"))}
+                  </div>
+                )}
               </section>
             )}
           </>

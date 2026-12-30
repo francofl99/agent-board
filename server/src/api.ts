@@ -34,7 +34,7 @@ import {
   type DispatchHostOptions,
   type DispatchProvider,
 } from "./dispatch.js";
-import { DEFAULT_HISTORY_DAYS, isDismissed, MAX_HISTORY_DAYS, scanFleet } from "./fleet.js";
+import { clearSessionParseCache, DEFAULT_HISTORY_DAYS, isDismissed, MAX_HISTORY_DAYS, scanFleet } from "./fleet.js";
 import {
   activateScene,
   applyLightAction,
@@ -1339,9 +1339,31 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         : Promise.resolve({ sessions: [], dispatches: [], paths: [], statuses: [] }),
       !localOnly && cfg.remotes.length > 0 ? loadUserData() : Promise.resolve({}),
     ]);
-    const tmuxMap = await matchSessionsToTmux(cfg, result.sessions, localDispatches);
+    const activeResumedIds = new Set(
+      localDispatches
+        .filter((d) => d.alive && d.tmuxState === "running" && Boolean(d.sessionId))
+        .map((d) => d.sessionId!)
+    );
+    const presentIds = new Set(result.sessions.map((s) => s.id));
+    const missingResumedIds = new Set([...activeResumedIds].filter((id) => !presentIds.has(id)));
+    let baseLocalSessions = result.sessions;
+    if (missingResumedIds.size > 0) {
+      const recovered = await scanFleet(cfg, {
+        windowHours: MAX_HISTORY_DAYS * 24,
+        onlySessionIds: missingResumedIds,
+        historicalOutsideLiveWindow: true,
+      }).catch(() => ({ sessions: [] as FleetSession[] }));
+      if (recovered.sessions.length > 0) {
+        baseLocalSessions = [
+          ...result.sessions,
+          ...recovered.sessions.filter((s) => !presentIds.has(s.id)),
+        ];
+      }
+    }
+
+    const tmuxMap = await matchSessionsToTmux(cfg, baseLocalSessions, localDispatches);
     const dispatchByTmux = new Map(localDispatches.map((d) => [d.tmuxSession, d]));
-    const localSessions = result.sessions.map((s) => {
+    const localSessions = baseLocalSessions.map((s) => {
       const matched = tmuxMap.get(s.id);
       if (!matched) return s;
       const { tmuxSession, interactivePrompt } = matched;
@@ -2917,8 +2939,10 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
           json(res, 403, { error: "forbidden" });
           return;
         }
+        const body = await readBody(req);
+        const force = body?.force === true;
         try {
-          const resumed = await proxyRemoteSessionResume(remote, remoteRef.rawId);
+          const resumed = await proxyRemoteSessionResume(remote, remoteRef.rawId, { force });
           await saveUserData(id, { dismissedAt: "" }).catch(() => {});
           const cached = lastRemoteSessions.get(id);
           if (cached) {
@@ -2927,9 +2951,17 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
               dismissed: false,
               dismissedAt: "",
               tmuxSession: resumed.dispatch.tmuxSession,
+              ...(force
+                ? {
+                    status: "waiting_user" as const,
+                    liveStatus: "waiting_input" as const,
+                    pendingQuestion: null,
+                    waitingReason: "",
+                  }
+                : {}),
             });
           }
-          last = null;
+          clearScanCaches();
           json(res, 200, { ok: true, ...resumed });
         } catch (e) {
           json(res, 400, { error: (e as Error).message });
@@ -3037,10 +3069,26 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         json(res, 403, { error: "forbidden" });
         return;
       }
+      const body = await readBody(req);
+      const force = body?.force === true;
       const appCfg = await loadAppConfig();
       try {
-        const resumed = await resumeSessionInTmux(appCfg, s);
-        if (s.dismissed) {
+        const knownTmuxSessions: string[] = [];
+        if (force) {
+          const [scanRes, liveDispatches] = await Promise.all([
+            scan().catch(() => ({ sessions: [s] as FleetSession[] })),
+            listLiveDispatches(appCfg).catch(() => []),
+          ]);
+          const allSessions = scanRes.sessions.some((x) => x.id === s.id)
+            ? scanRes.sessions
+            : [...scanRes.sessions, s];
+          const matched = await matchSessionsToTmux(appCfg, allSessions, liveDispatches).catch(() => new Map());
+          const hit = matched.get(s.id);
+          if (hit?.tmuxSession) knownTmuxSessions.push(hit.tmuxSession);
+          clearSessionParseCache(s.filePath);
+        }
+        const resumed = await resumeSessionInTmux(appCfg, s, { force, knownTmuxSessions });
+        if (s.dismissed || force) {
           await saveUserData(s.id, { dismissedAt: "" }).catch(() => {});
         }
         clearScanCaches();

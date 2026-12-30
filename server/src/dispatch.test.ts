@@ -7,17 +7,21 @@ import {
   browseDirectories,
   buildResumeCommand,
   buildTmuxAttachCommand,
+  collectForceKillTmuxTargets,
   composePrompt,
   createCustomEnvironment,
   deleteCustomEnvironment,
+  detectTmuxBlockingDialog,
   discoverProjectWorkspaces,
   enrichSessionWithTmuxPrompt,
   loadCustomEnvironments,
   parseTmuxInteractivePrompt,
   resolveDispatchMetadata,
+  resumeSessionInTmux,
   SAFE_TMUX_TARGET_RE,
   saveUploadedAttachments,
 } from "./dispatch.js";
+import type { AppConfig } from "./config.js";
 import type { FleetSession } from "./types.js";
 
 function baseSession(overrides: Partial<FleetSession> = {}): FleetSession {
@@ -549,4 +553,188 @@ test("resolveDispatchMetadata carries custom environmentName even for unnamed se
     environmentId: "custom-internos-abc123",
     environmentName: "Internos",
   });
+});
+
+test("collectForceKillTmuxTargets returns only alive ab-* tmux sessions for the session", () => {
+  const history = [
+    { sessionId: "sess-1", tmuxSession: "ab-claude-app-100000" },
+    { sessionId: "sess-1", tmuxSession: "ab-claude-app-100500" }, // dead
+    { sessionId: "sess-2", tmuxSession: "ab-claude-other-101000" }, // other session
+  ];
+  const active = new Set([
+    "ab-claude-app-100000",
+    "ab-claude-orig-095000",
+    "ab-claude-other-101000",
+    "personal:0.0",
+    "work",
+  ]);
+  const targets = collectForceKillTmuxTargets("sess-1", history, active, [
+    "ab-claude-orig-095000",
+    "ab-claude-app-100000", // duplicate
+    "personal:0.0", // manual user pane: must never be killed
+    "work", // non ab-* session: must never be killed
+  ]);
+  assert.deepEqual(targets.sort(), ["ab-claude-app-100000", "ab-claude-orig-095000"]);
+});
+
+test("detectTmuxBlockingDialog catches open Claude /mcp dialogs and ignores normal panes", () => {
+  const mcpDialogPane = [
+    "❯ /mcp",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  Get current user info",
+    "  claude.ai Atlassian",
+    "  Tool name:  atlassianUserInfo",
+    "  esc to go back",
+    "",
+  ].join("\n");
+  assert.equal(detectTmuxBlockingDialog(mcpDialogPane), "esc to go back");
+
+  const normalIdlePane = [
+    "────────────────────────────────────────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  ⏵⏵ auto mode on (shift+tab to cycle)",
+  ].join("\n");
+  assert.equal(detectTmuxBlockingDialog(normalIdlePane), null);
+
+  const normalWorkingPane = [
+    "  ⠋ Thinking... (esc to cancel)",
+  ].join("\n");
+  assert.equal(detectTmuxBlockingDialog(normalWorkingPane), null);
+
+  const proseMentioningEscWithPrompt = [
+    "Si se traba en esc to go back, cerralo.",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "❯ ",
+    "────────────────────────────────────────────────────────────────────────────────",
+    "  ⏵⏵ auto mode on (shift+tab to cycle)",
+  ].join("\n");
+  assert.equal(detectTmuxBlockingDialog(proseMentioningEscWithPrompt), null);
+});
+
+test("resumeSessionInTmux reuses by default and kills + relaunches when force=true", async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), "ab-force-resume-"));
+  const stateFile = path.join(dir, "tmux-sessions.txt");
+  const logFile = path.join(dir, "tmux-calls.log");
+  const fakeTmux = path.join(dir, "fake-tmux.sh");
+  const fakeClaude = path.join(dir, "fake-claude.sh");
+  const historyFile = path.join(dir, "history.jsonl");
+  const dispatchDir = path.join(dir, "dispatches");
+  const cwd = path.join(dir, "repo");
+
+  try {
+    await fs.mkdir(cwd, { recursive: true });
+    await fs.writeFile(
+      stateFile,
+      ["ab-claude-prev-110000", "ab-claude-launch-105000", "work"].join("\n") + "\n"
+    );
+    await fs.writeFile(fakeClaude, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    await fs.writeFile(
+      fakeTmux,
+      [
+        "#!/bin/sh",
+        `STATE=${JSON.stringify(stateFile)}`,
+        `LOG=${JSON.stringify(logFile)}`,
+        'echo "$@" >> "$LOG"',
+        'cmd="$1"',
+        'if [ "$cmd" = "list-sessions" ]; then',
+        '  cat "$STATE" 2>/dev/null || true',
+        "  exit 0",
+        "fi",
+        'if [ "$cmd" = "list-panes" ]; then',
+        "  exit 0",
+        "fi",
+        'if [ "$cmd" = "capture-pane" ]; then',
+        '  echo "Claude running..."',
+        "  exit 0",
+        "fi",
+        'if [ "$cmd" = "kill-session" ]; then',
+        '  target="$3"',
+        '  grep -v -F -x "$target" "$STATE" > "$STATE.tmp" 2>/dev/null || true',
+        '  mv "$STATE.tmp" "$STATE"',
+        "  exit 0",
+        "fi",
+        'if [ "$cmd" = "new-session" ]; then',
+        '  name="$4"',
+        '  echo "$name" >> "$STATE"',
+        "  exit 0",
+        "fi",
+        "exit 0",
+      ].join("\n") + "\n",
+      { mode: 0o755 }
+    );
+
+    await fs.writeFile(
+      historyFile,
+      JSON.stringify({
+        id: "d-prev",
+        at: "2026-12-30T11:00:00.000Z",
+        provider: "claude",
+        environmentId: `dir:${cwd}`,
+        environmentName: "repo",
+        name: "Mi sesión",
+        sessionId: "sess-inconsistent",
+        cwd,
+        tmuxSession: "ab-claude-prev-110000",
+        promptPreview: "Sesión reactivada",
+        url: "",
+      }) + "\n"
+    );
+
+    const cfg = {
+      dispatch: {
+        tmuxBin: fakeTmux,
+        claudeBin: fakeClaude,
+        antigravityBin: "",
+        codexBin: "",
+        claudePresetsFile: "",
+        antigravityProjectsDir: "",
+        codexGlobalStateFile: "",
+        tailscalePort: 8443,
+      },
+    } as AppConfig;
+
+    // 1. Default resume reuses the already-alive linked tmux session.
+    const normal = await resumeSessionInTmux(
+      cfg,
+      { id: "sess-inconsistent", provider: "claude", projectPath: cwd, name: "Mi sesión" },
+      { historyFile, dispatchDir }
+    );
+    assert.equal(normal.reused, true);
+    assert.equal(normal.forced, false);
+    assert.deepEqual(normal.killedTmuxSessions, []);
+    assert.equal(normal.dispatch.tmuxSession, "ab-claude-prev-110000");
+
+    // 2. Force resume kills both linked and matched ab-* sessions, leaves "work" untouched, and spawns a fresh tmux session.
+    const forced = await resumeSessionInTmux(
+      cfg,
+      { id: "sess-inconsistent", provider: "claude", projectPath: cwd, name: "Mi sesión" },
+      {
+        force: true,
+        knownTmuxSessions: ["ab-claude-launch-105000", "work"],
+        historyFile,
+        dispatchDir,
+      }
+    );
+    assert.equal(forced.reused, false);
+    assert.equal(forced.forced, true);
+    assert.deepEqual(forced.killedTmuxSessions.sort(), [
+      "ab-claude-launch-105000",
+      "ab-claude-prev-110000",
+    ]);
+    assert.notEqual(forced.dispatch.tmuxSession, "ab-claude-prev-110000");
+    assert.equal(forced.dispatch.promptPreview, "Sesión reactivada forzosamente");
+    assert.equal(forced.dispatch.sessionId, "sess-inconsistent");
+
+    const remainingSessions = (await fs.readFile(stateFile, "utf8"))
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    assert.ok(remainingSessions.includes("work"));
+    assert.ok(remainingSessions.includes(forced.dispatch.tmuxSession));
+    assert.ok(!remainingSessions.includes("ab-claude-prev-110000"));
+    assert.ok(!remainingSessions.includes("ab-claude-launch-105000"));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });
