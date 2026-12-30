@@ -1448,7 +1448,7 @@ async function handleSystemResume(reason: string): Promise<void> {
     await waitForNetworkReady(15_000, ac.signal);
     if (ac.signal.aborted) return;
 
-    if (reason === "wake" && isBleConfigured() && toRestore.some((l) => l.id === BAR_ID)) {
+    if ((reason === "wake" || reason === "startup") && isBleConfigured() && toRestore.some((l) => l.id === BAR_ID)) {
       await restartHomeBleHelper().catch((e: Error) =>
         console.error(`[home-power] ble restart failed: ${e.message}`)
       );
@@ -1468,7 +1468,7 @@ async function handleSystemResume(reason: string): Promise<void> {
       const [failures, barFailed] = await Promise.all([
         runLightCallsByIntegration(calls, 8000, 0),
         barItem
-          ? barAction(barItem, 10_000).then(
+          ? barAction(barItem, 15_000).then(
               () => false,
               () => true
             )
