@@ -272,10 +272,20 @@ export const startGmailAuth = (open = true) =>
     method: "POST",
     body: JSON.stringify({ open }),
   });
-export const approvePrFromInbox = (itemId: string, text: string, force = false) =>
+export const approvePrFromInbox = (
+  itemId: string,
+  text: string,
+  force = false,
+  opts: { prUrl?: string; keepPending?: boolean } = {}
+) =>
   req<{ ok: boolean; url: string }>(`/api/inbox/${encodeURIComponent(itemId)}/approve`, {
     method: "POST",
-    body: JSON.stringify(force ? { text, force: true } : { text }),
+    body: JSON.stringify({
+      text,
+      ...(force ? { force: true } : {}),
+      ...(opts.prUrl ? { prUrl: opts.prUrl } : {}),
+      ...(opts.keepPending ? { keepPending: true } : {}),
+    }),
   });
 export const notifyPrAuthor = (itemId: string, payload: { text?: string; reasons?: string[] }) =>
   req<{

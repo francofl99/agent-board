@@ -1073,7 +1073,8 @@ export async function proxyRemoteInboxApprove(
   remote: RemoteHostConfig,
   itemId: string,
   text?: string,
-  force = false
+  force = false,
+  opts: { prUrl?: string; keepPending?: boolean } = {}
 ): Promise<{
   ok: boolean;
   url?: string;
@@ -1086,6 +1087,8 @@ export async function proxyRemoteInboxApprove(
   const payload: Record<string, unknown> = {};
   if (text !== undefined) payload.text = text;
   if (force) payload.force = true;
+  if (opts.prUrl) payload.prUrl = opts.prUrl;
+  if (opts.keepPending) payload.keepPending = true;
   return remoteFetchJson<{
     ok: boolean;
     url?: string;

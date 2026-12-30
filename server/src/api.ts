@@ -175,12 +175,14 @@ import {
   canForceApprove,
   fetchGhUserProfile,
   ghLogin,
+  linkedPrFromItem,
   livePr,
   prBlockMessageForDev,
   prForceGateOf,
   prGateOf,
   prRefOf,
   prUrlOf,
+  type PrRef,
 } from "./pr-review.js";
 import {
   resolveSlackDmForAuthor,
@@ -1087,6 +1089,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       ...(typeof body?.fingerprint === "string" ? { fingerprint: body.fingerprint } : {}),
       ...(body?.sent && typeof body.sent === "object" ? { sent: body.sent } : {}),
       ...(body?.prApproved && typeof body.prApproved === "object" ? { prApproved: body.prApproved } : {}),
+      ...(body?.keepPending === true ? { keepPending: true } : {}),
     });
     if (saved === null) json(res, 404, { error: "item not found" });
     else json(res, 200, saved);
@@ -1113,20 +1116,81 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const id = decodeURIComponent(nodeInboxApprove[1]);
     const body = await readBody(req);
     const hasText = typeof body?.text === "string";
+    const text = hasText ? body.text : "";
     const force = body?.force === true;
+    const requestedPrRef = typeof body?.prUrl === "string" ? prRefOf(body.prUrl) : null;
+    const keepPending = body?.keepPending === true;
     try {
-      const out = await approveThread(id, hasText ? body.text : undefined, { force });
-      if (out.ok) json(res, 200, out);
-      else {
-        json(res, 409, {
-          error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`,
-          reasons: out.reasons,
-          canForce: out.canForce ?? (!force && canForceApprove(out.reasons ?? [])),
-          author: out.author ?? "",
-          authorName: out.authorName ?? "",
-          prUrl: out.prUrl ?? "",
-        });
+      const thread = await findThreadByItemId(id);
+      if (thread?.pr !== undefined) {
+        const out = await approveThread(id, hasText ? text : undefined, { force });
+        if (out.ok) json(res, 200, out);
+        else {
+          json(res, 409, {
+            error: `No se puede aprobar: ${(out.reasons ?? []).join(", ")}`,
+            reasons: out.reasons,
+            canForce: out.canForce ?? (!force && canForceApprove(out.reasons ?? [])),
+            author: out.author ?? "",
+            authorName: out.authorName ?? "",
+            prUrl: out.prUrl ?? "",
+          });
+        }
+        return;
       }
+      const item = await findItem(id);
+      const appCfg = await loadAppConfig();
+      const ref: PrRef | null =
+        requestedPrRef ??
+        (item !== undefined
+          ? item.source === "pr"
+            ? prRefOf(item.url)
+            : linkedPrFromItem(item, appCfg.mentions.prRepoOwner)
+          : null);
+      if (ref === null) {
+        json(res, 409, {
+          error: "No se puede aprobar: el item no tiene un PR de GitHub",
+          reasons: ["no es un PR de GitHub"],
+          canForce: false,
+        });
+        return;
+      }
+      const cfg = appCfg.mentions;
+      const [pr, me] = await Promise.all([livePr(ref), ghLogin()]);
+      const reviewedSha =
+        item?.source === "pr" && /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
+      const gate = force
+        ? prForceGateOf(pr, me)
+        : prGateOf(pr, me, cfg, { reviewedSha, findings: item?.findings });
+      if (!gate.ok) {
+        if (!id.startsWith("note:")) {
+          const settled =
+            pr.state === "MERGED"
+              ? "merged"
+              : pr.state === "CLOSED"
+                ? "closed"
+                : gate.reasons.includes("ya lo aprobaste")
+                  ? "approved"
+                  : null;
+          if (settled !== null) await markPrHandled(ref, settled, pr.headRefOid).catch(() => undefined);
+        }
+        json(res, 409, {
+          error: `No se puede aprobar: ${gate.reasons.join(", ")}`,
+          reasons: gate.reasons,
+          canForce: !force && canForceApprove(gate.reasons),
+          author: pr.author.login,
+          authorName: pr.author.name ?? "",
+          prUrl: prUrlOf(ref),
+        });
+        return;
+      }
+      const comment = hasText ? text.trim() : item?.source === "pr" ? (item.action?.text ?? "").trim() : "";
+      const url = await approvePr(ref, comment);
+      const at = new Date().toISOString();
+      await markPrHandled(ref, "approved", pr.headRefOid).catch(() => undefined);
+      if (item !== undefined) {
+        await recordPrApproved(item, { at, url, text: comment }, { keepPending: keepPending || item.source === "slack" });
+      }
+      json(res, 200, { ok: true, url });
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
     }
@@ -2357,16 +2421,48 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
     const hasText = typeof body.text === "string";
     const text = hasText ? body.text : "";
     const force = body.force === true;
+    const requestedPrRef = typeof body.prUrl === "string" ? prRefOf(body.prUrl) : null;
     try {
       const appCfg = await loadAppConfig();
+      const item = await findItem(id);
+      const linkedRef: PrRef | null =
+        requestedPrRef ??
+        (item !== undefined
+          ? item.source === "pr"
+            ? prRefOf(item.url)
+            : linkedPrFromItem(item, appCfg.mentions.prRepoOwner)
+          : null);
+      const keepPending = body.keepPending === true || item?.source === "slack";
       const prsHost = resolveProcessHost(appCfg, "prs");
       if (!prsHost.isLocal && prsHost.remote) {
-        const item = await findItem(id);
-        if (item?.hostId === prsHost.hostId) {
+        const shouldProxyRemote =
+          item?.hostId === prsHost.hostId || (item?.source === "slack" && linkedRef !== null);
+        if (shouldProxyRemote) {
           try {
-            const out = await proxyRemoteInboxApprove(prsHost.remote, id, hasText ? text : undefined, force);
+            const out = await proxyRemoteInboxApprove(
+              prsHost.remote,
+              id,
+              hasText ? text : undefined,
+              force,
+              {
+                ...(linkedRef !== null && item?.source !== "pr" ? { prUrl: prUrlOf(linkedRef) } : {}),
+                ...(keepPending ? { keepPending: true } : {}),
+              }
+            );
             if (out.ok) {
-              await saveDecision(id, { status: "done" }).catch(() => undefined);
+              if (keepPending && item !== undefined) {
+                await recordPrApproved(
+                  item,
+                  {
+                    at: new Date().toISOString(),
+                    url: out.url || (linkedRef !== null ? prUrlOf(linkedRef) : item.url),
+                    text: hasText ? text.trim() : "",
+                  },
+                  { keepPending: true }
+                ).catch(() => undefined);
+              } else {
+                await saveDecision(id, { status: "done" }).catch(() => undefined);
+              }
               json(res, 200, out);
             } else {
               const reasons = out.reasons ?? [];
@@ -2374,9 +2470,9 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                 error: `No se puede aprobar: ${reasons.join(", ")}`,
                 reasons,
                 canForce: out.canForce ?? (!force && canForceApprove(reasons)),
-                author: out.author || item.who || "",
+                author: out.author || item?.who || "",
                 authorName: out.authorName ?? "",
-                prUrl: out.prUrl || item.url || "",
+                prUrl: out.prUrl || (linkedRef !== null ? prUrlOf(linkedRef) : item?.url || ""),
               });
             }
           } catch (e) {
@@ -2392,9 +2488,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
                   typeof e.data.canForce === "boolean"
                     ? e.data.canForce
                     : !force && canForceApprove(reasons),
-                author: (typeof e.data.author === "string" && e.data.author) || item.who || "",
+                author: (typeof e.data.author === "string" && e.data.author) || item?.who || "",
                 authorName: typeof e.data.authorName === "string" ? e.data.authorName : "",
-                prUrl: (typeof e.data.prUrl === "string" && e.data.prUrl) || item.url || "",
+                prUrl:
+                  (typeof e.data.prUrl === "string" && e.data.prUrl) ||
+                  (linkedRef !== null ? prUrlOf(linkedRef) : item?.url || ""),
               });
             } else {
               json(res, status, { error: (e as Error).message });
@@ -2422,12 +2520,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         }
         return;
       }
-      const item = await findItem(id);
       if (item === undefined) {
         json(res, 404, { error: "item not found" });
         return;
       }
-      const ref = item.source === "pr" ? prRefOf(item.url) : null;
+      const ref = linkedRef;
       if (ref === null) {
         json(res, 409, {
           error: "No se puede aprobar: el item no es un PR de GitHub",
@@ -2436,7 +2533,7 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         });
         return;
       }
-      if (item.executed !== null) {
+      if (item.source === "pr" && item.executed !== null) {
         json(res, 409, {
           error: "No se puede aprobar: ya fue aprobado",
           reasons: ["ya fue aprobado"],
@@ -2446,7 +2543,8 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
       }
       const cfg = appCfg.mentions;
       const [pr, me] = await Promise.all([livePr(ref), ghLogin()]);
-      const reviewedSha = /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
+      const reviewedSha =
+        item.source === "pr" && /^[0-9a-f]{7,40}$/i.test(item.fingerprint) ? item.fingerprint : undefined;
       const gate = force
         ? prForceGateOf(pr, me)
         : prGateOf(pr, me, cfg, { reviewedSha, findings: item.findings });
@@ -2472,9 +2570,11 @@ async function handle(req: http.IncomingMessage, res: http.ServerResponse): Prom
         });
         return;
       }
-      const comment = hasText ? text.trim() : (item.action?.text ?? "").trim();
+      const comment = hasText ? text.trim() : item.source === "pr" ? (item.action?.text ?? "").trim() : "";
       const url = await approvePr(ref, comment);
-      await recordPrApproved(item, { at: new Date().toISOString(), url, text: comment });
+      const at = new Date().toISOString();
+      await markPrHandled(ref, "approved", pr.headRefOid).catch(() => undefined);
+      await recordPrApproved(item, { at, url, text: comment }, { keepPending });
       json(res, 200, { ok: true, url });
     } catch (e) {
       json(res, 502, { error: (e as Error).message });
