@@ -1107,12 +1107,18 @@ export async function activateScene(
 
 export async function turnAllLightsOff(
   timeoutMs = 8000,
-  fetchImpl: typeof fetch = fetch
+  fetchImpl: typeof fetch = fetch,
+  bleTimeoutMs?: number
 ): Promise<void> {
   if (!isHomeConfigured()) throw new HomeActionError("Not configured", 503);
   const tasks: Promise<void>[] = [];
   if (isBleConfigured()) {
-    tasks.push(barAction({ on: false }, Math.min(timeoutMs, 10_000)).catch(() => {}));
+    const effectiveBleTimeout = bleTimeoutMs ?? Math.max(timeoutMs, 15_000);
+    tasks.push(
+      barAction({ on: false }, effectiveBleTimeout).catch((e: unknown) => {
+        console.error(`[home-power] ble off failed: ${e instanceof Error ? e.message : String(e)}`);
+      })
+    );
   }
   if (getHaConfig()) {
     tasks.push(
@@ -1363,10 +1369,14 @@ export async function prepareHomeForSuspend(): Promise<void> {
       savedAt: new Date().toISOString(),
       lights: lit,
     });
-    if (lit.length > 0) {
-      await turnAllLightsOff(6000).catch((e: Error) =>
-        console.error(`[home-power] pre-suspend ha off failed: ${e.message}`)
+    if (lit.length > 0 || isBleConfigured()) {
+      await turnAllLightsOff(6000, fetch, 16_000).catch((e: Error) =>
+        console.error(`[home-power] pre-suspend off failed: ${e.message}`)
       );
+      // Give BLE Write-Without-Response a brief moment to flush over HCI before poweroff/suspend drops Bluetooth.
+      if (isBleConfigured()) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
     }
     console.log(`[home-power] pre-suspend: saved ${lit.length} lit light(s) and turned all off`);
   });

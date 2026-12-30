@@ -266,8 +266,8 @@ class BleLight:
                         self.proc.stdin.flush()
                         if idx < len(cmds) - 1:
                             time.sleep(0.035)
-                    # Brief check to catch immediate disconnect/error feedback from gatttool.
-                    time.sleep(0.05)
+                    # Brief pause so Write Without Response flushes over HCI and immediate errors surface.
+                    time.sleep(0.15)
                     feedback = self._drain(self.proc)
                     low = feedback.lower()
                     if "command failed" in low or "disconnected" in low or "error:" in low:
@@ -303,13 +303,17 @@ def main() -> None:
     srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     srv.bind(("127.0.0.1", PORT))
     srv.listen(16)
-    srv.settimeout(1.0)
+    srv.settimeout(0.25)
 
     stopping = False
 
     def handle_sig(_signum: int, _frame: object) -> None:
         nonlocal stopping
         stopping = True
+        try:
+            srv.close()
+        except Exception:
+            pass
 
     signal.signal(signal.SIGINT, handle_sig)
     signal.signal(signal.SIGTERM, handle_sig)

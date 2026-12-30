@@ -162,8 +162,8 @@ export function scheduleNodePowerAction(
   const onError =
     opts?.onError ?? ((err: Error) => console.error(`[power] ${action} failed: ${err.message}`));
 
-  // Reserve a generous dedupe window while optional pre-action hooks (e.g. turning off lights) run.
-  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + (beforeAction ? 10_000 : 1000));
+  // Reserve a generous dedupe window while optional pre-action hooks (e.g. turning off HA + BLE lights) run.
+  pendingUntilMs = now + Math.max(DEDUPE_WINDOW_MS, delayMs + (beforeAction ? 25_000 : 1000));
 
   const timer = setTimeout(() => {
     void (async () => {
